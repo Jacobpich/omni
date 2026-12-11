@@ -68,7 +68,8 @@ struct RootView: View {
                 NavigationStack(path: $app.path) {
                     ContentUnavailableView("Pick a chat", systemImage: "bubble.left.and.bubble.right",
                                            description: Text("Or start a new one with ⌘N."))
-                        .navigationDestination(for: String.self) { id in destination(id) }
+                        // Only one chat is ever open on the right, so there's nothing to go back to.
+                        .navigationDestination(for: String.self) { id in destination(id).navigationBarBackButtonHidden(true) }
                 }
             }
             #else
@@ -140,6 +141,8 @@ enum MacWindow {
     static func setup() {
         for case let scene as UIWindowScene in UIApplication.shared.connectedScenes {
             scene.sizeRestrictions?.minimumSize = CGSize(width: 720, height: 520)
+            // No "Omni" in the title bar: the chat's own name sits in the top bar instead.
+            scene.titlebar?.titleVisibility = .hidden
             // First launch, or a window that came back filling the whole screen: give it a normal size.
             let screen = scene.screen.bounds
             let now = scene.coordinateSpace.bounds.size

@@ -294,6 +294,17 @@ struct SessionListView: View {
                                     .padding(.leading, 56).padding(.trailing, 8)
                             }
                         }
+                        #if targetEnvironment(macCatalyst)
+                        // The chat open on the right gets a soft grey outline, like Claude's sidebar.
+                        .background {
+                            if app.path.last == r.s.id {
+                                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                    .fill(Color.primary.opacity(0.05))
+                                    .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                        .strokeBorder(Color.primary.opacity(0.22), lineWidth: 1))
+                            }
+                        }
+                        #endif
                         .buttonStyle(RowPressStyle())
                         .listRowSeparator(.hidden)
                         .listRowBackground(Color.clear)

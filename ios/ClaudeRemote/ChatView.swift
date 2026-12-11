@@ -171,6 +171,11 @@ private struct ChatContent: View {
             }
         }
         .navigationBarTitleDisplayMode(.inline)
+        #if targetEnvironment(macCatalyst)
+        // A solid dark-grey bar behind the chat name and model, so they read clearly over the scrolling chat.
+        .toolbarBackground(Color(uiColor: UIColor { $0.userInterfaceStyle == .dark ? UIColor(white: 0.09, alpha: 1) : UIColor(white: 0.95, alpha: 1) }), for: .navigationBar)
+        .toolbarBackground(.visible, for: .navigationBar)
+        #endif
         .toolbar {
             ToolbarItem(placement: .principal) {
                 VStack(spacing: 0) {
