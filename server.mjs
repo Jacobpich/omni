@@ -406,7 +406,7 @@ async function claudeIndex() {
   for (const [id, r] of Object.entries(remoteState.sessions)) {
     if (!accountOf(id)) continue;   // an account no longer in config.json
     const base = byId.get(id) || { id, cwd: r.cwd, lastActivity: r.createdAt, createdAt: r.createdAt };
-    byId.set(id, { ...base, title: r.title || base.title, source: base.source === 'desktop' ? 'desktop' : 'remote', model: base.model || r.model });
+    byId.set(id, { ...base, title: r.title || base.title, source: base.source === 'desktop' ? 'desktop' : 'remote', model: base.model || r.model, effort: base.effort || r.effort || undefined });
   }
   const list = [];
   for (const s of byId.values()) {
@@ -931,6 +931,8 @@ const CLAUDE_INFO = {
   models: [{ id: '', label: 'Default' }, { id: 'claude-opus-5-5', label: 'Opus 5.5' }, { id: 'claude-sonnet-5-5', label: 'Sonnet 5.5' }, { id: 'claude-haiku-5-5', label: 'Haiku 5.5' }, { id: 'claude-fable-5-2', label: 'Fable 5.2' }],
   modes: [{ id: 'default', label: 'Ask before acting' }, { id: 'acceptEdits', label: 'Auto-accept edits' }, { id: 'plan', label: 'Plan only' }, { id: 'auto', label: 'Auto' }, { id: 'bypassPermissions', label: 'Bypass all (careful)' }],
   defaultMode: 'default',
+  // Claude Code's effort levels, picked when a chat starts (the new-chat screen's model menu). None: its own default.
+  efforts: [{ id: 'low', label: 'Low' }, { id: 'medium', label: 'Medium' }, { id: 'high', label: 'High' }, { id: 'xhigh', label: 'Extra high' }, { id: 'max', label: 'Max' }],
 };
 
 // ---------- other agents on this Mac ----------
@@ -1242,7 +1244,7 @@ async function startClaudeRunner(id, cur, b) {
   let newId = id;
   if (b.fork) {
     newId = accountOf(id).prefix + crypto.randomUUID();
-    remoteState.sessions[newId] = { title: `${cur.title} (copy)`.slice(0, 120), cwd: cur.cwd, createdAt: Date.now(), forkedFrom: id };
+    remoteState.sessions[newId] = { title: `${cur.title} (copy)`.slice(0, 120), cwd: cur.cwd, createdAt: Date.now(), forkedFrom: id, effort: cur.effort || null };
     saveState();
   }
   const mode = b.permissionMode || chatModes()[id] || cur.permissionMode || 'default';
@@ -1870,11 +1872,13 @@ code{word-break:break-all;font-size:12px;color:#a29f94;display:block;max-width:3
     }
     const id = (CLAUDE_BY_ID.get(b.provider) || CLAUDE_ACCOUNTS[0]).prefix + crypto.randomUUID();
     const title = (b.title || b.text || 'New chat').replace(/\s+/g, ' ').slice(0, 80);
-    remoteState.sessions[id] = { title, cwd, createdAt: Date.now(), model: b.model || null };
+    // The effort picked for the chat stays with it: a chat opened again later runs at the same effort.
+    const effort = CLAUDE_INFO.efforts.some((e) => e.id === b.effort) ? b.effort : null;
+    remoteState.sessions[id] = { title, cwd, createdAt: Date.now(), model: b.model || null, effort };
     saveState();
     rememberMode(id, b.permissionMode);
     rememberModel(id, b.model);
-    const r = new Runner({ id, cwd, model: b.model, permissionMode: b.permissionMode, effort: b.effort });
+    const r = new Runner({ id, cwd, model: b.model, permissionMode: b.permissionMode, effort });
     runners.set(id, r);
     r.send(b.text || '', b.images || []);
     indexCache.at = 0; emit('sessions', {});

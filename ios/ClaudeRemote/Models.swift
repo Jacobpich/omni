@@ -242,6 +242,8 @@ struct ProviderInfo: Codable, Identifiable, Hashable {
     var short: String?
     /// Forge only: the Mac's Forge voice line answers, so Forge chats can call Aster.
     var voice: Bool?
+    /// Effort levels a new chat can pick (Claude), beside the model. Nil or empty: the app has none to pick.
+    var efforts: [Choice]?
 }
 struct ProjectInfo: Codable, Hashable { var label: String; var path: String? }
 struct ProvidersResponse: Codable { var providers: [ProviderInfo] }
