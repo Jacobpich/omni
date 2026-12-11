@@ -125,6 +125,7 @@ struct Item: Codable, Hashable, Identifiable {
     var toolUseId: String?
     var isError: Bool?
     var pending = false       // our own message, still on its way to the Mac
+    var echo = false          // our own message, shown until the Mac's copy of it arrives
 
     var id: UUID { localId }
 

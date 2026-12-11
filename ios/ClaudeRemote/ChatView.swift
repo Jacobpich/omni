@@ -74,6 +74,10 @@ private struct ChatContent: View {
                     if !chat.partial.isEmpty {
                         MarkdownView(text: chat.partial)
                     }
+                    ForEach(chat.echoes) { item in
+                        MessageRow(item: item, result: nil,
+                                   photos: chat.sentImages[(item.text ?? "").trimmingCharacters(in: .whitespacesAndNewlines)] ?? [])
+                    }
                     if chat.working || chat.macWorking {
                         HStack(spacing: 8) {
                             if chat.runnerState == "needs_you" {

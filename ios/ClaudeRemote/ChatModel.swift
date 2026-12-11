@@ -22,6 +22,7 @@ final class ChatModel {
     var summary: ChatSummary?
     private var items: [Item] = []        // loaded part of the transcript, from `offset` on
     var rows: [Item] = []                 // what's shown (tool results are folded into their tool row)
+    var echoes: [Item] = []               // messages we sent that the Mac hasn't recorded yet, shown after the rows
     var toolResults: [String: Item] = [:]
     var toolItems: [String: Item] = [:]   // every tool step by its id, for the "Ran 3 commands ›" rows
     var offset = 0                        // index of the first loaded item in the full transcript
@@ -118,6 +119,14 @@ final class ChatModel {
 
     /// Rows and tool results come from `items`; unchanged items keep their identity, so only changed rows redraw.
     /// Tool steps are left out unless Settings says to show them.
+    /// The Mac's copy of a message we sent: the same text (a video adds where it was put), or pictures alone.
+    static func isCopy(_ real: Item, of echo: Item) -> Bool {
+        guard real.kind == "user" else { return false }
+        let mine = (echo.text ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        if mine.isEmpty { return (real.images ?? 0) > 0 }
+        return (real.text ?? "").trimmingCharacters(in: .whitespacesAndNewlines).hasPrefix(mine)
+    }
+
     func rebuild() {
         var r: [Item] = [], res: [String: Item] = [:], byId: [String: Item] = [:]
         r.reserveCapacity(items.count)
@@ -145,11 +154,15 @@ final class ChatModel {
             }
         }
         closeRun()
+        // Our messages the Mac hasn't recorded yet show after the reply being written, where they'll land.
+        var tail: [Item] = []
+        while let last = r.last, last.echo { tail.insert(r.removeLast(), at: 0) }
         rows = r
+        echoes = tail
         toolResults = res
         toolItems = byId
         // The last step, if it's a tool still going, says what it's up to.
-        if let last = items.last(where: { $0.kind != "tool_result" }), last.kind == "tool",
+        if let last = items.last(where: { $0.kind != "tool_result" && !$0.echo }), last.kind == "tool",
            let tid = last.toolId, res[tid] == nil {
             activity = activityText(last.name)
         } else {
@@ -212,7 +225,9 @@ final class ChatModel {
             // so tool rows update in place (running -> done) and our own echo of a sent message is swapped for the real one.
             let rel = d.from - offset
             if rel >= 0 && rel <= items.count {
-                items.replaceSubrange(rel..., with: d.items)
+                // A message sent mid-turn reaches the transcript only once Claude takes it in; until then it stays at the end.
+                let kept = items[rel...].filter { e in e.echo && !d.items.contains { Self.isCopy($0, of: e) } }
+                items.replaceSubrange(rel..., with: d.items + kept)
                 rebuild()
                 if d.items.contains(where: { $0.kind == "assistant" }) { partial = "" }
                 if d.items.contains(where: { $0.kind == "user" }) { suggestion = nil }
@@ -229,6 +244,8 @@ final class ChatModel {
             guard let d = try? dec.decode(StateEvent.self, from: data), d.id == id else { return }
             runnerState = d.state == "closed" ? nil : d.state
             if working { suggestTask?.cancel(); suggestion = nil } else { scheduleSuggestion() }
+            // The turn is over, so the Mac has every message we sent: settle any we still show on what it has.
+            if !working && items.contains(where: \.echo) { scheduleReload() }
             if d.state == "closed" { shared = false }
             if let m = d.model { model = m }
             if let p = d.permissionMode { permissionMode = p }
@@ -273,6 +290,7 @@ final class ChatModel {
         if !fork {
             var it = Item(kind: "user", text: text, images: images.isEmpty ? nil : images.count)
             it.pending = true
+            it.echo = true
             echo = it.localId
             items.append(it)
             rebuild()
