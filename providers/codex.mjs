@@ -10,6 +10,7 @@ import readline from 'node:readline';
 import { spawn, execFile } from 'node:child_process';
 import { Feed, clip, oneLine, genericToolSummary, saveUpload, HttpError, HOME, sleep, projectOf, isScratchFolder, readHead } from './common.mjs';
 import { codexRequest, shellText } from './decisions.mjs';
+import { codexImages, imageRefs } from './images.mjs';
 
 const CODEX_HOME = process.env.CODEX_HOME || path.join(HOME, '.codex');
 const FORGE_HOME = process.env.FORGE_HOME || path.join(HOME, '.forge');
@@ -420,7 +421,7 @@ export class CodexProvider {
     let c = this.cache.get(tid);
     if (c?.loaded) return c;
     if (c?.loading) return c.loading;
-    c = { turns: new Map(), order: [], items: [], loaded: false };
+    c = { turns: new Map(), order: [], items: [], loaded: false, chatId: this.prefix + tid };
     this.cache.set(tid, c);
     if (this.cache.size > 30) this.cache.delete(this.cache.keys().next().value);
     c.loading = (async () => {
@@ -443,7 +444,17 @@ export class CodexProvider {
     })();
     try { return await c.loading; } catch (e) { this.cache.delete(tid); throw e; } finally { c.loading = null; }
   }
-  rebuild(c) { c.items = c.order.flatMap((id) => normalizeTurn(c.turns.get(id))); }
+  rebuild(c) { c.items = c.order.flatMap((id) => normalizeTurn(c.turns.get(id), c.chatId)); }
+
+  /** Picture `n` of a thread item (see providers/images.mjs), from the chat's loaded history. */
+  async image(tid, itemId, n) {
+    const c = await this.load(tid);
+    for (let i = c.order.length - 1; i >= 0; i--) {
+      const it = (c.turns.get(c.order[i])?.items || []).find((x) => x.id === itemId);
+      if (it) return codexImages(it)[n] || null;
+    }
+    return null;
+  }
 
   /** Re-reads the newest turns (cheap) and merges them in. */
   async refreshRecent(tid) {
@@ -832,9 +843,21 @@ function textOf(content) {
   }).filter(Boolean).join('\n');
 }
 
-export function normalizeTurn(turn) {
+/**
+ * A Codex or Forge turn as chat items. `chatId` lets items point at their pictures: a tool's result carries
+ * `imageRefs` for what it looked at, your message for what you attached, and a picture a model made is its
+ * own `image` item, shown full width as part of the reply.
+ */
+export function normalizeTurn(turn, chatId = null) {
   if (!turn) return [];
   const items = [];
+  // Pictures in this item: what it looked at (on its tool result) or what it made (an `image` item after it).
+  const seen = (it) => (chatId ? imageRefs(codexImages(it), chatId, it.id, (s) => !s.made) : []);
+  const made = (it) => {
+    const refs = chatId ? imageRefs(codexImages(it), chatId, it.id, (s) => s.made) : [];
+    if (refs.length) items.push({ kind: 'image', uuid: `${it.id}:image`, imageRefs: refs });
+  };
+  const withRefs = (item, refs) => (refs.length ? { ...item, imageRefs: refs } : item);
   for (const it of turn.items || []) {
     const uuid = it.id;
     switch (it.type) {
@@ -845,7 +868,7 @@ export function normalizeTurn(turn) {
           else if (c.type === 'image' || c.type === 'localImage') images++;
           else if (c.type === 'mention' || c.type === 'skill') text += (text ? ' ' : '') + `@${c.name}`;
         }
-        if (text || images) items.push({ kind: 'user', uuid, text, images });
+        if (text || images) items.push(withRefs({ kind: 'user', uuid, text, images }, seen(it)));
         break;
       }
       case 'agentMessage':
@@ -871,12 +894,15 @@ export function normalizeTurn(turn) {
       }
       case 'mcpToolCall': {
         items.push({ kind: 'tool', uuid, id: it.id, name: `${it.server}.${it.tool}`, summary: clip(genericToolSummary(it.tool, it.arguments), 1500) });
-        if (it.status && it.status !== 'inProgress') items.push({ kind: 'tool_result', uuid, toolUseId: it.id, isError: it.status === 'failed', text: clip(it.error?.message || textOf(it.result?.content), 3000) });
+        if (it.status && it.status !== 'inProgress') {
+          items.push(withRefs({ kind: 'tool_result', uuid, toolUseId: it.id, isError: it.status === 'failed', text: clip(it.error?.message || textOf(it.result?.content), 3000) }, seen(it)));
+          made(it);
+        }
         break;
       }
       case 'dynamicToolCall': {
         items.push({ kind: 'tool', uuid, id: it.id, name: it.tool, summary: clip(genericToolSummary(it.tool, it.arguments), 1500) });
-        if (it.status && it.status !== 'inProgress') items.push({ kind: 'tool_result', uuid, toolUseId: it.id, isError: it.success === false, text: clip(textOf(it.contentItems), 3000) });
+        if (it.status && it.status !== 'inProgress') items.push(withRefs({ kind: 'tool_result', uuid, toolUseId: it.id, isError: it.success === false, text: clip(textOf(it.contentItems), 3000) }, seen(it)));
         break;
       }
       case 'webSearch':
@@ -885,7 +911,11 @@ export function normalizeTurn(turn) {
         break;
       case 'imageView':
         items.push({ kind: 'tool', uuid, id: it.id, name: 'ViewImage', summary: it.path || '' });
-        items.push({ kind: 'tool_result', uuid, toolUseId: it.id, isError: false, text: '' });
+        items.push(withRefs({ kind: 'tool_result', uuid, toolUseId: it.id, isError: false, text: '' }, seen(it)));
+        break;
+      case 'imageGeneration':
+        // A picture Codex made: part of the reply, full width.
+        if (it.status !== 'failed') made(it);
         break;
       case 'collabAgentToolCall':
         items.push({ kind: 'tool', uuid, id: it.id, name: 'Agent', summary: clip(it.prompt || String(it.tool || ''), 1500) });
