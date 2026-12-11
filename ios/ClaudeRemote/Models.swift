@@ -58,8 +58,9 @@ struct ChatSummary: Codable, Identifiable, Hashable {
     var live: LiveState?
     var provider: String?
     var modelProvider: String?
-    var project: String?      // the project's name: the git repo the chat's folder is in (Codex: its sidebar project)
-    var projectPath: String?  // the project's folder, which tells apart two projects with the same name
+    var project: String?      // the app's own project name (Claude: the chat's folder; Codex and Forge: sidebar project)
+    var repo: String?         // the chat's project: its git repo or folder (Codex: its sidebar project)
+    var projectPath: String?  // that project's folder, which tells apart two projects with the same name
     var parentId: String?     // the chat that started or forked this one (nested under it)
     var preview: String?      // Claude desktop: one-line summary of the last turn
     var outcome: String?      // Claude desktop: how the last turn ended ("completed", "needs_input", "blocked"…)
@@ -159,12 +160,15 @@ struct TranscriptResponse: Codable {
 }
 
 /// A message sent while the chat was working on the Mac; the Mac sends it when that turn ends.
+/// `failed`: it couldn't be sent (`error` says why). It's out of the queue, kept to Retry or dismiss.
 struct WaitingMessage: Codable, Identifiable, Hashable {
     var qid: String
     var text: String
     var images: Int?
     var error: String?
+    var failed: Bool?
     var id: String { qid }
+    var didFail: Bool { failed ?? (error != nil) }
 }
 struct WaitingEvent: Codable { var id: String; var items: [WaitingMessage] }
 
@@ -248,6 +252,13 @@ struct ProviderInfo: Codable, Identifiable, Hashable {
 struct ProjectInfo: Codable, Hashable { var label: String; var path: String? }
 struct ProvidersResponse: Codable { var providers: [ProviderInfo] }
 struct OKResponse: Codable { var ok: Bool? }
+/// Settings the Mac keeps (GET/POST /api/settings). Off unless turned on.
+struct MacSettings: Codable {
+    /// Prompts from the Mac's Claude app and Terminal come to the phone even while someone's at the Mac.
+    var macPromptsAtMac: Bool?
+    /// Claude Code guesses your next message after each reply (an extra request on the plan per turn).
+    var suggestions: Bool?
+}
 
 struct LoginState: Codable { var running: Bool?; var url: String?; var output: String? }
 struct AuthResponse: Codable {

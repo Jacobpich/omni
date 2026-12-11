@@ -195,7 +195,12 @@ struct ApprovalCard: View {
     // A tool's form (an MCP server asking for details), or a page it wants you to open (to sign in, say)
     private var formInput: JSONValue? { approval.input }
     private var isPage: Bool { formInput?["mode"]?.string == "url" }
-    private var pageURL: URL? { formInput?["url"]?.string.flatMap { URL(string: $0) } }
+    /// Only a web page (http or https). Anything else, like a clauderemote:// link that would re-pair this phone, isn't opened.
+    private var pageURL: URL? {
+        guard let u = formInput?["url"]?.string.flatMap({ URL(string: $0) }),
+              let scheme = u.scheme?.lowercased(), scheme == "https" || scheme == "http", u.host() != nil else { return nil }
+        return u
+    }
 
     private var form: some View {
         Group {
@@ -207,14 +212,18 @@ struct ApprovalCard: View {
             if isPage {
                 if let u = pageURL {
                     Text(u.host() ?? u.absoluteString).font(.caption).foregroundStyle(.secondary)
+                } else {
+                    Text("The tool's link isn't a web page, so it can't be opened from here.").font(.caption).foregroundStyle(.secondary)
                 }
                 HStack {
                     Button("Cancel") { answer("cancel") }.buttonStyle(.bordered)
-                    Button("Open page") {
-                        if let u = pageURL { openURL(u) }
-                        answer("allow")
+                    if let u = pageURL {
+                        Button("Open page") {
+                            openURL(u)
+                            answer("allow")
+                        }
+                        .buttonStyle(.filled)
                     }
-                    .buttonStyle(.filled)
                 }
                 .frame(maxWidth: .infinity, alignment: .trailing)
             } else {

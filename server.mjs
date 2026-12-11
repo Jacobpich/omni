@@ -25,7 +25,7 @@ import { Accounts } from './providers/accounts.mjs';
 import { setClaudeProjectDirs } from './providers/links.mjs';
 import { findClaudeFolders } from './providers/claude-folders.mjs';
 import { Suggestions, textKey } from './providers/suggest.mjs';
-import { kindOf, claudeDecision, claudeForm, formResult } from './providers/decisions.mjs';
+import { kindOf, claudeDecision, claudeForm, formResult, macPromptGate, MAC_AWAY_AFTER } from './providers/decisions.mjs';
 import { ForgeVoice, ForgeVoiceLine, refuseUpgrade } from './providers/voice.mjs';
 import { claudeImages, imageRefs, readImage } from './providers/images.mjs';
 import { AgentTracker, AGENT_TOOLS, honestStatus } from './providers/subagents.mjs';
@@ -264,7 +264,9 @@ const usage = new Usage({ claudeBin: () => cliBin(), claudeAccounts: ACCOUNTS_ON
 const push = new Push({ dataDir: DATA_DIR, skipKeyIds: [ascKeyId], teamId: config.push?.teamId, topic: config.push?.topic });
 // Omni Connect answers the hook first; the personal server is the fallback.
 // Claude Code's guess at your next message, gray in the message box.
-const suggestions = new Suggestions({ enabled: config.suggestions !== false });
+// Off unless turned on (Settings › "Suggest my next message"): each guess is an extra model request per turn.
+const suggestOn = () => config.suggestions === true;
+const suggestions = new Suggestions({ enabled: suggestOn() });
 const permHook = new PermissionHook({ port: config.port, rank: EDITION === 'connect' ? 1 : 2, settingsFiles: ACCOUNTS_ON ? CLAUDE_ACCOUNTS.map((a) => path.join(a.dir, 'settings.json')) : null });
 permHook.start();
 
@@ -424,9 +426,12 @@ async function claudeIndex() {
     const acct = accountOf(s.id) || CLAUDE_ACCOUNTS[0];
     s.provider = acct.id;
     if (CLAUDE_ACCOUNTS.length > 1) s.providerName = acct.name;
-    // A desktop chat that moved into a worktree remembers the folder it started in.
+    // `project` is the chat's folder name, as it has always been. `repo` and `projectPath` are its project (its
+    // git repo, or the folder), for the By project list; a desktop chat that moved into a worktree remembers the
+    // folder it started in.
+    s.project = s.cwd ? path.basename(s.cwd) || s.cwd : null;
     const proj = projectOf(desk.get(s.id)?.originCwd || s.cwd);
-    s.project = proj?.name || null;
+    s.repo = proj?.name || null;
     s.projectPath = proj?.path || null;
     list.push(s);
   }
@@ -987,7 +992,7 @@ class Runner {
       permissionMode: this.permissionMode,
       allowDangerouslySkipPermissions: true,
       includePartialMessages: true,
-      promptSuggestions: config.suggestions !== false,
+      promptSuggestions: (this.suggesting = suggestOn()),
       systemPrompt: { type: 'preset', preset: 'claude_code' },
       settingSources: ['user', 'project', 'local'],
       pathToClaudeCodeExecutable: cliBin(),
@@ -1085,7 +1090,7 @@ class Runner {
           this.setState('running');
         } else if (m.type === 'prompt_suggestion') {
           // Claude Code's own guess at your next message; it comes just after the turn's result.
-          if (this.lastText) {
+          if (this.lastText && suggestOn()) {
             suggestions.put(this.id, textKey(this.lastText), m.suggestion);
             if (m.suggestion?.trim()) emit('suggestion', { id: this.id, text: m.suggestion.trim() }, this.id);
           }
@@ -1182,9 +1187,30 @@ class Runner {
 // A message sent while the chat is working in the Claude app or a terminal on the Mac waits here (on the Mac,
 // so leaving the chat on the phone doesn't lose it) and goes out as soon as that turn ends. "Send now" stops
 // the Mac's turn and sends it; Cancel drops it.
-const waitingMsgs = new Map(); // chat id -> [{ qid, text, images, at, model, permissionMode, error }]
-const waitingList = (id) => (waitingMsgs.get(id) || []).map(({ qid, text, images, at, error }) => ({ qid, text, images: images?.length || 0, at, error: error || null }));
+// A message that couldn't be delivered leaves the queue at once, so it never holds up later sends. It stays in
+// the chat's list as failed, with its text, for the person to Retry or dismiss.
+const waitingMsgs = new Map(); // chat id -> [{ qid, text, images, at, model, permissionMode }], still to go
+const failedMsgs = new Map();  // chat id -> [{ qid, text, images, at, model, permissionMode, error }], couldn't go
+const waitingList = (id) => [
+  ...(failedMsgs.get(id) || []).map(({ qid, text, images, at, error }) => ({ qid, text, images: images?.length || 0, at, error, failed: true })),
+  ...(waitingMsgs.get(id) || []).map(({ qid, text, images, at }) => ({ qid, text, images: images?.length || 0, at, error: null, failed: false })),
+];
 function emitWaiting(id) { emit('waiting', { id, items: waitingList(id) }, id); }
+const setList = (map, id, list) => { if (list.length) map.set(id, list); else map.delete(id); };
+/// Puts failed messages (all of them, or the one with `qid`) back at the front of the queue, oldest first.
+function requeueFailed(id, qid) {
+  const failed = failedMsgs.get(id) || [];
+  const back = failed.filter((q) => !qid || q.qid === qid).map(({ error, ...q }) => q);
+  if (!back.length) return 0;
+  setList(failedMsgs, id, failed.filter((q) => qid && q.qid !== qid));
+  waitingMsgs.set(id, [...back, ...(waitingMsgs.get(id) || [])]);
+  return back.length;
+}
+/// Drops a waiting or failed message.
+function dropWaiting(id, qid) {
+  setList(waitingMsgs, id, (waitingMsgs.get(id) || []).filter((q) => q.qid !== qid));
+  setList(failedMsgs, id, (failedMsgs.get(id) || []).filter((q) => q.qid !== qid));
+}
 let waitingT = null, delivering = false;
 function watchWaiting() { if (!waitingT) waitingT = setInterval(deliverWaiting, 2000); }
 async function deliverWaiting() {
@@ -1195,7 +1221,6 @@ async function deliverWaiting() {
     const live = liveProcesses();
     for (const [id, list] of [...waitingMsgs]) {
       if (!list.length) { waitingMsgs.delete(id); continue; }
-      if (list.some((q) => q.error)) continue;               // a failed one waits for Send now
       // Claude Code's own status: 'busy' while it works, 'waiting' on a prompt in the Mac app.
       const st = live.get(id)?.status;
       if (st === 'busy' || st === 'waiting') continue;
@@ -1203,11 +1228,14 @@ async function deliverWaiting() {
     }
   } finally { delivering = false; }
 }
-/** Sends a chat's waiting messages, in order. `stopMac` stops a turn still running on the Mac first. */
+/**
+ * Sends a chat's waiting messages, in order. `stopMac` stops a turn still running on the Mac first. If they
+ * can't go, they move to the chat's failed list (out of the queue) and the error is returned; null when sent.
+ */
 async function sendWaiting(id, stopMac) {
-  const list = waitingMsgs.get(id) || [];
-  if (!list.length) return;
   while (starting.has(id)) await starting.get(id);
+  const list = waitingMsgs.get(id) || [];
+  if (!list.length) return null;
   let release; starting.set(id, new Promise((r) => { release = r; }));
   waitingMsgs.delete(id);
   try {
@@ -1217,20 +1245,31 @@ async function sendWaiting(id, stopMac) {
       const cur = (await sessionIndex(true)).find((x) => x.id === id);
       if (!cur) throw new HttpError(404, { error: 'Unknown chat' });
       const [first] = list;
-      await startClaudeRunner(id, cur, { text: first.text, images: first.images, model: first.model, permissionMode: first.permissionMode, takeover: true, stopMac });
+      // Taking the chat from the Mac only when the owner allows it (config.autoTakeover); otherwise a chat still
+      // open there refuses, as a send would.
+      await startClaudeRunner(id, cur, { text: first.text, images: first.images, model: first.model, permissionMode: first.permissionMode, takeover: takeoverAllowed(), stopMac });
       r = runners.get(id);
       rest = list.slice(1);
     }
     for (const q of rest) r.send(q.text, q.images);
+    return null;
   } catch (e) {
     const message = e?.body?.message || e?.body?.error || e?.message || String(e);
-    waitingMsgs.set(id, [...list.map((q, i) => (i === 0 ? { ...q, error: message } : q)), ...(waitingMsgs.get(id) || [])]);
+    console.log(`chat ${id}: ${list.length} waiting message${list.length > 1 ? 's' : ''} couldn't be sent: ${message}`);
+    failedMsgs.set(id, [...(failedMsgs.get(id) || []), ...list.map((q) => ({ ...q, error: message }))]);
+    return message;
   } finally {
     starting.delete(id); release();
     emitWaiting(id);
     indexCache.at = 0; scheduleSessionsEvent();
   }
 }
+
+/// The settings /api/settings shows and changes.
+const ownerSettings = () => ({ macPromptsAtMac: macPromptsAtMac(), suggestions: suggestOn() });
+
+/// Whether Omni may take a chat from the Mac's Claude app or terminal (config.json's autoTakeover, on unless false).
+const takeoverAllowed = () => config.autoTakeover !== false;
 
 /** Opens a Claude chat here (taking it from the Mac app if it has it open) and sends the first message. */
 async function startClaudeRunner(id, cur, b) {
@@ -1300,14 +1339,20 @@ function macIdleSeconds() {
     return m ? Number(m[1]) / 1e9 : 0;
   } catch { return 0; }
 }
-const AWAY_AFTER = 45;   // seconds without keyboard or mouse before prompts are pushed to the phone
+const AWAY_AFTER = MAC_AWAY_AFTER;   // seconds without keyboard or mouse before prompts go to the phone
 /// Someone to show a prompt from the Mac to: a phone that gets pushes, or Omni open on a phone or this Mac.
 const canShowPrompts = () => push.canReach || clients.size > 0;
-/// A prompt from a Claude app or Terminal chat on the Mac (the hook). Claude's own dialog shows beside a
-/// PermissionRequest hook and stops the hook when it's answered there, so permissions, questions and plans
-/// show in Omni right away, and are pushed to the phone once nobody's at the Mac. An Elicitation hook (an MCP
-/// server's form) runs before Claude shows the form, so a form is held for the phone only while nobody's at
-/// the Mac. 204 = let the Mac ask, 202 = not this server (nothing to show it on).
+/// Settings › "Send Mac prompts to the phone even while I'm at the Mac" (config.json's macPromptsAtMac, off
+/// unless turned on).
+const macPromptsAtMac = () => config.macPromptsAtMac === true;
+/// A prompt from a Claude app or Terminal chat on the Mac (the hook): a permission, a question or a plan
+/// (PermissionRequest), or an MCP server's form (Elicitation). It's held for the phone only while nobody's at
+/// the Mac (no keyboard or mouse for AWAY_AFTER seconds); otherwise, and as soon as someone's back, the hook
+/// answers 204 and Claude asks on the Mac as usual. With macPromptsAtMac on, permissions, questions and plans
+/// are held even while someone's at the Mac (pushed once they're away), counting on Claude showing its own
+/// dialog beside the hook and stopping the hook when it's answered there. A form is never held while someone's
+/// at the Mac: its hook runs before Claude shows the form. 204 = let the Mac ask, 202 = not this server
+/// (nothing to show it on).
 async function holdPermission(req, res, b) {
   // The hook names the chat by Claude Code's own id; its transcript's folder says which account it's in.
   const tp = String(b.transcript_path || '');
@@ -1315,10 +1360,12 @@ async function holdPermission(req, res, b) {
   const form = b.hook_event_name === 'Elicitation';
   const sid = b.session_id ? acct.prefix + String(b.session_id) : '', tool = form ? 'MCP' : String(b.tool_name || '');
   if (!canShowPrompts()) { res.writeHead(202); return res.end(); }
+  const started = Date.now();
   const mine = runners.get(sid);
   const pass = () => { if (!res.writableEnded) { res.writeHead(204); res.end(); } };
+  const gate = (idle) => macPromptGate({ form, idle, atMac: macPromptsAtMac() });
   // Omni's own chats already ask the phone.
-  if ((mine && !mine.closed) || !sid || (form && macIdleSeconds() < AWAY_AFTER)) return pass();
+  if ((mine && !mine.closed) || !sid || !gate(macIdleSeconds()).holds) return pass();
   const input = b.tool_input && typeof b.tool_input === 'object' ? b.tool_input : {};
   const suggestions = Array.isArray(b.permission_suggestions) ? b.permission_suggestions : [];
   let id = null, timer = null, pushed = false;
@@ -1338,14 +1385,18 @@ async function holdPermission(req, res, b) {
   }, { push: false });
   const pushOnce = () => { if (!pushed) { pushed = true; pushApproval(payload).catch(() => {}); } };
   if (macIdleSeconds() >= AWAY_AFTER) pushOnce();
-  const started = Date.now();
   timer = setInterval(() => {
     const idle = macIdleSeconds();
     if (idle >= AWAY_AFTER) pushOnce();
-    // Back at the Mac, a form goes to Claude's own dialog; anything waits at most as long as the hook does.
-    if ((form && idle < 3) || Date.now() - started > 570_000) end(null);
+    // Back at the Mac, it goes to Claude's own dialog; anything waits at most as long as the hook does.
+    if (gate(idle).handsBack || Date.now() - started > 570_000) return end(null);
+    // Answered in Claude's own dialog on the Mac: Claude goes on without the hook but doesn't stop it (tried with
+    // Claude Code 2.1.346 in a terminal), so the box would stay on the phone. Claude marks the chat 'waiting'
+    // while its dialog is up; when its status has moved on since the hook came in, it was answered there.
+    const lp = liveProcesses().get(sid);
+    if (lp && lp.status !== 'waiting' && lp.since > started) end(null);
   }, 2000);
-  res.on('close', () => { if (!res.writableEnded) end(null); });   // the hook was stopped (answered on the Mac)
+  res.on('close', () => { if (!res.writableEnded) end(null); });   // the hook was stopped
   indexCache.at = 0; emit('sessions', {});
 }
 function desktopBusy() {
@@ -1509,8 +1560,14 @@ const AUTH_COOKIE = () => `cr_token=${config.token}; Path=/; Max-Age=31536000; H
 const STATIC = { '/': 'index.html', '/index.html': 'index.html', '/app.js': 'app.js', '/style.css': 'style.css', '/manifest.json': 'manifest.json', '/icon.svg': 'icon.svg', '/icon-192.png': 'icon-192.png', '/icon-512.png': 'icon-512.png', '/sw.js': 'sw.js' };
 const TYPES = { html: 'text/html; charset=utf-8', js: 'text/javascript', css: 'text/css', json: 'application/json', svg: 'image/svg+xml', png: 'image/png' };
 
+/// The request's address, or null when it can't be read (an absolute URL with a bad port, say).
+function requestURL(req) {
+  try { return new URL(req.url, 'http://x'); } catch { return null; }
+}
+
 async function handle(req, res) {
-  const url = new URL(req.url, 'http://x');
+  const url = requestURL(req);
+  if (!url) return send(res, 400, { error: 'bad request' });
   const p = url.pathname;
   if (p === '/manifest.json' && req.method === 'GET') {
     // When the page is already signed in, launch the Home Screen app with the key, so it starts paired.
@@ -1654,6 +1711,17 @@ code{word-break:break-all;font-size:12px;color:#a29f94;display:block;max-width:3
     return send(res, 200, { path: file, size });
   }
 
+  // Settings the phone can change, saved in config.json. Off unless turned on:
+  //   macPromptsAtMac  prompts from the Mac's Claude app and Terminal go to the phone even while someone's at the Mac
+//   suggestions      Claude Code guesses your next message after each turn (from the next turn on)
+  if (p === '/api/settings' && req.method === 'GET') return send(res, 200, ownerSettings());
+  if (p === '/api/settings' && req.method === 'POST') {
+    const b = await body(req, 64 * 1024);
+    for (const k of Object.keys(ownerSettings())) if (typeof b[k] === 'boolean') config[k] = b[k];
+    suggestions.enabled = suggestOn();
+    saveJSON(CONFIG_FILE, config);
+    return send(res, 200, ownerSettings());
+  }
   // Settings › Notifications › "Approve from notifications": installs or removes the Claude Code hook.
   if (p === '/api/push/approvals' && req.method === 'GET') return send(res, 200, { enabled: permHook.installed() });
   if (p === '/api/push/approvals' && req.method === 'POST') {
@@ -1961,17 +2029,22 @@ code{word-break:break-all;font-size:12px;color:#a29f94;display:block;max-width:3
       return send(res, 200, { session: { ...(s || { id }), chosenModel: chatModels()[id] || null }, items, total: all.length, offset, runner: r ? { state: r.state, permissionMode: r.permissionMode, model: r.model, partial: r.partial, ...r.bgInfo() } : null, waiting: waitingList(id), ...chatAgents(id) });
     }
     if (action === 'waiting' && req.method === 'POST') {
-      // { qid, do: 'cancel' } drops a waiting message; { do: 'now' } stops the Mac's turn and sends them all.
+      // { qid, do: 'cancel' } (or 'dismiss') drops a waiting or failed message. { do: 'now' } stops the Mac's
+      // turn and sends them all, failed ones too. { qid, do: 'retry' } tries a failed one again: it waits for
+      // the Mac's turn to end if one's still going, else it goes now.
       const b = await body(req);
-      if (b.do === 'cancel') {
-        const left = (waitingMsgs.get(id) || []).filter((q) => q.qid !== b.qid);
-        if (left.length) waitingMsgs.set(id, left); else waitingMsgs.delete(id);
+      if (b.do === 'cancel' || b.do === 'dismiss') {
+        dropWaiting(id, b.qid);
         emitWaiting(id);
         return send(res, 200, { ok: true });
       }
-      if (b.do === 'now') {
-        await sendWaiting(id, true);
-        const failed = waitingMsgs.get(id)?.[0]?.error;
+      if (b.do === 'now' || b.do === 'retry') {
+        if (!takeoverAllowed()) return send(res, 409, { error: 'open_elsewhere', message: 'Taking chats over from the Mac is turned off, so this message can only go once the chat is free there.' });
+        if (b.do === 'retry' && !requeueFailed(id, b.qid)) return send(res, 404, { error: 'That message is gone.' });
+        if (b.do === 'now') requeueFailed(id);
+        const st = liveProcesses().get(id)?.status;
+        if (b.do === 'retry' && (st === 'busy' || st === 'waiting')) { emitWaiting(id); watchWaiting(); return send(res, 200, { ok: true, waiting: true }); }
+        const failed = await sendWaiting(id, b.do === 'now');
         return failed ? send(res, 500, { error: failed }) : send(res, 200, { ok: true });
       }
       return send(res, 400, { error: 'Unknown action' });
@@ -2005,9 +2078,10 @@ code{word-break:break-all;font-size:12px;color:#a29f94;display:block;max-width:3
         const fresh = await sessionIndex(true);
         const cur = fresh.find(x => x.id === id) || s;
         if (!cur) return send(res, 404, { error: 'Unknown chat' });
-        // Working on the Mac: the message waits on the Mac and goes out when that turn ends
-        // (or earlier messages are still waiting, so this one lines up behind them).
-        if (!b.fork && b.wait !== false && ((cur.live && cur.live.owner !== 'remote' && (cur.live.status === 'running' || cur.live.status === 'needs_you')) || waitingMsgs.get(id)?.length)) {
+        // Working on the Mac: the message waits on the Mac and goes out when that turn ends (or earlier messages
+        // are still waiting, so this one lines up behind them; failed ones aren't waiting and don't count). Only
+        // while the chat may be taken from the Mac: with takeover off it's a 409, as it always was.
+        if (!b.fork && b.wait !== false && takeoverAllowed() && ((cur.live && cur.live.owner !== 'remote' && (cur.live.status === 'running' || cur.live.status === 'needs_you')) || waitingMsgs.get(id)?.length)) {
           const q = { qid: crypto.randomUUID(), text: b.text || '', images: b.images || [], at: Date.now(), model: b.model, permissionMode: b.permissionMode };
           waitingMsgs.set(id, [...(waitingMsgs.get(id) || []), q]);
           remember(id);
@@ -2021,6 +2095,18 @@ code{word-break:break-all;font-size:12px;color:#a29f94;display:block;max-width:3
         } finally { starting.delete(id); release(); }
       }
       if (b.clientId && seenClientIds.has(b.clientId)) return send(res, 200, { id: seenClientIds.get(b.clientId), duplicate: true });
+      // "Suggest my next message" changed since this chat was opened here: it's an option of the Claude Code run,
+      // so an idle chat starts a fresh run (resuming it) for this turn.
+      if (r.suggesting !== suggestOn() && r.state === 'idle' && !r.pending.size) {
+        r.close();
+        let release; starting.set(id, new Promise((res) => { release = res; }));
+        try {
+          const cur = (await sessionIndex(true)).find((x) => x.id === id) || s;
+          const out = await startClaudeRunner(id, cur, { ...b, fork: false });
+          remember(out.id);
+          return send(res, 200, out);
+        } finally { starting.delete(id); release(); }
+      }
       // The model picked for this chat, from this message or an earlier pick, answers from here on.
       const picked = b.model || chatModels()[id];
       if (picked) await r.setModel(picked);
@@ -2087,14 +2173,22 @@ server.requestTimeout = 0;
 server.headersTimeout = 30000;
 
 // WebSockets. Only one so far: a call to Forge's voice line, with the same key as every other route.
+// It runs before any key check, outside the HTTP handler's catch, and nothing catches what it throws: so
+// nothing in it may throw. A request whose address can't be read (`GET http://a:99999/x`) gets a 400.
 function upgrade(req, socket, head) {
   socket.on('error', () => {});
-  const url = new URL(req.url, 'http://x');
-  // Every refusal is logged, so a call that never got through can be looked up here.
-  const from = req.socket.remoteAddress || 'a phone';
-  if (url.pathname !== '/api/voice/forge') { console.log(`voice: no WebSocket at ${url.pathname} for ${from}`); return refuseUpgrade(socket, 404, 'not found'); }
-  if (!authed(req, url)) { console.log(`voice: refused a call from ${from}: its key wasn't accepted`); return refuseUpgrade(socket, 401, 'bad token'); }
-  forgeVoice.relay(req, socket, head).catch(() => refuseUpgrade(socket, 502, "Couldn't reach Forge's voice line on this Mac."));
+  try {
+    const url = requestURL(req);
+    if (!url) return refuseUpgrade(socket, 400, 'bad request');
+    // Every refusal is logged, so a call that never got through can be looked up here.
+    const from = req.socket.remoteAddress || 'a phone';
+    if (url.pathname !== '/api/voice/forge') { console.log(`voice: no WebSocket at ${url.pathname} for ${from}`); return refuseUpgrade(socket, 404, 'not found'); }
+    if (!authed(req, url)) { console.log(`voice: refused a call from ${from}: its key wasn't accepted`); return refuseUpgrade(socket, 401, 'bad token'); }
+    forgeVoice.relay(req, socket, head).catch(() => refuseUpgrade(socket, 502, "Couldn't reach Forge's voice line on this Mac."));
+  } catch (e) {
+    console.error('upgrade failed', e);
+    refuseUpgrade(socket, 400, 'bad request');
+  }
 }
 
 function tailscaleIP() {

@@ -785,10 +785,10 @@ function approvalHTML(a) {
   if (kind === 'form') {
     const i = a.input || {};
     const page = i.mode === 'url';
-    let host = ''; try { host = new URL(i.url).host; } catch {}
+    const link = webPage(i.url);
     return `<div class="approval" data-id="${a.id}"><h4>${esc(a.title || `${i.server || 'A tool'} is asking`)}</h4>
       ${i.message ? `<p>${esc(i.message)}</p>` : ''}
-      ${page ? `${host ? `<p class="muted mono">${esc(host)}</p>` : ''}<div class="btns"><button data-act="cancel">Cancel</button><button class="primary" data-act="open">Open page</button></div>`
+      ${page ? `${link ? `<p class="muted mono">${esc(link.host)}</p>` : `<p class="muted">The tool's link isn't a web page, so it can't be opened from here.</p>`}<div class="btns"><button data-act="cancel">Cancel</button>${link ? '<button class="primary" data-act="open">Open page</button>' : ''}</div>`
         : `<div class="form">${formFieldsHTML(i.schema)}</div><div class="btns"><button data-act="deny">Decline</button><button class="primary" data-act="form">Send</button></div>`}</div>`;
   }
   const title = a.title || `${appName(app)} wants to use ${a.tool}`;
@@ -796,6 +796,10 @@ function approvalHTML(a) {
     <pre>${esc(a.summary)}</pre>${a.blockedPath ? `<p class="muted mono">${esc(a.blockedPath)}</p>` : ''}
     <div class="btns"><button data-act="deny">Deny</button>${a.canAlways ? `<button data-act="always">${esc(a.alwaysLabel || 'Always allow')}</button>` : ''}<button class="primary" data-act="allow">Allow</button></div>
     ${(a.choices || []).length ? `<div class="more">${a.choices.map((c) => `<button data-act="${esc(c.id)}">${esc(c.label)}</button>`).join('')}</div>` : ''}</div>`;
+}
+/// A page a tool wants opened, only if it's a web page (http or https); never javascript:, file: or an app's link.
+function webPage(u) {
+  try { const url = new URL(String(u || '')); return url.protocol === 'https:' || url.protocol === 'http:' ? url : null; } catch { return null; }
 }
 /// A field's choices as [value, label]: `enum` (with `enumNames`), or `oneOf` / `anyOf` of { const, title }.
 function fieldOptions(s = {}) {
@@ -860,7 +864,11 @@ async function answerApproval(card, act) {
     const missing = (a.input?.schema?.required || []).filter((k) => body.content[k] === undefined);
     if (missing.length) return alert(`Fill in: ${missing.map((k) => a.input.schema.properties?.[k]?.title || k).join(', ')}`);
   }
-  if (act === 'open' && a.input?.url) window.open(a.input.url, '_blank', 'noopener');
+  if (act === 'open') {
+    const link = webPage(a.input?.url);
+    if (!link) return;
+    window.open(link.href, '_blank', 'noopener,noreferrer');
+  }
   if (act === 'replan') {
     const why = prompt('What should change in the plan? (optional)', '');
     if (why === null) return;
@@ -932,17 +940,21 @@ async function sendMessage(extra) {
   } finally { $('#sendBtn').disabled = false; }
 }
 // Messages sent while the chat was working on the Mac wait there and go out when that turn ends.
+// One that couldn't be sent is out of the queue: it shows with why, its text kept, to Retry or Dismiss.
 function renderWaiting() {
-  const w = S.waiting || [];
-  if (!w.length) { if ($('#notice').dataset.waiting) { delete $('#notice').dataset.waiting; hideNotice(); } return; }
-  const err = w.find((x) => x.error)?.error;
-  showNotice(`${w.length === 1 ? 'Your message' : `${w.length} messages`} will send when ${appName(S.current)} finishes on the Mac:` +
-    w.map((x) => `<div class="btns"><span style="flex:1">${esc(x.text || '(photos)')}</span><button data-cancel="${esc(x.qid)}">Cancel</button></div>`).join('') +
-    (err ? `<div>Couldn't send: ${esc(err)}</div>` : '') +
-    `<div class="btns"><button class="primary" id="sendNowBtn">Stop the Mac and send now</button></div>`, !!err);
+  const all = S.waiting || [];
+  if (!all.length) { if ($('#notice').dataset.waiting) { delete $('#notice').dataset.waiting; hideNotice(); } return; }
+  const failed = all.filter((x) => x.failed ?? !!x.error), w = all.filter((x) => !(x.failed ?? !!x.error));
+  showNotice(failed.map((x) => `<div>Couldn't send: ${esc(x.error || 'unknown error')}</div>
+      <div class="btns"><span style="flex:1">${esc(x.text || '(photos)')}</span><button data-cancel="${esc(x.qid)}">Dismiss</button><button class="primary" data-retry="${esc(x.qid)}">Retry</button></div>`).join('') +
+    (w.length ? `${w.length === 1 ? 'Your message' : `${w.length} messages`} will send when ${appName(S.current)} finishes on the Mac:` +
+      w.map((x) => `<div class="btns"><span style="flex:1">${esc(x.text || '(photos)')}</span><button data-cancel="${esc(x.qid)}">Cancel</button></div>`).join('') +
+      `<div class="btns"><button class="primary" id="sendNowBtn">Stop the Mac and send now</button></div>` : ''), failed.length > 0);
   $('#notice').dataset.waiting = '1';
   const id = S.current.id;
-  $('#sendNowBtn').onclick = () => api(`/api/sessions/${enc(id)}/waiting`, { body: { do: 'now' } }).catch((e) => showNotice(esc(e.message), true));
+  const act = (body) => api(`/api/sessions/${enc(id)}/waiting`, { body }).catch((e) => showNotice(esc(e.message), true));
+  if ($('#sendNowBtn')) $('#sendNowBtn').onclick = () => act({ do: 'now' });
+  for (const b of $('#notice').querySelectorAll('[data-retry]')) b.onclick = () => act({ do: 'retry', qid: b.dataset.retry });
   for (const b of $('#notice').querySelectorAll('[data-cancel]')) b.onclick = () => api(`/api/sessions/${enc(id)}/waiting`, { body: { do: 'cancel', qid: b.dataset.cancel } }).catch(() => {});
 }
 function showNotice(html, err) { const n = $('#notice'); n.innerHTML = html; n.classList.toggle('err', !!err); n.classList.remove('hidden'); }
@@ -1091,12 +1103,14 @@ $('#newBtn').onclick = async () => {
 };
 
 $('#settingsBtn').onclick = async () => {
-  const a = await api('/api/auth').catch(() => ({}));
+  const [a, mac] = await Promise.all([api('/api/auth').catch(() => ({})), api('/api/settings').catch(() => null)]);
   const canNotify = 'Notification' in window;
   openSheet(`<h3>Settings</h3>
     <div><b>Claude account on this Mac:</b> ${a.loggedIn ? `<span style="color:var(--ok)">signed in</span> <span class="muted">(${esc(a.method || '')})</span>` : '<span style="color:var(--warn)">not signed in</span>'}</div>
     ${a.loggedIn ? '' : '<button class="primary" id="sLogin">Sign in to Claude</button>'}
     <div id="sLoginBox"></div>
+    ${mac ? `<label class="check"><input type="checkbox" id="sSuggest"${mac.suggestions ? ' checked' : ''}> Suggest my next message (Claude)</label>
+    <div class="muted">Claude Code guesses what you'll say next after each reply, shown gray in the message box. Each guess is an extra request on your Claude plan. Starts with the next message.</div>` : ''}
     ${canNotify ? `<div><b>Alerts:</b> ${Notification.permission === 'granted' ? 'on' : `<button id="sNotify">Turn on approval alerts</button>`}</div>` : '<div class="muted">Alerts need the HTTPS address (see README) and Add to Home Screen.</div>'}
     <div class="muted">Add this page to your Home Screen for a full-screen app.</div>
     <div class="btns"><button id="sForget">Forget this device</button><button class="primary" id="sClose">Done</button></div>`);
@@ -1104,6 +1118,10 @@ $('#settingsBtn').onclick = async () => {
   $('#sForget').onclick = async () => { localStorage.removeItem('cr_token'); await fetch('/api/forget', { method: 'POST', headers: TOKEN ? { 'x-token': TOKEN } : {} }).catch(() => {}); location.reload(); };
   if ($('#sNotify')) $('#sNotify').onclick = async () => { await Notification.requestPermission(); closeSheet(); };
   if ($('#sLogin')) $('#sLogin').onclick = startLogin;
+  if ($('#sSuggest')) $('#sSuggest').onchange = async (e) => {
+    try { e.target.checked = (await api('/api/settings', { body: { suggestions: e.target.checked } })).suggestions; }
+    catch (err) { e.target.checked = !e.target.checked; alert(err.message); }
+  };
 };
 async function startLogin() {
   const box = $('#sLoginBox');

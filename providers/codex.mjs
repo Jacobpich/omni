@@ -180,13 +180,17 @@ function codexProjects(home = CODEX_HOME) {
   projectCaches.set(home, entry);
   return entry.list;
 }
+/** The Codex app's sidebar project a folder is in, if any. */
+function sidebarProject(cwd, home = CODEX_HOME) {
+  if (!cwd) return null;
+  return codexProjects(home).find((x) => cwd === x.path || cwd.startsWith(x.path.replace(/\/$/, '') + '/')) || null;
+}
 /**
- * The sidebar project a folder is in, else its git repo or folder: { name, path }. The home folder and the
- * app's dated chat folders are on the trusted list but aren't projects.
+ * For grouping chats by project: the sidebar project a folder is in, else its git repo or folder: { name, path }.
+ * The home folder and the app's dated chat folders are on the trusted list but aren't projects.
  */
 function projectFor(cwd, home = CODEX_HOME) {
-  if (!cwd) return null;
-  const p = codexProjects(home).find((x) => cwd === x.path || cwd.startsWith(x.path.replace(/\/$/, '') + '/'));
+  const p = sidebarProject(cwd, home);
   const root = p && p.path.replace(/\/$/, '');
   return root && root !== HOME && !isScratchFolder(root) ? { name: p.label, path: root } : projectOf(cwd);
 }
@@ -359,7 +363,8 @@ export class CodexProvider {
       id: this.prefix + t.id, provider: this.id, title: t.name || oneLine(t.preview, 120) || 'New chat', cwd: t.cwd,
       lastActivity: (t.updatedAt || t.createdAt || 0) * 1000, createdAt: (t.createdAt || 0) * 1000,
       archived: this.archived.has(t.id), source, model: t.model || null, modelProvider: t.modelProvider,
-      permissionMode: r?.mode || 'default', live, project: proj?.name || null, projectPath: proj?.path || null,
+      // `project` as it has always been (the sidebar project's name); `repo` and `projectPath` for By project.
+      permissionMode: r?.mode || 'default', live, project: sidebarProject(t.cwd, this.home)?.label || null, repo: proj?.name || null, projectPath: proj?.path || null,
       parentId: this.parentOf(t),
     };
   }

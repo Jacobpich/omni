@@ -96,6 +96,8 @@ private struct ChatContent: View {
                     ForEach(chat.waiting) { w in
                         WaitingRow(message: w, appTitle: chat.appTitle) {
                             Task { await chat.waitingAction("now") }
+                        } retry: {
+                            Task { await chat.waitingAction("retry", qid: w.qid) }
                         } cancel: {
                             Task { await chat.waitingAction("cancel", qid: w.qid) }
                         }
@@ -351,10 +353,12 @@ private struct ChatContent: View {
 final class GeoBox { var last: ScrollGeometry? }
 
 /// Your message waiting on the Mac for the chat's turn there to end. Send now stops that turn and sends it.
+/// One that couldn't be sent is no longer waiting: it says why, with Retry and Dismiss, and keeps its text.
 private struct WaitingRow: View {
     let message: WaitingMessage
     let appTitle: String
     var sendNow: () -> Void
+    var retry: () -> Void
     var cancel: () -> Void
     @State private var confirming = false
 
@@ -372,11 +376,16 @@ private struct WaitingRow: View {
                         .background(Color(.secondarySystemFill), in: RoundedRectangle(cornerRadius: 20, style: .continuous))
                         .opacity(0.6)
                 }
-                Text(message.error.map { "Couldn't send: \($0)" } ?? "Sends when \(appTitle) finishes on the Mac")
-                    .font(.caption2).foregroundStyle(message.error == nil ? Color.secondary : Color.red)
+                Text(message.didFail ? "Couldn't send: \(message.error ?? "unknown error")" : "Sends when \(appTitle) finishes on the Mac")
+                    .font(.caption2).foregroundStyle(message.didFail ? Color.red : Color.secondary)
                 HStack(spacing: 14) {
-                    Button("Cancel", role: .destructive, action: cancel)
-                    Button("Send now") { confirming = true }.bold()
+                    if message.didFail {
+                        Button("Dismiss", role: .destructive, action: cancel)
+                        Button("Retry", action: retry).bold()
+                    } else {
+                        Button("Cancel", role: .destructive, action: cancel)
+                        Button("Send now") { confirming = true }.bold()
+                    }
                 }
                 .font(.caption)
                 .buttonStyle(.borderless)

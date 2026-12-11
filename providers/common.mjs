@@ -140,20 +140,20 @@ function findProject(dir) {
 }
 
 /**
- * Gives each project folder one name across apps (an app's own label, like a Codex sidebar project, wins
- * over the folder name), and adds the parent folder when two projects would share a name.
+ * Gives each project folder one name across apps in `repo` (an app's own label, like a Codex sidebar project,
+ * wins over the folder name), and adds the parent folder when two projects would share a name.
  */
 export function nameProjects(list) {
   const names = new Map(); // project path -> name
   for (const s of list) {
-    if (!s.projectPath || !s.project) continue;
-    if (!names.has(s.projectPath) || s.project !== path.basename(s.projectPath)) names.set(s.projectPath, s.project);
+    if (!s.projectPath || !s.repo) continue;
+    if (!names.has(s.projectPath) || s.repo !== path.basename(s.projectPath)) names.set(s.projectPath, s.repo);
   }
   const paths = new Map(); // name -> how many project paths use it
   for (const n of names.values()) paths.set(n, (paths.get(n) || 0) + 1);
   for (const s of list) {
     if (!s.projectPath || !names.has(s.projectPath)) continue;
     const n = names.get(s.projectPath);
-    s.project = paths.get(n) > 1 ? `${n} (${path.basename(path.dirname(s.projectPath))})` : n;
+    s.repo = paths.get(n) > 1 ? `${n} (${path.basename(path.dirname(s.projectPath))})` : n;
   }
 }

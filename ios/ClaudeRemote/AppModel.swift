@@ -521,6 +521,19 @@ final class AppModel {
         if let r: PushStatus = try? await api.get("/api/push") { push = r }
         struct HookState: Codable { var enabled: Bool }
         approveFromMac = (try? await api.get("/api/push/approvals", as: HookState.self))?.enabled
+        macSettings = try? await api.get("/api/settings", as: MacSettings.self)
+    }
+
+    /// Settings kept on the Mac (nil: this Mac's Omni is too old to have them).
+    var macSettings: MacSettings?
+
+    func setMacSetting(_ key: String, _ on: Bool) async {
+        guard let api else { return }
+        let before = macSettings
+        if key == "macPromptsAtMac" { macSettings?.macPromptsAtMac = on }
+        if key == "suggestions" { macSettings?.suggestions = on }
+        do { macSettings = try await api.post("/api/settings", [key: on], as: MacSettings.self) }
+        catch { macSettings = before; lastError = error.localizedDescription }
     }
 
     /// Whether prompts from the Claude app and Terminal on the Mac come to the phone while nobody's at the Mac
