@@ -277,16 +277,12 @@ struct SettingsView: View {
                         Text("Running or needs you").tag("active")
                         Text("Archived chats").tag("archived")
                     }
-                    Picker("Arrange", selection: Binding(get: { app.listArrange }, set: { app.listArrange = $0 })) {
-                        Text("By project").tag("project")
-                        Text("Recent").tag("recent")
-                    }
                     Button("Mark all chats as read") { app.markAllSeen() }
                     Toggle("Show tool steps", isOn: Binding(get: { app.showTools }, set: { app.showTools = $0 }))
                         .tint(.green)
                     NavigationLink("Deleted chats") { DeletedChatsView() }
                 } header: { Text("Chat list") } footer: {
-                    Text("Chats that need you (orange) and running chats (blue) sit at the top. By project lists every other chat under its project (its git repo or folder), the busiest project first, with the chats a chat started folded under it as sub-chats; Recent lists them all under Chats, newest first. A red dot means a chat finished since you last opened it. Swipe right to mark read or unread, left to rename or delete. Deleting only removes a chat from Omni; it stays on the Mac and can be restored. Tool steps are the commands, file reads and searches a chat runs; with them off you see just the conversation.")
+                    Text("Chats that need you (orange) and running chats (blue) sit at the top; every other chat is listed under Chats, newest first, with the chats a chat started folded under it as sub-chats. A red dot means a chat finished since you last opened it. Swipe right to mark read or unread, left to rename or delete. Deleting only removes a chat from Omni; it stays on the Mac and can be restored. Tool steps are the commands, file reads and searches a chat runs; with them off you see just the conversation.")
                 }
                 Section {
                     LabeledContent("Mac", value: app.hostName)
