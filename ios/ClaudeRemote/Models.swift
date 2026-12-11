@@ -124,13 +124,15 @@ struct Item: Codable, Hashable, Identifiable {
     var summary: String?
     var toolUseId: String?
     var isError: Bool?
+    /// Pictures: what a tool step returned (on its result), what you attached, or what a model made (kind "image").
+    var imageRefs: [ImageRef]?
     var pending = false       // our own message, still on its way to the Mac
     var echo = false          // our own message, shown until the Mac's copy of it arrives
 
     var id: UUID { localId }
 
     enum CodingKeys: String, CodingKey {
-        case kind, uuid, text, images, name, summary, toolUseId, isError
+        case kind, uuid, text, images, name, summary, toolUseId, isError, imageRefs
         case toolId = "id"
     }
 }
