@@ -350,8 +350,9 @@ struct AssistantChatView: View {
     @ViewBuilder private func bubble(_ m: AssistantMessage) -> some View {
         if m.role == "user" {
             Text(m.content)
-                .padding(.horizontal, 14).padding(.vertical, 10)
-                .background(Color(.secondarySystemBackground), in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+                .lineSpacing(4)
+                .padding(.horizontal, 18).padding(.vertical, 13)
+                .background(Color.userBubble, in: RoundedRectangle(cornerRadius: 22, style: .continuous))
                 .frame(maxWidth: .infinity, alignment: .trailing)
                 .padding(.leading, 48)
                 .textSelection(.enabled)

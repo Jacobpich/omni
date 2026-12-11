@@ -259,8 +259,11 @@ private struct ChatContent: View {
 
     /// Lazy rows are measured as they appear, so settle twice.
     private func pinToBottom() {
-        // Scrolling to the last row makes it (and its real height) load; then settle on the true bottom.
-        if let last = chat.rows.last?.id { position.scrollTo(id: last, anchor: .bottom) } else { position.scrollTo(edge: .bottom) }
+        // Scroll to the marker under everything (the last row, the live reply and "thinking…"), which makes the
+        // last rows load; then settle on the true bottom. Aiming at the last row instead put it at the bottom
+        // edge, with "thinking…" below the screen, and the follow-up scrolls snapped back: the chat jumped a few
+        // lines every time something arrived while Claude worked.
+        position.scrollTo(id: "bottom", anchor: .bottom)
         for delay in [0.1, 0.3, 0.7] {
             DispatchQueue.main.asyncAfter(deadline: .now() + delay) { if atBottom { position.scrollTo(edge: .bottom) } }
         }
@@ -559,7 +562,7 @@ struct MessageRow: View {
         switch item.kind {
         case "user":
             HStack {
-                Spacer(minLength: 56)
+                Spacer(minLength: 44)
                 VStack(alignment: .trailing, spacing: 6) {
                     if !photos.isEmpty {
                         HStack(spacing: 6) {
@@ -576,9 +579,9 @@ struct MessageRow: View {
                     }
                     if let t = item.text, !t.isEmpty {
                         Text(t).textSelection(.enabled)
-                            .lineSpacing(3)
-                            .padding(.horizontal, 16).padding(.vertical, 11)
-                            .background(Color(.secondarySystemFill), in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+                            .lineSpacing(4)
+                            .padding(.horizontal, 18).padding(.vertical, 13)
+                            .background(Color.userBubble, in: RoundedRectangle(cornerRadius: 22, style: .continuous))
                     }
                     if item.pending {
                         Text("Sending…").font(.caption2).foregroundStyle(.secondary)
@@ -587,7 +590,7 @@ struct MessageRow: View {
                 .opacity(item.pending ? 0.6 : 1)
                 .animation(.easeOut(duration: 0.2), value: item.pending)
             }
-            .padding(.top, 10)          // a little air above each of your messages, so turns read apart
+            .padding(.top, 14).padding(.bottom, 6)   // air around each of your messages, so turns read apart
         case "assistant":
             MarkdownView(text: item.text ?? "")
         case "tool":
