@@ -32,6 +32,8 @@ Put **Omni** in Applications and open it.
 
 The chat list sits on the left and the open chat on the right. Return sends, Shift-Return starts a new line, and ⌘N starts a new chat.
 
+The chat list has a section per project: the git repo a chat's folder is in (a worktree counts as its repo), or the folder itself. A chat that another chat started or forked (the Claude app's "start session" and hand-offs, a Codex fork) is folded under it as a sub-chat. To get one list, newest first, choose Arrange › Recent in Settings › Chat list (on the Mac, also in the menu beside the search field; on the web, the menu beside the filters).
+
 ### Several Claude accounts
 If this Mac runs Claude Code under more than one account (each with its own `CLAUDE_CONFIG_DIR`, say Personal and Work), turn on **Separate Claude accounts** in Omni Connect › Settings › AI tools and add each account's folder. Each one then gets its own tab, chats, sign-in and usage on the phone. It's off unless you turn it on; Apply restarts the server.
 

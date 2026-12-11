@@ -86,6 +86,13 @@ final class AppModel {
     var listFilter: String = UserDefaults.standard.string(forKey: "listFilter") ?? "all" {
         didSet { UserDefaults.standard.set(listFilter, forKey: "listFilter") }
     }
+    /// How the list is laid out: "project" (a section per project, sub-chats under the chat that started them)
+    /// or "recent" (one list, newest first). Chosen in Settings.
+    var listArrange: String = UserDefaults.standard.string(forKey: "listArrange") ?? "project" {
+        didSet { UserDefaults.standard.set(listArrange, forKey: "listArrange") }
+    }
+    /// Chats whose sub-chats are shown in the list (they're folded away until you tap "3 sub-chats").
+    var expandedChats: Set<String> = []
 
     /// Show each command, file read and search in chats. Off: only the conversation, plus one line saying what it's doing.
     var showTools: Bool = UserDefaults.standard.bool(forKey: "showTools") {

@@ -197,6 +197,14 @@ button:disabled { opacity: .5; }
 .session-list li.empty-row { display: block; color: var(--dim); font-size: 13px; padding: 2px 10px 8px 22px; cursor: default; }
 .session-list li.empty-row:hover { background: none; }
 .nest { color: var(--dim); margin-right: -2px; }
+.arrange { margin-left: auto; padding: 3px 6px; border-radius: 8px; border: 1px solid var(--line); background: transparent; color: var(--muted); font-size: 13px; }
+/* "3 sub-chats" under a chat that started others; click to show or hide them. */
+.session-list li.fold { display: flex; gap: 6px; align-items: center; color: var(--muted); font-size: 13px; padding-top: 0; padding-bottom: 8px; margin-top: -4px; }
+.session-list li.fold:hover { background: none; color: var(--text); }
+.session-list li.fold[aria-disabled] { cursor: default; }
+.fold .chev { display: inline-block; width: 8px; color: var(--dim); transition: transform .15s; }
+.fold.open .chev { transform: rotate(90deg); }
+.fold-n.needs { color: var(--accent); }
 
 /* Claude-style transcript: tool runs fold into one grey line, code boxes get a Copy button. */
 .toolgroup { margin: -6px auto 14px; font-size: 14px; color: var(--dim); }

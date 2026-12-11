@@ -8,7 +8,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import readline from 'node:readline';
 import { spawn, execFile } from 'node:child_process';
-import { Feed, clip, oneLine, genericToolSummary, saveUpload, HttpError, HOME, sleep } from './common.mjs';
+import { Feed, clip, oneLine, genericToolSummary, saveUpload, HttpError, HOME, sleep, projectOf, isScratchFolder, readHead } from './common.mjs';
 
 const CODEX_HOME = process.env.CODEX_HOME || path.join(HOME, '.codex');
 const FORGE_HOME = process.env.FORGE_HOME || path.join(HOME, '.forge');
@@ -171,10 +171,15 @@ function codexProjects(home = CODEX_HOME) {
   projectCaches.set(home, entry);
   return entry.list;
 }
+/**
+ * The sidebar project a folder is in, else its git repo or folder: { name, path }. The home folder and the
+ * app's dated chat folders are on the trusted list but aren't projects.
+ */
 function projectFor(cwd, home = CODEX_HOME) {
   if (!cwd) return null;
   const p = codexProjects(home).find((x) => cwd === x.path || cwd.startsWith(x.path.replace(/\/$/, '') + '/'));
-  return p ? p.label : null;
+  const root = p && p.path.replace(/\/$/, '');
+  return root && root !== HOME && !isScratchFolder(root) ? { name: p.label, path: root } : projectOf(cwd);
 }
 export { codexProjects };
 
@@ -264,6 +269,7 @@ export class CodexProvider {
     this.listing = null;
     this.locks = { at: 0, map: new Map(), running: null };
     this.cmdCache = new Map();
+    this.parents = new Map();   // threadId -> the thread it was forked or spawned from (or null)
     this.runners = new Map();   // threadId -> CodexRunner
     this.starting = new Map();
     this.cache = new Map();     // threadId -> { turns: Map, order: [], items, loaded, stamp }
@@ -338,12 +344,32 @@ export class CodexProvider {
     }
     const src = typeof t.source === 'string' ? t.source : Object.keys(t.source || {})[0] || '';
     const source = /^claude[-_]remote$/.test(t.originator || '') ? 'remote' : src === 'vscode' || /desktop/i.test(t.originator || '') ? 'app' : src === 'exec' ? 'exec' : src === 'cli' ? 'cli' : src || this.id;
+    const proj = projectFor(t.cwd, this.home);
     return {
       id: this.prefix + t.id, provider: this.id, title: t.name || oneLine(t.preview, 120) || 'New chat', cwd: t.cwd,
       lastActivity: (t.updatedAt || t.createdAt || 0) * 1000, createdAt: (t.createdAt || 0) * 1000,
       archived: this.archived.has(t.id), source, model: t.model || null, modelProvider: t.modelProvider,
-      permissionMode: r?.mode || 'default', live, project: projectFor(t.cwd, this.home),
+      permissionMode: r?.mode || 'default', live, project: proj?.name || null, projectPath: proj?.path || null,
+      parentId: this.parentOf(t),
     };
+  }
+
+  /**
+   * The chat a thread was forked or spawned from. thread/list leaves forkedFromId empty, so this falls back
+   * to the first line of the thread's file, which names it; read once per thread.
+   */
+  parentOf(t) {
+    const direct = t.forkedFromId || t.parentThreadId;
+    if (direct) return this.prefix + direct;
+    if (!this.parents.has(t.id)) {
+      if (!t.path) return null;
+      const head = readHead(t.path).split('\n')[0];
+      if (!head && fs.existsSync(t.path)) return null;   // not written yet
+      const m = head.match(/"forked_from_id":"([0-9a-f-]{36})"/) || head.match(/"parent_thread_id":"([0-9a-f-]{36})"/);
+      this.parents.set(t.id, m && m[1] !== t.id ? m[1] : null);
+    }
+    const p = this.parents.get(t.id);
+    return p ? this.prefix + p : null;
   }
 
   /** Which chats another program (Codex app, terminal) is holding, from the lock files. */
@@ -597,7 +623,8 @@ export class CodexProvider {
       for (const p of profiles(this.home)) list.push({ id: `profile:${p.name}`, label: `${p.name} profile${p.model ? ` — ${p.model}` : ''}${p.provider ? ` (${p.provider})` : ''}`, group: 'profile' });
       this.infoCache = { at: Date.now(), value: { id: this.id, name: this.name, available: true, models: list, modes: this.flavor.id === 'codex' ? MODES : MODES.map((m) => m.id === 'default' ? { ...m, label: `${this.name} default (your config)` } : m), defaultMode: 'default' } };
     }
-    return { ...this.infoCache.value, projects: codexProjects(this.home).map((p) => ({ label: p.label, path: p.path })) };
+    const projects = codexProjects(this.home).filter((p) => p.path.replace(/\/$/, '') !== HOME && !isScratchFolder(p.path));
+    return { ...this.infoCache.value, projects: projects.map((p) => ({ label: p.label, path: p.path })) };
   }
 }
 

@@ -15,7 +15,7 @@ import { Worker } from 'node:worker_threads';
 import { query, listSessions } from '@anthropic-ai/claude-agent-sdk';
 import QRCode from 'qrcode';
 import { CodexProvider, FLAVORS } from './providers/codex.mjs';
-import { HttpError, withTimeout, pruneUploads, UPLOAD_DIR } from './providers/common.mjs';
+import { HttpError, withTimeout, pruneUploads, UPLOAD_DIR, projectOf, nameProjects, readHead } from './providers/common.mjs';
 import { Assistants } from './providers/assistants.mjs';
 import { AppHub } from './providers/apps.mjs';
 import { Push, ChatWatcher } from './providers/push.mjs';
@@ -322,6 +322,7 @@ function desktopRecords() {
       title: r.title, cwd: r.cwd, archived: !!r.isArchived, model: r.model, effort: r.effort,
       permissionMode: r.permissionMode, lastActivity: r.lastActivityAt || r.createdAt, createdAt: r.createdAt,
       desktopId: acct.prefix + r.sessionId, spawnedFrom: r.spawnedFrom?.sessionId ? acct.prefix + r.spawnedFrom.sessionId : null,
+      forkedFrom: r.forkedFromSessionId ? acct.prefix + r.forkedFromSessionId : null, originCwd: r.originCwd || null,
       // What the desktop app's sidebar shows: a one-line summary of the last turn, and when the chat was last looked at.
       preview: r.postTurnSummary?.status_detail || null, outcome: r.postTurnSummary?.status_category || null,
       needsAction: r.postTurnSummary?.needs_action || null, seenAt: r.lastFocusedAt || null, turnEndAt: r.lastTurnEdgeAt || null,
@@ -347,6 +348,7 @@ async function sessionIndex(force = false) {
     const isTemp = (s) => /^\/(private\/)?(tmp|var\/folders)\//.test(s.cwd || '');
     const list = claude.concat(...others.map((l) => config.showTempChats ? l : l.filter((s) => !isTemp(s) || s.live)));
     list.sort((a, b) => (b.lastActivity || 0) - (a.lastActivity || 0));
+    nameProjects(list);
     indexCache = { at: Date.now(), list };
     return list;
   })();
@@ -370,11 +372,18 @@ async function claudeIndex() {
       source: 'desktop', model: d.model, effort: d.effort, permissionMode: d.permissionMode,
       preview: d.preview, outcome: d.outcome, needsAction: d.needsAction, seenAt: d.seenAt, turnEndAt: d.turnEndAt });
   }
-  // The desktop app nests a chat under the chat that started it; record ids are local_…, ours are CLI ids.
+  // The desktop app nests a chat under the chat that started (or forked) it; record ids are local_…, ours are
+  // CLI ids. A chat another chat launched also says so in the first line of its transcript, which covers an
+  // account without the desktop app.
   const cliOf = new Map([...desk].map(([cli, d]) => [d.desktopId, cli]));
   for (const [id, d] of desk) {
-    const parent = d.spawnedFrom && cliOf.get(d.spawnedFrom);
+    const parent = cliOf.get(d.spawnedFrom) || cliOf.get(d.forkedFrom);
     if (parent && parent !== id && byId.has(id)) byId.get(id).parentId = parent;
+  }
+  for (const s of byId.values()) {
+    if (s.parentId || !s.cwd) continue;
+    const parent = launchedBy(s.id, s.cwd);
+    if (parent && parent !== s.id) s.parentId = parent;
   }
   for (const [id, r] of Object.entries(remoteState.sessions)) {
     if (!accountOf(id)) continue;   // an account no longer in config.json
@@ -396,10 +405,34 @@ async function claudeIndex() {
     const acct = accountOf(s.id) || CLAUDE_ACCOUNTS[0];
     s.provider = acct.id;
     if (CLAUDE_ACCOUNTS.length > 1) s.providerName = acct.name;
-    s.project = s.cwd ? path.basename(s.cwd) || s.cwd : null;
+    // A desktop chat that moved into a worktree remembers the folder it started in.
+    const proj = projectOf(desk.get(s.id)?.originCwd || s.cwd);
+    s.project = proj?.name || null;
+    s.projectPath = proj?.path || null;
     list.push(s);
   }
   return list;
+}
+
+/// The chat that launched this one, from the "derived-from" line Claude Code writes first in a launched
+/// chat's transcript. Read once per chat.
+const launchedFrom = new Map(); // chat id -> parent chat id or null
+function launchedBy(id, cwd) {
+  if (launchedFrom.has(id)) return launchedFrom.get(id);
+  const acct = accountOf(id);
+  if (!acct) return null;
+  // Claude Code keeps a chat's transcript in a folder named after its working folder.
+  const file = path.join(acct.projectsDir, cwd.replace(/[^a-zA-Z0-9]/g, '-'), rawId(id) + '.jsonl');
+  const head = readHead(file);
+  if (!head) { if (!fs.existsSync(file)) launchedFrom.set(id, null); return null; }
+  let parent = null;
+  try {
+    const first = JSON.parse(head.slice(0, head.indexOf('\n')));
+    const from = first.type === 'derived-from' && (first.sessions || []).find((x) => x.via === 'launch' || x.via === 'fork');
+    if (from?.id) parent = acct.prefix + from.id;
+  } catch {}
+  launchedFrom.set(id, parent);
+  return parent;
 }
 
 // ---------- transcript normalization ----------

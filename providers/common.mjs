@@ -1,4 +1,4 @@
-// Shared helpers for the Codex and Forge providers.
+// Shared helpers for the server and the Codex and Forge providers.
 import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
@@ -85,4 +85,75 @@ export function withTimeout(promise, ms, fallback) {
 /** An error the HTTP layer sends as-is (status + JSON body). */
 export class HttpError extends Error {
   constructor(status, body) { super(body?.message || body?.error || `HTTP ${status}`); this.status = status; this.body = body; }
+}
+
+/** The first bytes of a file as text ('' if it can't be read). */
+export function readHead(file, bytes = 4096) {
+  let fd;
+  try {
+    fd = fs.openSync(file, 'r');
+    const buf = Buffer.alloc(bytes);
+    return buf.toString('utf8', 0, fs.readSync(fd, buf, 0, bytes, 0));
+  } catch { return ''; } finally { if (fd != null) try { fs.closeSync(fd); } catch {} }
+}
+
+// ---------- projects ----------
+// A chat's project is the git repo its folder is in, shown by the repo's folder name. A worktree counts as
+// its main repo, so a chat in <repo>/.claude/worktrees/x lands with the rest of <repo>. A folder outside any
+// repo is its own project. Chats in the home folder, a temp folder or a scratch folder have none.
+const projectCache = new Map(); // cwd -> { at, p }
+export function projectOf(cwd) {
+  if (!cwd || typeof cwd !== 'string') return null;
+  const hit = projectCache.get(cwd);
+  if (hit && Date.now() - hit.at < 5 * 60_000) return hit.p;
+  const p = findProject(path.resolve(cwd));
+  projectCache.set(cwd, { at: Date.now(), p });
+  return p;
+}
+// A folder reached through a link is the same project as the folder itself.
+const namedProject = (p) => { try { p = fs.realpathSync(p); } catch {} return { path: p, name: path.basename(p) || p }; };
+const TEMP_RE = /^\/(private\/)?(tmp|var\/folders)(\/|$)/;
+/**
+ * A folder made for one chat rather than a project: temp folders, the Claude app's scratch spaces, and the
+ * Codex app's dated folders for chats with no project (~/Documents/Codex/<date>/<name>).
+ */
+export function isScratchFolder(dir) {
+  return TEMP_RE.test(dir) || dir.includes('/scratch-workspaces/') || /\/Documents\/Codex\/\d{4}-\d{2}-\d{2}(\/|-|$)/.test(dir);
+}
+function findProject(dir) {
+  if (dir === HOME || dir === '/' || TEMP_RE.test(dir)) return null;
+  // Walk up to the nearest .git (never the home folder itself, which may hold dotfiles).
+  for (let d = dir; d !== HOME && d !== path.dirname(d); d = path.dirname(d)) {
+    const git = path.join(d, '.git');
+    let st;
+    try { st = fs.statSync(git); } catch { continue; }
+    if (st.isDirectory()) return namedProject(d);
+    // A worktree's .git is a file: "gitdir: <main repo>/.git/worktrees/<name>".
+    const m = readHead(git, 1024).match(/^gitdir:\s*(.+)$/m);
+    const main = m && path.resolve(d, m[1].trim()).match(/^(.+)\/\.git\/worktrees\/[^/]+\/?$/);
+    return namedProject(main ? main[1] : d);
+  }
+  // No repo found (or a worktree that's since been removed).
+  if (isScratchFolder(dir)) return null;
+  const wt = dir.match(/^(.+?)\/\.claude\/worktrees\/[^/]+/);
+  return namedProject(wt ? wt[1] : dir);
+}
+
+/**
+ * Gives each project folder one name across apps (an app's own label, like a Codex sidebar project, wins
+ * over the folder name), and adds the parent folder when two projects would share a name.
+ */
+export function nameProjects(list) {
+  const names = new Map(); // project path -> name
+  for (const s of list) {
+    if (!s.projectPath || !s.project) continue;
+    if (!names.has(s.projectPath) || s.project !== path.basename(s.projectPath)) names.set(s.projectPath, s.project);
+  }
+  const paths = new Map(); // name -> how many project paths use it
+  for (const n of names.values()) paths.set(n, (paths.get(n) || 0) + 1);
+  for (const s of list) {
+    if (!s.projectPath || !names.has(s.projectPath)) continue;
+    const n = names.get(s.projectPath);
+    s.project = paths.get(n) > 1 ? `${n} (${path.basename(path.dirname(s.projectPath))})` : n;
+  }
 }
