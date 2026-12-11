@@ -1184,12 +1184,12 @@ function send(res, code, body, type = 'application/json') {
   res.end(type === 'application/json' ? JSON.stringify(body) : body);
 }
 /// A picture's bytes. One kept in a chat's history never changes, so it's cached for good; one read from a file
-/// (an image Codex looked at, which may be written again) is checked each time by its size and date.
+/// (an image Codex looked at, which may be written again) is kept a few minutes, then checked by its size and date.
 function sendImage(req, res, img) {
   const headers = { 'content-type': img.type, 'content-length': img.buf.length, 'x-content-type-options': 'nosniff' };
   if (img.file) {
     const etag = `"${img.file.size.toString(36)}-${Math.floor(img.file.mtimeMs).toString(36)}"`;
-    Object.assign(headers, { etag, 'cache-control': 'private, no-cache' });
+    Object.assign(headers, { etag, 'cache-control': 'private, max-age=300' });
     if (req.headers['if-none-match'] === etag) { res.writeHead(304, { etag, 'cache-control': headers['cache-control'] }); return res.end(); }
   } else headers['cache-control'] = 'private, max-age=31536000, immutable';
   res.writeHead(200, headers);
