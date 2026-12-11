@@ -32,10 +32,16 @@ final class ChatModel {
     var shared = false                    // runs in a shared service (none of the current apps do)
     var permissionMode: String?
     var model: String?
-    /// The model picked for this chat in the ⋯ menu; sent with each message so the next reply uses it.
+    /// The model picked for this chat (the model button under the message box, or the ⋯ menu); sent with each
+    /// message so the next reply uses it. The Mac keeps it for the chat too.
     var chosenModel: String? {
-        didSet { UserDefaults.standard.set(chosenModel, forKey: "chatModel." + id) }
+        didSet { Self.keepChosenModel(chosenModel, for: id) }
     }
+    static func keepChosenModel(_ model: String?, for id: String) {
+        UserDefaults.standard.set(model, forKey: "chatModel." + id)
+    }
+    /// The model the next reply uses, as far as the phone knows: the one picked, else the one it runs on.
+    var currentModel: String? { [chosenModel, model, summary?.model].compactMap { $0 }.first { !$0.isEmpty } }
     var loading = true
     var sending = false
     var notice: String?
@@ -85,6 +91,8 @@ final class ChatModel {
         do {
             let r: TranscriptResponse = try await api.get("/api/sessions/\(id)?limit=\(limit)")
             if let s = r.session { summary = s }
+            // Picked on another device or the web page: the Mac's copy is the latest.
+            if let m = r.session?.chosenModel, !m.isEmpty, m != chosenModel { chosenModel = m }
             offset = r.offset ?? 0
             setItems(r.items)
             waiting = r.waiting ?? []
@@ -371,10 +379,14 @@ final class ChatModel {
         let _: OKResponse? = try? await api.post("/api/sessions/\(id)/interrupt")
     }
 
+    /// Picks the model for this chat; it answers from the next message on. The Mac keeps the pick for the chat,
+    /// so the web page and other devices use it too (an older Mac gets it with each message instead).
     func chooseModel(_ m: String) {
         guard !m.isEmpty else { return }
         chosenModel = m
         model = m
+        guard let api = app.api else { return }
+        Task { let _: OKResponse? = try? await api.post("/api/sessions/\(id)/model", ["model": m]) }
     }
 
     func setMode(_ mode: String) async {

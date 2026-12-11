@@ -131,6 +131,8 @@ struct NewChatView: View {
         if !model.isEmpty { body["model"] = model }
         do {
             let r: NewChatResponse = try await api.post("/api/sessions/new", body)
+            // The model picked here stays the chat's model (the button under its message box shows it).
+            if !model.isEmpty, !model.hasPrefix("profile:") { ChatModel.keepChosenModel(model, for: r.id) }
             await app.refresh()
             dismiss()
             app.path = [r.id]
