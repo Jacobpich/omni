@@ -26,7 +26,7 @@ import { setClaudeProjectDirs } from './providers/links.mjs';
 import { findClaudeFolders } from './providers/claude-folders.mjs';
 import { Suggestions, textKey } from './providers/suggest.mjs';
 import { kindOf, claudeDecision, claudeForm, formResult } from './providers/decisions.mjs';
-import { ForgeVoice, refuseUpgrade } from './providers/voice.mjs';
+import { ForgeVoice, ForgeVoiceLine, refuseUpgrade } from './providers/voice.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const HOME = os.homedir();
@@ -230,7 +230,12 @@ const publicURL = () => config.publicURL || publicURLCache || (publicURLCache = 
   return null;
 })());
 const hub = new AppHub({ dataDir: DATA_DIR, publicBase: publicURL });
-const assistants = new Assistants({ dataDir: DATA_DIR });
+// Forge's voice line (Aster), if this Mac runs one: its conversation (Assistants › Aster) and calls to her
+// both go through here. It listens on one address (the Tailscale one, 127.0.0.1 or FORGE_BIND_HOST);
+// `forgeVoiceHost` in config.json points elsewhere.
+const voiceLine = new ForgeVoiceLine({ configHost: () => config.forgeVoiceHost, tailscaleIP: () => tailscaleIP() });
+const forgeVoice = new ForgeVoice({ line: voiceLine });
+const assistants = new Assistants({ dataDir: DATA_DIR, voiceLine });
 // Warm the app hub (scan, phone check, posted links) so the first Apps open doesn't wait for it.
 setTimeout(() => hub.list({ fresh: true }).catch(() => {}), 3000);
 // Chats removed from Omni's list (their files stay on the Mac).
@@ -672,9 +677,6 @@ const PROVIDERS = {
   forge: config.forge === false ? null : new CodexProvider(providerCtx, FLAVORS.forge),
 };
 const PROVIDER_LIST = Object.values(PROVIDERS).filter(Boolean);
-// Forge's voice line (Aster), if this Mac runs one: calls from Forge chats on the phone come through here.
-// It listens on the Tailscale address; `forgeVoiceHost` in config.json points elsewhere.
-const forgeVoice = PROVIDERS.forge ? new ForgeVoice({ hosts: () => [config.forgeVoiceHost, tailscaleIP(), '127.0.0.1'].filter((h, i, a) => h && a.indexOf(h) === i) }) : null;
 /** 'codex:<id>' -> { p: provider, raw: '<id>' }; null for Claude chats (no prefix, or a Claude account's). */
 function route(id) {
   const i = id.indexOf(':');
@@ -1466,7 +1468,7 @@ code{word-break:break-all;font-size:12px;color:#a29f94;display:block;max-width:3
     const [others, voice] = await Promise.all([
       Promise.all(PROVIDER_LIST.map((pv) => withTimeout(pv.info().catch((e) => ({ id: pv.id, name: pv.name, available: false, error: e.message, models: [], modes: [] })), 8000,
         { id: pv.id, name: pv.name, available: false, error: 'Not responding', models: [], modes: [] }))),
-      forgeVoice ? forgeVoice.available() : false,
+      PROVIDERS.forge ? forgeVoice.available() : false,
     ]);
     // `voice`: Forge's voice line answers, so Forge chats offer a call to Aster.
     if (voice) for (const x of others) if (x.id === 'forge' && x.available) x.voice = true;
@@ -1689,8 +1691,10 @@ server.headersTimeout = 30000;
 function upgrade(req, socket, head) {
   socket.on('error', () => {});
   const url = new URL(req.url, 'http://x');
-  if (url.pathname !== '/api/voice/forge' || !forgeVoice) return refuseUpgrade(socket, 404, 'not found');
-  if (!authed(req, url)) return refuseUpgrade(socket, 401, 'bad token');
+  // Every refusal is logged, so a call that never got through can be looked up here.
+  const from = req.socket.remoteAddress || 'a phone';
+  if (url.pathname !== '/api/voice/forge') { console.log(`voice: no WebSocket at ${url.pathname} for ${from}`); return refuseUpgrade(socket, 404, 'not found'); }
+  if (!authed(req, url)) { console.log(`voice: refused a call from ${from}: its key wasn't accepted`); return refuseUpgrade(socket, 401, 'bad token'); }
   forgeVoice.relay(req, socket, head).catch(() => refuseUpgrade(socket, 502, "Couldn't reach Forge's voice line on this Mac."));
 }
 
