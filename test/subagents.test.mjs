@@ -44,7 +44,8 @@ test('a background agent: running, then the main agent ends its turn, then it re
   assert.deepEqual(t.activity(), { mainIdle: true, agents: 1, tasks: 0 });
   assert.equal(honestStatus('running', t.activity()), 'background');
   assert.equal(honestStatus('needs_you', t.activity()), 'needs_you');
-  assert.equal(honestStatus('idle', t.activity()), 'idle');
+  // The Claude app calls it idle then.
+  assert.equal(honestStatus('idle', t.activity()), 'background');
 
   // The hand-back report, then the notification (both queued; the notification's result only points at the report).
   t.add(enqueue(9, handback('a111', '## Bottom line: it maps cleanly\n\nDetails follow.')));

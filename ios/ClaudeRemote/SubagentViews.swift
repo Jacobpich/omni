@@ -337,7 +337,7 @@ private struct SubagentTranscript: View {
                         Text(model.agent?.last.map { "\(activityText($0))…" } ?? "Working…").font(.footnote).foregroundStyle(.secondary)
                     }
                 }
-                if let r = model.agent?.report, !r.isEmpty, model.agent?.running == false {
+                if let r = extraReport {
                     VStack(alignment: .leading, spacing: 6) {
                         Text("Report").font(.footnote.weight(.semibold)).foregroundStyle(.secondary)
                         MarkdownView(text: r)
@@ -354,6 +354,14 @@ private struct SubagentTranscript: View {
         }
         .scrollPosition($position)
         .defaultScrollAnchor(.bottom, for: .initialOffset)
+    }
+
+    /// The agent's report, unless its transcript already ends with it (its last message usually is the report).
+    private var extraReport: String? {
+        guard let a = model.agent, !a.running, let r = a.report, !r.isEmpty else { return nil }
+        func squash(_ s: String) -> String { s.split(whereSeparator: \.isWhitespace).joined(separator: " ") }
+        let last = squash(model.rows.last { $0.kind == "assistant" }?.text ?? "")
+        return !last.isEmpty && last.contains(squash(r)) ? nil : r
     }
 
     private func header(_ a: SubAgent) -> some View {

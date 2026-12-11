@@ -278,9 +278,10 @@ function runningNow(a, alive, since) {
 /**
  * The chat's honest state from its process's state ('running', 'needs_you', 'idle'…) and its activity:
  * 'background' when the main agent has finished its turn and only background agents or tasks are at work.
+ * Claude Code says "busy" then, or (in the Claude app) "idle".
  */
 export function honestStatus(status, act) {
-  if (status !== 'running' || !act?.mainIdle) return status;
+  if ((status !== 'running' && status !== 'idle') || !act?.mainIdle) return status;
   return (act.agents || 0) + (act.tasks || 0) > 0 ? 'background' : status;
 }
 

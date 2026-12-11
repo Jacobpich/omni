@@ -415,7 +415,7 @@ async function claudeIndex() {
       // Claude writes "waiting" (with what for: a permission dialog, a question…) when it's stopped on the person.
       status: lp.status === 'busy' ? 'running' : lp.status === 'waiting' ? 'needs_you' : 'idle', detail: lp.status === 'waiting' ? lp.waitingFor : null };
     else s.live = null;
-    if (lp && s.live?.status === 'running' && s.live.owner !== 'remote') honestLive(s.live, s.id, lp, s.cwd);
+    if (lp && (s.live?.status === 'running' || s.live?.status === 'idle') && s.live.owner !== 'remote') honestLive(s.live, s.id, lp, s.cwd);
     if ((runner?.pending.size || pendingApprovals(s.id)) && s.live) s.live.status = 'needs_you';
     s.permissionMode = (runner && !runner.closed && runner.permissionMode) || chatModes()[s.id] || s.permissionMode || null;
     if (s.title) s.title = String(s.title).replace(/\s+/g, ' ').slice(0, 140);
@@ -828,7 +828,7 @@ function tailLines(file, bytes) {
 
 /**
  * A chat working in the Mac app or a terminal that's only waiting on its background agents says so. Claude Code
- * keeps such a chat "busy" until they finish. Read from the chat's transcript if a phone has it open, else from its
+ * keeps such a chat "busy" until they finish, or (in the Claude app) calls it "idle". Read from the chat's transcript if a phone has it open, else from its
  * last lines (has the main agent finished its turn?) and its agents' own files (which haven't finished yet).
  */
 const macBgCache = new Map(); // chat id -> { key, act }
