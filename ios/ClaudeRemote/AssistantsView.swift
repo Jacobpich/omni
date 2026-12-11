@@ -97,6 +97,16 @@ struct AssistantIcon: View {
     var body: some View {
         if let i = a.icon, ["claude", "codex", "forge"].contains(i) {
             AppIcon(app: i, size: size)
+        } else if a.icon == "aster" {
+            Image("Aster")
+                .resizable()
+                .interpolation(.high)
+                .scaledToFit()
+                .padding(size * 0.1)
+                .frame(width: size, height: size)
+                .background(LinearGradient(colors: [Color(white: 0.22), Color(white: 0.08)], startPoint: .top, endPoint: .bottom),
+                            in: RoundedRectangle(cornerRadius: size * 0.24, style: .continuous))
+                .accessibilityLabel("Aster")
         } else if a.opensInside, let host = a.url.flatMap(URL.init(string:))?.host {
             SiteIcon(domain: host, name: a.name, size: size)
         } else {
@@ -184,13 +194,18 @@ struct AssistantEditor: View {
                 Section {
                     TextField("Name", text: $name)
                     TextField("From (optional)", text: $by, prompt: Text("Made by, e.g. “Sam's harness”"))
-                    Picker("Type", selection: $kind) {
-                        Text("Chat here").tag("chat")
-                        Text("Website").tag("link")
+                    if kind != "aster" {
+                        Picker("Type", selection: $kind) {
+                            Text("Chat here").tag("chat")
+                            Text("Website").tag("link")
+                        }
+                        .pickerStyle(.segmented)
                     }
-                    .pickerStyle(.segmented)
+                } footer: {
+                    if kind == "aster" { Text("Aster is Forge's assistant on your Mac. Omni finds her address and key in Forge's own settings, so there's nothing else to fill in.") }
                 }
-                if kind == "link" {
+                if kind == "aster" {
+                } else if kind == "link" {
                     Section {
                         TextField("https://… or an app link", text: $url)
                             .keyboardType(.URL).textInputAutocapitalization(.never).autocorrectionDisabled()
@@ -249,6 +264,8 @@ struct AssistantChatView: View {
     @State private var streaming = false
     @State private var error: String?
     @State private var task: Task<Void, Never>?
+    /// What Aster is doing while she answers ("Git status", "Looked at TextEdit").
+    @State private var step: String?
     @FocusState private var focused: Bool
 
     private var a: AssistantInfo? { app.assistant(id) }
@@ -292,8 +309,10 @@ struct AssistantChatView: View {
                     }
                     .pickerStyle(.menu)
                 }
-                Button("New conversation", systemImage: "square.and.pencil") { Task { await newConversation() } }
-                    .disabled(streaming || messages.isEmpty)
+                if a?.isAster != true {
+                    Button("New conversation", systemImage: "square.and.pencil") { Task { await newConversation() } }
+                        .disabled(streaming || messages.isEmpty)
+                }
             }
         }
         .edgeSwipeBack { dismiss() }
@@ -301,9 +320,25 @@ struct AssistantChatView: View {
         .toolbar(.hidden, for: .navigationBar)
         .task {
             if app.assistants.isEmpty { await app.loadAssistants() }
-            if let api = app.api, let h: AssistantHistory = try? await api.get("/api/assistants/\(id)/history") { messages = h.messages }
+            await loadHistory()
+            // Aster's conversation also gets calls, jobs finishing and texts from Forge's own apps: keep it current.
+            while a?.isAster == true, !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(6))
+                if !streaming { await loadHistory(quiet: true) }
+            }
         }
         .onDisappear { task?.cancel() }
+    }
+
+    private func loadHistory(quiet: Bool = false) async {
+        guard let api = app.api else { return }
+        do {
+            let h: AssistantHistory = try await api.get("/api/assistants/\(id)/history")
+            if h.messages != messages { messages = h.messages }
+            if quiet, error != nil, !streaming { error = nil }
+        } catch {
+            if !quiet { self.error = error.localizedDescription }
+        }
     }
 
     private func setModel(_ m: String) async {
@@ -322,7 +357,13 @@ struct AssistantChatView: View {
                 .textSelection(.enabled)
         } else {
             Group {
-                if m.content.isEmpty { ProgressView().padding(.vertical, 6) }
+                if m.content.isEmpty {
+                    HStack(spacing: 8) {
+                        ProgressView()
+                        if let step { Text(step).font(.footnote).foregroundStyle(.secondary) }
+                    }
+                    .padding(.vertical, 6)
+                }
                 else { Text((try? AttributedString(markdown: m.content, options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace))) ?? AttributedString(m.content)) }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
@@ -337,7 +378,7 @@ struct AssistantChatView: View {
                 .focused($focused)
                 .padding(.horizontal, 16).padding(.vertical, 12)
             Button {
-                if streaming { task?.cancel() } else { send() }
+                if streaming { stop() } else { send() }
             } label: {
                 Image(systemName: streaming ? "stop.fill" : "arrow.up")
                     .font(.system(size: 16, weight: .bold))
@@ -366,6 +407,8 @@ struct AssistantChatView: View {
             do {
                 for try await o in api.streamLines("/api/assistants/\(id)/chat", ["text": t]) {
                     if let d = o["d"] as? String { messages[messages.count - 1].content += d }
+                    if let r = o["replace"] as? String { messages[messages.count - 1].content = r }
+                    if let s = o["step"] as? String { step = s }
                     if let e = o["error"] as? String { error = e }
                 }
             } catch is CancellationError {
@@ -374,6 +417,15 @@ struct AssistantChatView: View {
             }
             if messages.last?.role == "assistant" && messages.last?.content.isEmpty == true { messages.removeLast() }
             streaming = false
+            step = nil
+        }
+    }
+
+    /// Stops the answer. Aster keeps answering on the Mac unless she's told to stop, so tell her too.
+    private func stop() {
+        task?.cancel()
+        if a?.isAster == true, let api = app.api {
+            Task { let _: [String: Bool]? = try? await api.post("/api/assistants/\(id)/stop") }
         }
     }
 

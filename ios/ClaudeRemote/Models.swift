@@ -332,7 +332,7 @@ struct AssistantInfo: Codable, Identifiable, Hashable {
     let id: String
     var name: String
     var by: String?
-    var kind: String          // "link" or "chat"
+    var kind: String          // "link", "chat", or "aster" (Forge's assistant, through the Mac)
     var url: String?          // link assistants: where they live
     var base: String?         // chat assistants: OpenAI-compatible endpoint, as seen from the Mac
     var model: String?
@@ -344,7 +344,9 @@ struct AssistantInfo: Codable, Identifiable, Hashable {
     var models: [String]?     // chat assistants: the models its endpoint offers
     var error: String?
 
-    var isChat: Bool { kind == "chat" }
+    var isChat: Bool { kind == "chat" || kind == "aster" }
+    /// Forge's Aster: one ongoing conversation kept on the Mac (texts, calls and jobs).
+    var isAster: Bool { kind == "aster" }
     /// Web assistants (Dots, Duet…) run inside Omni in a built-in browser.
     var opensInside: Bool { kind == "link" && (url?.lowercased().hasPrefix("http") ?? false) }
 }

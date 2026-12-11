@@ -69,7 +69,7 @@ struct AssistantCatalog: View {
                             AssistantIcon(a: a, size: 38)
                             VStack(alignment: .leading, spacing: 1) {
                                 Text(a.name).font(.body.weight(.semibold))
-                                Text(a.isChat ? (a.base ?? "Chat endpoint") : (a.url ?? "")).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                                Text(a.isAster ? "Forge on your Mac" : a.isChat ? (a.base ?? "Chat endpoint") : (a.url ?? "")).font(.caption).foregroundStyle(.secondary).lineLimit(1)
                             }
                             Spacer()
                             toggle(on: true, label: "Remove \(a.name)") { Task { await app.deleteAssistant(a) } }

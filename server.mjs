@@ -1061,11 +1061,15 @@ code{word-break:break-all;font-size:12px;color:#a29f94;display:block;max-width:3
     catch (e) { return send(res, 400, { error: 'bad_request', message: e.message }); }
   }
   if (p === '/api/assistants/order' && req.method === 'POST') { assistants.reorder((await body(req)).ids); return send(res, 200, { ok: true }); }
-  const am = p.match(/^\/api\/assistants\/([\w-]+)\/(history|chat|reset|delete|weblog)$/);
+  const am = p.match(/^\/api\/assistants\/([\w-]+)\/(history|chat|reset|delete|weblog|stop)$/);
   if (am) {
     const [, aid, what] = am;
     if (!assistants.get(aid)) return send(res, 404, { error: 'not_found', message: 'No such assistant' });
-    if (what === 'history') return send(res, 200, { messages: assistants.history(aid) });
+    if (what === 'history') {
+      try { return send(res, 200, { messages: await assistants.history(aid) }); }
+      catch (e) { return send(res, 502, { error: 'unreachable', message: e.message }); }
+    }
+    if (what === 'stop' && req.method === 'POST') return send(res, 200, { stopped: assistants.get(aid)?.kind === 'aster' ? await assistants.asterStop() : false });
     if (what === 'weblog' && req.method === 'POST') {
       // What a web assistant's page did on the phone (address, title, errors), for fixing blank pages.
       const b = await body(req);
