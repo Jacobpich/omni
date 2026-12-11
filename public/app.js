@@ -439,7 +439,26 @@ function renderChatHeader() {
   $('#releaseBtn').textContent = a === 'codex' ? 'Let go (so the Codex app can write)' : a === 'forge' ? 'Let go (so the Forge app can write)' : 'Release to Mac app';
   const want = S.runner?.permissionMode || s.permissionMode || providerInfo(a)?.defaultMode || 'default';
   if ([...$('#modeSel').options].some((o) => o.value === want)) $('#modeSel').value = want;
+  // The model menu shows the chat's model; one that isn't in the list (or none known yet) shows as itself.
+  const models = switchableModels(a), cur = currentModel(s), pick = modelChoice(cur, models);
+  const sel = $('#modelSel');
+  sel.querySelector('option[data-other]')?.remove();
+  if (!pick && models.length) sel.insertAdjacentHTML('afterbegin', `<option data-other value="" disabled>${esc(cur ? cur.replace(/^claude-/, '') : 'Default')}</option>`);
+  sel.value = pick ? pick.id : '';
 }
+
+// ---------- the chat's model (beside Permissions in the ⋯ menu) ----------
+/** The models a chat can switch to: the app's list without "Default" and Codex profiles (picked only when a chat starts). */
+const switchableModels = (a) => (providerInfo(a)?.models || []).filter((m) => m.id && !m.id.startsWith('profile:'));
+/** The list entry for a model the Mac named: the same id, a dated one, one with a context suffix ("[1m]"), or an alias ("haiku"). */
+function modelChoice(id, models) {
+  const m = String(id || '').toLowerCase().replace(/\[.*\]$/, '');
+  if (!m) return null;
+  return models.find((x) => x.id.toLowerCase() === m) || models.find((x) => m.startsWith(x.id.toLowerCase() + '-'))
+    || models.find((x) => x.id.toLowerCase().split('-').includes(m)) || null;
+}
+/** The model the next reply uses: the one picked for the chat, else the one it runs on, else the app's default. */
+const currentModel = (s) => s.chosenModel || S.runner?.model || s.model || providerInfo(appOf(s))?.defaultModel || '';
 
 function toolResultsMap(items) {
   const m = new Map();
@@ -840,6 +859,9 @@ function renderModeOptions() {
   $('#modeLabel').firstChild.textContent = 'Permissions\n';
   $('#modeSel').innerHTML = (p.modes || []).map((m) => `<option value="${esc(m.id)}">${esc(m.label)}</option>`).join('');
   $('#modeLabel').classList.toggle('hidden', !(p.modes || []).length);
+  const models = switchableModels(a);
+  $('#modelSel').innerHTML = models.map((m) => `<option value="${esc(m.id)}">${esc(m.label)}</option>`).join('');
+  $('#modelLabel').classList.toggle('hidden', !models.length);
 }
 $('#modeSel').onchange = async (e) => {
   const mode = e.target.value;
@@ -848,6 +870,14 @@ $('#modeSel').onchange = async (e) => {
   // Claude, Codex and Forge change a running session.
   if ((S.runner && S.runner.state !== 'closed' && !S.runner.shared))
     await api(`/api/sessions/${enc(S.current.id)}/mode`, { body: { permissionMode: mode } }).catch(() => {});
+};
+// The Mac keeps the pick for the chat: the next message (from here, the phone or the Mac) uses it.
+$('#modelSel').onchange = async (e) => {
+  const model = e.target.value;
+  if (!model || !S.current) return;
+  S.current.chosenModel = model;
+  renderChatHeader();
+  await api(`/api/sessions/${enc(S.current.id)}/model`, { body: { model } }).catch((err) => showNotice(esc(err.message), true));
 };
 $('#renameBtn').onclick = async () => {
   const t = prompt(isClaude(appOf(S.current)) ? 'Rename chat (shown in Omni):' : `Rename chat (also renames it in ${appName(S.current)}):`, S.current.title);

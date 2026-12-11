@@ -267,6 +267,65 @@ private final class SwipeRules: NSObject, UIGestureRecognizerDelegate {
     }
 }
 
+// MARK: - Model button
+
+/// The models a chat can switch to: the app's list from the Mac, without "Default" and Codex profiles (a profile
+/// can only be picked when a chat starts). The model button and the ⋯ menu share it.
+func switchableModels(_ p: ProviderInfo?) -> [Choice] {
+    (p?.models ?? []).filter { !$0.id.isEmpty && !$0.id.hasPrefix("profile:") }
+}
+
+/// The list entry for a model the Mac named: the same id, a dated one ("claude-haiku-5-5-20261001"), one with
+/// a context suffix ("claude-sonnet-5-5[1m]"), or an alias ("haiku").
+func modelChoice(_ id: String, in models: [Choice]) -> Choice? {
+    let m = id.lowercased().replacingOccurrences(of: #"\[.*\]$"#, with: "", options: .regularExpression)
+    return models.first { $0.id.lowercased() == m }
+        ?? models.first { m.hasPrefix($0.id.lowercased() + "-") }
+        ?? models.first { $0.id.lowercased().split(separator: "-").contains(Substring(m)) }
+}
+
+/// A model's name for tight spots: its label in the app's list ("Sonnet 5.5"), else the id without "claude-".
+func modelShortName(_ id: String, in models: [Choice]) -> String {
+    modelChoice(id, in: models)?.label ?? id.replacingOccurrences(of: "claude-", with: "")
+}
+
+/// Which model answers in this chat, beside the permission mode under the message box. Tap to switch: it applies
+/// from the next message and sticks for the chat. Same look as the mode button; on a narrow phone the name
+/// shortens before anything else does.
+struct ModelMenu: View {
+    let chat: ChatModel
+    @Environment(AppModel.self) private var app
+
+    var body: some View {
+        let p = app.provider(chat.appId)
+        let models = switchableModels(p)
+        if !models.isEmpty {
+            let current = chat.currentModel ?? p?.defaultModel
+            let name = current.map { modelShortName($0, in: models) } ?? "Default"
+            Menu {
+                Section("Model") {
+                    Picker("Model", selection: Binding(
+                        get: { current.flatMap { modelChoice($0, in: models)?.id } ?? current ?? "" },
+                        set: { chat.chooseModel($0) })) {
+                        ForEach(models) { Text($0.label).tag($0.id) }
+                    }
+                }
+            } label: {
+                Text(name)
+                    .font(.footnote.weight(.semibold))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                    .padding(.horizontal, 10).frame(height: 34)
+                    .background(Color(.tertiarySystemFill), in: Capsule())
+            }
+            .layoutPriority(-1)
+            .accessibilityLabel("Model")
+            .accessibilityValue(name)
+        }
+    }
+}
+
 // MARK: - Camera
 
 struct CameraPicker: UIViewControllerRepresentable {

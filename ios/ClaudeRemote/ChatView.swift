@@ -216,10 +216,10 @@ private struct ChatContent: View {
                         .pickerStyle(.menu)
                     }
                     // Which model answers in this chat; applies from the next message.
-                    let models = (app.provider(chat.appId)?.models ?? []).filter { !$0.id.isEmpty && !$0.id.hasPrefix("profile:") }
+                    let models = switchableModels(app.provider(chat.appId))
                     if !models.isEmpty {
                         Picker("Model", systemImage: "cpu", selection: Binding(
-                            get: { chat.chosenModel ?? chat.model ?? chat.summary?.model ?? "" },
+                            get: { chat.currentModel.flatMap { modelChoice($0, in: models)?.id } ?? chat.currentModel ?? "" },
                             set: { chat.chooseModel($0) })) {
                             ForEach(models) { Text($0.label).tag($0.id) }
                         }
@@ -380,6 +380,7 @@ private struct ChatContent: View {
                     }
                     .accessibilityLabel("Add photos")
                     modeChip
+                    ModelMenu(chat: chat)
                     Spacer()
                     sendButton
                 }

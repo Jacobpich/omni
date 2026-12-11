@@ -52,6 +52,7 @@ struct ChatSummary: Codable, Identifiable, Hashable {
     var archived: Bool?
     var source: String?
     var model: String?
+    var chosenModel: String?  // the model picked for this chat under the message box (kept on the Mac)
     var permissionMode: String?
     var live: LiveState?
     var provider: String?

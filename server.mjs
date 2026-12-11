@@ -241,6 +241,14 @@ function rememberMode(id, mode) {
   if (!id || !mode || chatModes()[id] === mode) return;
   chatModes()[id] = mode; saveState();
 }
+// The model picked for each chat (the model button under the message box): every later message uses it,
+// whichever phone, Mac or browser sends it. Codex profiles are only picked when a chat starts, so they're not kept.
+const chatModels = () => (remoteState.models ||= {});
+function rememberModel(id, model) {
+  model = typeof model === 'string' ? model.trim() : '';
+  if (!id || !model || model.startsWith('profile:') || chatModels()[id] === model) return;
+  chatModels()[id] = model; saveState();
+}
 // App Store Connect API key IDs look like push keys but can't push; listed here so they're never adopted.
 const ascKeyId = config.ascKeyId || null;
 const usage = new Usage({ claudeBin: () => cliBin(), claudeAccounts: ACCOUNTS_ON ? CLAUDE_ACCOUNTS.map((a) => ({ id: a.id, custom: a.custom, dir: a.dir })) : null });
@@ -853,7 +861,7 @@ class Runner {
   }
   async interrupt() { try { await this.q.interrupt(); } catch {} }
   async setMode(mode) { this.permissionMode = mode; rememberMode(this.id, mode); try { await this.q.setPermissionMode(mode); } catch {} emit('state', { id: this.id, state: this.state, permissionMode: mode }, this.id); }
-  /// Switch this chat's model (picked in the phone's ⋯ menu); takes effect from the next reply.
+  /// Switch this chat's model (the model button under the message box); takes effect from the next reply.
   async setModel(model) { if (!model || model === this.model) return; this.model = model; try { await this.q.setModel(model); } catch {} emit('state', { id: this.id, state: this.state, model, permissionMode: this.permissionMode }, this.id); }
   close() {
     if (this.closed) return;
@@ -941,7 +949,10 @@ async function startClaudeRunner(id, cur, b) {
   }
   const mode = b.permissionMode || chatModes()[id] || cur.permissionMode || 'default';
   rememberMode(newId, mode);
-  const r = new Runner({ id: newId, cwd: cur.cwd || HOME, model: b.model || cur.model, effort: cur.effort, permissionMode: mode, resume: id, fork: !!b.fork });
+  // The model picked for this chat (with this message, or earlier); else the one the Mac app has for it.
+  const picked = b.model || chatModels()[id];
+  rememberModel(newId, picked);
+  const r = new Runner({ id: newId, cwd: cur.cwd || HOME, model: picked || cur.model, effort: cur.effort, permissionMode: mode, resume: id, fork: !!b.fork });
   runners.set(newId, r);
   r.send(b.text || '', b.images || []);
   indexCache.at = 0; emit('sessions', {});
@@ -1512,6 +1523,7 @@ code{word-break:break-all;font-size:12px;color:#a29f94;display:block;max-width:3
       const pv = PROVIDERS[b.provider];
       if (!pv) return send(res, 400, { error: `Unknown app: ${b.provider}` });
       const r = await pv.create({ ...b, cwd });
+      rememberModel(r.id, b.model);
       indexCache.at = 0; emit('sessions', {});
       return send(res, 200, r);
     }
@@ -1520,6 +1532,7 @@ code{word-break:break-all;font-size:12px;color:#a29f94;display:block;max-width:3
     remoteState.sessions[id] = { title, cwd, createdAt: Date.now(), model: b.model || null };
     saveState();
     rememberMode(id, b.permissionMode);
+    rememberModel(id, b.model);
     const r = new Runner({ id, cwd, model: b.model, permissionMode: b.permissionMode, effort: b.effort });
     runners.set(id, r);
     r.send(b.text || '', b.images || []);
@@ -1534,12 +1547,17 @@ code{word-break:break-all;font-size:12px;color:#a29f94;display:block;max-width:3
     const rt = route(id);
     if (!rt) return send(res, 404, { error: 'That app isn\'t connected' });
     const { p: pv, raw } = rt;
-    if (!action && req.method === 'GET') return send(res, 200, await pv.read(raw, Number(url.searchParams.get('limit')) || 0));
+    if (!action && req.method === 'GET') {
+      const out = await pv.read(raw, Number(url.searchParams.get('limit')) || 0);
+      return send(res, 200, { ...out, session: out.session && { ...out.session, chosenModel: chatModels()[id] || null } });
+    }
     if (action === 'send' && req.method === 'POST') {
       const b = await body(req);
       if (b.clientId && seenClientIds.has(b.clientId)) return send(res, 200, { id: seenClientIds.get(b.clientId), duplicate: true });
       while (starting.has(id)) await starting.get(id);
       if (b.clientId && seenClientIds.has(b.clientId)) return send(res, 200, { id: seenClientIds.get(b.clientId), duplicate: true });
+      // The model picked for this chat goes with every message (Codex sets it on each turn).
+      if (!b.fork) { rememberModel(id, b.model); b.model ||= chatModels()[id]; }
       let release; starting.set(id, new Promise((r) => { release = r; }));
       try {
         const r = await pv.send(raw, b);
@@ -1550,6 +1568,15 @@ code{word-break:break-all;font-size:12px;color:#a29f94;display:block;max-width:3
     }
     if (action === 'interrupt' && req.method === 'POST') { await pv.interrupt(raw); return send(res, 200, { ok: true }); }
     if (action === 'mode' && req.method === 'POST') { const b = await body(req); await pv.setMode(raw, b.permissionMode); return send(res, 200, { ok: true }); }
+    if (action === 'model' && req.method === 'POST') {
+      // Picked under the message box: the next turn uses it, and so does every one after.
+      const b = await body(req);
+      const model = String(b.model || '').trim();
+      if (!model || model.startsWith('profile:')) return send(res, 400, { error: 'Pick a model' });
+      rememberModel(id, model);
+      await pv.setModel(raw, model);
+      return send(res, 200, { ok: true, model });
+    }
     if (action === 'release' && req.method === 'POST') { await pv.release(raw); return send(res, 200, { ok: true }); }
     if (action === 'rename' && req.method === 'POST') {
       const b = await body(req);
@@ -1571,7 +1598,7 @@ code{word-break:break-all;font-size:12px;color:#a29f94;display:block;max-width:3
       const offset = limit && all.length > limit ? all.length - limit : 0;
       const items = offset ? all.slice(offset) : all;
       const r = runners.get(id);
-      return send(res, 200, { session: s || { id }, items, total: all.length, offset, runner: r ? { state: r.state, permissionMode: r.permissionMode, model: r.model, partial: r.partial } : null, waiting: waitingList(id) });
+      return send(res, 200, { session: { ...(s || { id }), chosenModel: chatModels()[id] || null }, items, total: all.length, offset, runner: r ? { state: r.state, permissionMode: r.permissionMode, model: r.model, partial: r.partial } : null, waiting: waitingList(id) });
     }
     if (action === 'waiting' && req.method === 'POST') {
       // { qid, do: 'cancel' } drops a waiting message; { do: 'now' } stops the Mac's turn and sends them all.
@@ -1607,6 +1634,7 @@ code{word-break:break-all;font-size:12px;color:#a29f94;display:block;max-width:3
         seenClientIds.set(b.clientId, sid);
         if (seenClientIds.size > 500) seenClientIds.delete(seenClientIds.keys().next().value);
       };
+      if (!b.fork) rememberModel(id, b.model);
       // A second tap while the first is still starting the chat waits for it instead of starting a twin.
       while (starting.has(id)) await starting.get(id);
       yieldToMac();
@@ -1633,12 +1661,25 @@ code{word-break:break-all;font-size:12px;color:#a29f94;display:block;max-width:3
         } finally { starting.delete(id); release(); }
       }
       if (b.clientId && seenClientIds.has(b.clientId)) return send(res, 200, { id: seenClientIds.get(b.clientId), duplicate: true });
-      if (b.model) await r.setModel(b.model);
+      // The model picked for this chat, from this message or an earlier pick, answers from here on.
+      const picked = b.model || chatModels()[id];
+      if (picked) await r.setModel(picked);
       r.send(b.text || '', b.images || []);
       remember(id);
       return send(res, 200, { id });
     }
     if (action === 'interrupt' && req.method === 'POST') { await runners.get(id)?.interrupt(); return send(res, 200, { ok: true }); }
+    if (action === 'model' && req.method === 'POST') {
+      // Picked under the message box. It's kept for the chat and goes with the next message; a chat sitting
+      // ready here switches now, and one mid-reply switches when the next message goes (not part-way through).
+      const b = await body(req);
+      const model = String(b.model || '').trim();
+      if (!model) return send(res, 400, { error: 'Pick a model' });
+      rememberModel(id, model);
+      const r = runners.get(id);
+      if (r && !r.closed && r.state === 'idle') await r.setModel(model);
+      return send(res, 200, { ok: true, model });
+    }
     if (action === 'mode' && req.method === 'POST') {
       const b = await body(req);
       rememberMode(id, String(b.permissionMode || ''));
