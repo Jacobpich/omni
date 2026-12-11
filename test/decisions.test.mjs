@@ -81,6 +81,9 @@ test('Codex: a command, with a standing rule and hosts offered', () => {
   assert.deepEqual(r.reply({ decision: 'deny' }), { decision: 'decline' });
   // "Approve + Auto" from an older phone still approves.
   assert.deepEqual(r.reply({ decision: 'auto' }), { decision: 'accept' });
+  // A rule for a whole shell script reads as the script, on one line.
+  const sh = codexRequest('item/commandExecution/requestApproval', { command: 'x', proposedExecpolicyAmendment: ['/bin/zsh', '-lc', "set -C\nprintf '%s' hi > out.txt"] });
+  assert.equal(sh.payload.choices[0].label, "Always allow commands starting with set -C printf '%s' hi > out.txt");
 });
 
 test('Codex: only the answers it offers', () => {

@@ -28,6 +28,13 @@ export function shellText(command) {
   return c;
 }
 
+/** A command rule as one short line: ['/bin/zsh', '-lc', 'git status'] -> "git status". */
+function ruleText(rule) {
+  const words = /^\/bin\/(ba|z)?sh$/.test(rule[0]) && rule[1] === '-lc' && rule.length > 2 ? rule.slice(2) : rule;
+  const t = words.join(' ').replace(/\s+/g, ' ').trim();
+  return t.length > 60 ? `${t.slice(0, 59)}…` : t;
+}
+
 const isObj = (v) => !!v && typeof v === 'object' && !Array.isArray(v);
 
 // ---------- Claude ----------
@@ -108,7 +115,7 @@ export function codexRequest(method, p = {}, { name = 'Codex', items = new Map()
       const rule = Array.isArray(p.proposedExecpolicyAmendment) && p.proposedExecpolicyAmendment.length && offers('acceptWithExecpolicyAmendment') ? p.proposedExecpolicyAmendment : null;
       const hosts = (Array.isArray(p.proposedNetworkPolicyAmendments) ? p.proposedNetworkPolicyAmendments : []).filter((a) => a?.host && offers('applyNetworkPolicyAmendment'));
       const choices = [];
-      if (rule) choices.push({ id: 'rule', label: `Always allow commands starting with ${rule.join(' ')}` });
+      if (rule) choices.push({ id: 'rule', label: `Always allow commands starting with ${ruleText(rule)}` });
       hosts.forEach((a, i) => choices.push(a.action === 'deny' ? { id: `host${i}`, label: `Always block ${a.host}`, deny: true } : { id: `host${i}`, label: `Always allow ${a.host}` }));
       const lines = [];
       if (cmd) lines.push(`$ ${cmd}`);
