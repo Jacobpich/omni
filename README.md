@@ -32,6 +32,11 @@ Put **Omni** in Applications and open it.
 
 The chat list sits on the left and the open chat on the right. Return sends, Shift-Return starts a new line, and ⌘N starts a new chat.
 
+The chat list has a section per project: the git repo a chat's folder is in (a worktree counts as its repo), or the folder itself. A chat that another chat started or forked (the Claude app's "start session" and hand-offs, a Codex fork) is folded under it as a sub-chat. To get one list, newest first, choose Arrange › Recent in Settings › Chat list (on the Mac, also in the menu beside the search field; on the web, the menu beside the filters).
+
+### Several Claude accounts
+If this Mac runs Claude Code under more than one account (each with its own `CLAUDE_CONFIG_DIR`, say Personal and Work), turn on **Separate Claude accounts** in Omni Connect › Settings › AI tools and add each account's folder. Each one then gets its own tab, chats, sign-in and usage on the phone. It's off unless you turn it on; Apply restarts the server.
+
 ### Notifications
 To get notifications on the lock screen, the Mac needs the Apple Push key of whoever publishes your copy of the iPhone app: a file named `AuthKey_XXXXXXXXXX.p8`, plus that developer's Team ID. Add them in Omni Connect › Settings › Notifications. Each Mac sends its own notifications straight to Apple.
 
@@ -78,6 +83,7 @@ Environment variables: `OMNI_DATA_DIR` (data folder), `OMNI_EDITION` (`connect` 
 - **Codex** (`providers/codex.mjs`) reads chats with `codex app-server` and runs a chat with an app-server of its own. Codex lets only one program write to a chat at a time: if the Codex app or a terminal has it open, close it there or use **Send as a copy**.
 - **OpenCode** (`providers/opencode.mjs`) talks to the OpenCode background service and starts it if needed. OpenCode chats are shared live between the OpenCode app and the phone.
 - To turn one off, set `"codex": false` or `"opencode": false` in the data folder's `config.json` and restart.
+- **Calls to Aster** (`providers/voice.mjs`): if the Mac runs Forge's voice line (`forge-voice`), Forge chats get a phone button. The phone opens `/api/voice/forge` with its Omni key, and the server passes the call through to the voice line with Forge's own token (`~/.forge/ws-token`). The button shows only while the voice line answers `GET /health`. It looks on the Mac's Tailscale address, then 127.0.0.1; set `"forgeVoiceHost"` in `config.json` to use another.
 
 ## Security
 - The server listens only on 127.0.0.1 and the Mac's Tailscale address, never on your Wi-Fi network.

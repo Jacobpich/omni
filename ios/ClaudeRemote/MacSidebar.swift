@@ -56,25 +56,55 @@ struct MacSidebarHeader: View {
     }
 
     private var searchRow: some View {
-        HStack(spacing: 10) {
-            Image(systemName: "magnifyingglass").frame(width: 22).foregroundStyle(.secondary)
-            TextField("Search chats", text: $search)
-                .textFieldStyle(.plain)
-                .focused(searching)
-                .autocorrectionDisabled()
-                .onKeyPress(.escape) { search = ""; searching.wrappedValue = false; return .handled }
-            if !search.isEmpty {
-                Button { search = "" } label: { Image(systemName: "xmark.circle.fill") }
-                    .buttonStyle(.plain).foregroundStyle(.secondary)
-                    .accessibilityLabel("Clear search")
-            } else {
-                Text("⌘F").font(.caption).foregroundStyle(.tertiary)
+        HStack(spacing: 4) {
+            HStack(spacing: 10) {
+                Image(systemName: "magnifyingglass").frame(width: 22).foregroundStyle(.secondary)
+                TextField("Search chats", text: $search)
+                    .textFieldStyle(.plain)
+                    .focused(searching)
+                    .autocorrectionDisabled()
+                    .onKeyPress(.escape) { search = ""; searching.wrappedValue = false; return .handled }
+                if !search.isEmpty {
+                    Button { search = "" } label: { Image(systemName: "xmark.circle.fill") }
+                        .buttonStyle(.plain).foregroundStyle(.secondary)
+                        .accessibilityLabel("Clear search")
+                } else {
+                    Text("⌘F").font(.caption).foregroundStyle(.tertiary)
+                }
             }
+            .font(.body)
+            .padding(.horizontal, 10).frame(height: 34)
+            .background(Color.primary.opacity(searching.wrappedValue ? 0.08 : 0.04), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+            listMenu
         }
-        .font(.body)
-        .padding(.horizontal, 10).frame(height: 34)
-        .background(Color.primary.opacity(searching.wrappedValue ? 0.08 : 0.04), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
         .padding(.vertical, 2)
+    }
+
+    /// How the chat list is laid out (by project or most recent) and which chats it shows; also in Settings.
+    private var listMenu: some View {
+        Menu {
+            Picker("Arrange", selection: Binding(get: { app.listArrange }, set: { app.listArrange = $0 })) {
+                Text("By project").tag("project")
+                Text("Recent").tag("recent")
+            }
+            .pickerStyle(.inline)
+            Picker("Show", selection: Binding(get: { app.listFilter }, set: { app.listFilter = $0 })) {
+                Text("Recent chats").tag("all")
+                Text("Running or needs you").tag("active")
+                Text("Archived chats").tag("archived")
+            }
+            .pickerStyle(.inline)
+        } label: {
+            Image(systemName: app.listFilter == "all" ? "line.3.horizontal.decrease" : "line.3.horizontal.decrease.circle.fill")
+                .foregroundStyle(app.listFilter == "all" ? Color.secondary : Color.accentColor)
+                .frame(width: 34, height: 34)
+                .contentShape(Rectangle())
+        }
+        .menuIndicator(.hidden)
+        .buttonStyle(.plain)
+        .fixedSize()
+        .help("Arrange and filter chats")
+        .accessibilityLabel("Arrange and filter chats")
     }
 
     /// Which app's chats to show, one roomy row each: icon, name, this week's plan usage, and a count of

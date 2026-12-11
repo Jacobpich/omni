@@ -56,8 +56,9 @@ struct ChatSummary: Codable, Identifiable, Hashable {
     var live: LiveState?
     var provider: String?
     var modelProvider: String?
-    var project: String?      // the app's own project name (Claude: folder; Codex and Forge: sidebar project)
-    var parentId: String?     // Claude: the chat that started this one (nested under it, as on the Mac)
+    var project: String?      // the project's name: the git repo the chat's folder is in (Codex: its sidebar project)
+    var projectPath: String?  // the project's folder, which tells apart two projects with the same name
+    var parentId: String?     // the chat that started or forked this one (nested under it)
     var preview: String?      // Claude desktop: one-line summary of the last turn
     var outcome: String?      // Claude desktop: how the last turn ended ("completed", "needs_input", "blocked"…)
     var needsAction: String?  // Claude desktop: what it needs from you, if anything
@@ -231,6 +232,8 @@ struct ProviderInfo: Codable, Identifiable, Hashable {
     var kind: String?
     /// A short name for tight spots, e.g. "Work".
     var short: String?
+    /// Forge only: the Mac's Forge voice line answers, so Forge chats can call Aster.
+    var voice: Bool?
 }
 struct ProjectInfo: Codable, Hashable { var label: String; var path: String? }
 struct ProvidersResponse: Codable { var providers: [ProviderInfo] }
@@ -401,7 +404,7 @@ struct AssistantInfo: Codable, Identifiable, Hashable {
     let id: String
     var name: String
     var by: String?
-    var kind: String          // "link" or "chat"
+    var kind: String          // "link", "chat", or "aster" (Forge's assistant, through the Mac)
     var url: String?          // link assistants: where they live
     var base: String?         // chat assistants: OpenAI-compatible endpoint, as seen from the Mac
     var model: String?
@@ -413,7 +416,9 @@ struct AssistantInfo: Codable, Identifiable, Hashable {
     var models: [String]?     // chat assistants: the models its endpoint offers
     var error: String?
 
-    var isChat: Bool { kind == "chat" }
+    var isChat: Bool { kind == "chat" || kind == "aster" }
+    /// Forge's Aster: one ongoing conversation kept on the Mac (texts, calls and jobs).
+    var isAster: Bool { kind == "aster" }
     /// Web assistants (Dots, Duet…) run inside Omni in a built-in browser.
     var opensInside: Bool { kind == "link" && (url?.lowercased().hasPrefix("http") ?? false) }
 }

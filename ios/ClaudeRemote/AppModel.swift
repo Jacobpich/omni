@@ -86,6 +86,13 @@ final class AppModel {
     var listFilter: String = UserDefaults.standard.string(forKey: "listFilter") ?? "all" {
         didSet { UserDefaults.standard.set(listFilter, forKey: "listFilter") }
     }
+    /// How the list is laid out: "project" (a section per project, sub-chats under the chat that started them)
+    /// or "recent" (one list, newest first). Chosen in Settings.
+    var listArrange: String = UserDefaults.standard.string(forKey: "listArrange") ?? "project" {
+        didSet { UserDefaults.standard.set(listArrange, forKey: "listArrange") }
+    }
+    /// Chats whose sub-chats are shown in the list (they're folded away until you tap "3 sub-chats").
+    var expandedChats: Set<String> = []
 
     /// Show each command, file read and search in chats. Off: only the conversation, plus one line saying what it's doing.
     var showTools: Bool = UserDefaults.standard.bool(forKey: "showTools") {
@@ -266,12 +273,17 @@ final class AppModel {
         Task { await refresh(); await checkAuth(); await loadProviders(); await setupNotifications() }
         Task { await loadApps(); await loadApps(phone: true) }   // cached list first, then what the phone has now
         streamTask = Task { [weak self] in
-            var delay: UInt64 = 1
+            var delay: UInt64 = 1, reconnect = false
             while !Task.isCancelled {
                 do {
                     for try await (event, data) in api.events(session: nil) {
                         guard let self else { return }
-                        if !self.connected { self.connected = true; delay = 1; await self.refresh(); await self.syncApprovals() }
+                        if !self.connected {
+                            self.connected = true; delay = 1; await self.refresh(); await self.syncApprovals()
+                            // Back after a drop: the Mac's server may have restarted with other apps (say a Claude account turned on).
+                            if reconnect { await self.loadProviders() }
+                            reconnect = true
+                        }
                         self.handleGlobal(event, data)
                     }
                 } catch {}

@@ -41,6 +41,7 @@ private struct ChatContent: View {
     @State private var macMessage: String?
     @State private var newTitle = ""
     @State private var clientId = UUID().uuidString
+    @State private var calling = false
     /// How many of the latest rows are laid out. They're laid out in full (not lazily), so the chat's height is
     /// exact and it opens on the real bottom instead of blank space; earlier rows are one tap away.
     @State private var window = 80
@@ -195,6 +196,11 @@ private struct ChatContent: View {
                 }
             }
             ToolbarItemGroup(placement: .topBarTrailing) {
+                // Forge chats: call Aster on Forge's voice line, when the Mac has one.
+                if chat.appId == "forge", app.provider("forge")?.voice == true {
+                    Button { calling = true } label: { Image(systemName: "phone") }
+                        .accessibilityLabel("Call Aster")
+                }
                 Menu {
                     let modes = app.provider(chat.appId)?.modes ?? []
                     if !modes.isEmpty {
@@ -264,6 +270,11 @@ private struct ChatContent: View {
         .photosPicker(isPresented: $showLibrary, selection: $picks, maxSelectionCount: 6, matching: .any(of: [.images, .videos]))
         .fullScreenCover(isPresented: $showCamera) {
             CameraPicker { img in addImages([img]) }.ignoresSafeArea()
+        }
+        .fullScreenCover(isPresented: $calling) { VoiceCallView() }
+        // The call screen covered the chat, which stops its live updates: pick them up again.
+        .onChange(of: calling) { _, on in
+            if !on { chat.connect(); Task { await chat.load() } }
         }
     }
 
