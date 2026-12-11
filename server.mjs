@@ -1182,8 +1182,14 @@ const AUTH_COOKIE = () => `cr_token=${config.token}; Path=/; Max-Age=31536000; H
 const STATIC = { '/': 'index.html', '/index.html': 'index.html', '/app.js': 'app.js', '/style.css': 'style.css', '/manifest.json': 'manifest.json', '/icon.svg': 'icon.svg', '/icon-192.png': 'icon-192.png', '/icon-512.png': 'icon-512.png', '/sw.js': 'sw.js' };
 const TYPES = { html: 'text/html; charset=utf-8', js: 'text/javascript', css: 'text/css', json: 'application/json', svg: 'image/svg+xml', png: 'image/png' };
 
+/// The request's address, or null when it can't be read (an absolute URL with a bad port, say).
+function requestURL(req) {
+  try { return new URL(req.url, 'http://x'); } catch { return null; }
+}
+
 async function handle(req, res) {
-  const url = new URL(req.url, 'http://x');
+  const url = requestURL(req);
+  if (!url) return send(res, 400, { error: 'bad request' });
   const p = url.pathname;
   if (p === '/manifest.json' && req.method === 'GET') {
     // When the page is already signed in, launch the Home Screen app with the key, so it starts paired.
@@ -1688,14 +1694,22 @@ server.requestTimeout = 0;
 server.headersTimeout = 30000;
 
 // WebSockets. Only one so far: a call to Forge's voice line, with the same key as every other route.
+// It runs before any key check, outside the HTTP handler's catch, and nothing catches what it throws: so
+// nothing in it may throw. A request whose address can't be read (`GET http://a:99999/x`) gets a 400.
 function upgrade(req, socket, head) {
   socket.on('error', () => {});
-  const url = new URL(req.url, 'http://x');
-  // Every refusal is logged, so a call that never got through can be looked up here.
-  const from = req.socket.remoteAddress || 'a phone';
-  if (url.pathname !== '/api/voice/forge') { console.log(`voice: no WebSocket at ${url.pathname} for ${from}`); return refuseUpgrade(socket, 404, 'not found'); }
-  if (!authed(req, url)) { console.log(`voice: refused a call from ${from}: its key wasn't accepted`); return refuseUpgrade(socket, 401, 'bad token'); }
-  forgeVoice.relay(req, socket, head).catch(() => refuseUpgrade(socket, 502, "Couldn't reach Forge's voice line on this Mac."));
+  try {
+    const url = requestURL(req);
+    if (!url) return refuseUpgrade(socket, 400, 'bad request');
+    // Every refusal is logged, so a call that never got through can be looked up here.
+    const from = req.socket.remoteAddress || 'a phone';
+    if (url.pathname !== '/api/voice/forge') { console.log(`voice: no WebSocket at ${url.pathname} for ${from}`); return refuseUpgrade(socket, 404, 'not found'); }
+    if (!authed(req, url)) { console.log(`voice: refused a call from ${from}: its key wasn't accepted`); return refuseUpgrade(socket, 401, 'bad token'); }
+    forgeVoice.relay(req, socket, head).catch(() => refuseUpgrade(socket, 502, "Couldn't reach Forge's voice line on this Mac."));
+  } catch (e) {
+    console.error('upgrade failed', e);
+    refuseUpgrade(socket, 400, 'bad request');
+  }
 }
 
 function tailscaleIP() {
