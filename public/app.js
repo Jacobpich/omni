@@ -359,6 +359,7 @@ $('#appTabs').onclick = (e) => {
 // ---------- chat ----------
 async function openSession(id, { push = true } = {}) {
   const s = S.sessions.find((x) => x.id === id) || { id, title: 'Chat' };
+  hideTerminal();
   S.current = s; S.items = []; S.partial = ''; S.runner = null; S.showFrom = 0; S.pendingMode = null;
   $('#emptyChat').classList.add('hidden');
   $('#chat').classList.remove('hidden');
@@ -424,7 +425,11 @@ function closeChat() {
   renderList();
 }
 $('#backBtn').onclick = () => { if (history.state?.id) history.back(); else closeChat(); };
-window.onpopstate = (e) => { if (e.state?.id) openSession(e.state.id, { push: false }); else closeChat(); };
+window.onpopstate = (e) => {
+  if (e.state?.term) showTerminal(e.state.term, { push: false });
+  else if (e.state?.id) openSession(e.state.id, { push: false });
+  else { hideTerminal(); closeChat(); }
+};
 
 function currentState() {
   const live = S.current?.live;
@@ -981,7 +986,12 @@ function showNotice(html, err) { const n = $('#notice'); n.innerHTML = html; n.c
 function hideNotice() { $('#notice').classList.add('hidden'); }
 
 $('#stopBtn').onclick = () => S.current && api(`/api/sessions/${enc(S.current.id)}/interrupt`, { body: {} }).catch(() => {});
-$('#menuBtn').onclick = (e) => { e.stopPropagation(); $('#chatMenu').classList.toggle('hidden'); };
+$('#menuBtn').onclick = (e) => {
+  e.stopPropagation();
+  $('#termHereBtn').classList.toggle('hidden', !T.supported || !S.current?.cwd);
+  $('#chatMenu').classList.toggle('hidden');
+};
+$('#termHereBtn').onclick = () => { $('#chatMenu').classList.add('hidden'); if (S.current?.cwd) openTerminal(S.current.cwd); };
 document.addEventListener('click', (e) => {
   const b = e.target.closest('.codebox .copy');
   if (!b) return;
@@ -1180,6 +1190,10 @@ async function boot() {
   loadProviders().then(() => { renderList(); if (S.current) { renderModeOptions(); renderChatHeader(); } });
   const m = location.hash.match(/c=([^&]+)/);
   if (m) openSession(decodeURIComponent(m[1]), { push: false });
+  loadTerminals().then(() => {
+    const t = location.hash.match(/^#t=([\w-]+)/);
+    if (t && !S.current) showTerminal(t[1], { push: false });
+  });
   setInterval(() => loadSessions(false), 10000);
   setInterval(renderList, 60000);
 }
@@ -1188,6 +1202,7 @@ document.addEventListener('visibilitychange', () => {
     loadSessions(true);
     if (S.current) { connectSession(S.current.id); refreshTranscript(false); }
     if (S.globalEs?.readyState === 2) connectGlobal();
+    if (T.id && !T.ws && !T.ended) connectTerm();
   }
 });
 if ('serviceWorker' in navigator && location.protocol === 'https:') navigator.serviceWorker.register('/sw.js').catch(() => {});
@@ -1330,3 +1345,252 @@ document.addEventListener('click', (e) => {
   const chatId = row.closest('#agentPanel') ? P.chatId : S.current?.id;
   if (chatId) openAgent(chatId, row.dataset.agent);
 });
+
+// ---------- terminal ----------
+// A shell on the Mac (providers/terminal.mjs), drawn by xterm.js (public/vendor/xterm), which loads when the first
+// one opens. The Mac keeps a shell running for a while after this page lets go, so coming back picks it up again.
+const T = {
+  supported: false, allowed: false, list: [], folder: '',
+  lib: null, term: null, fit: null,
+  id: null, ws: null, live: false, ended: false, retry: 0, timer: null, ctrl: false, command: '', cwd: '',
+  size: Math.min(24, Math.max(9, +localStorage.getItem('cr_term_size') || 13)),
+};
+const termBytes = new TextEncoder();
+const TERM_COLORS = ['black', 'red', 'green', 'yellow', 'blue', 'magenta', 'cyan', 'white',
+  'brightBlack', 'brightRed', 'brightGreen', 'brightYellow', 'brightBlue', 'brightMagenta', 'brightCyan', 'brightWhite'];
+// The iPhone app's colours (TerminalTheme), so a shell looks the same everywhere.
+const TERM_DARK = ['#48484A', '#FF6B60', '#5DD36F', '#E8C26A', '#5E9EFF', '#D08CFF', '#5AC8E0', '#D1D1D6',
+  '#8E8E93', '#FF8F87', '#8DE89A', '#FFDE8A', '#95BFFF', '#E2B2FF', '#8FE2F4', '#FFFFFF'];
+const TERM_LIGHT = ['#1C1C1E', '#C9261E', '#1E8B3A', '#8C6A00', '#0B57D0', '#A02DA8', '#0C7C87', '#8E8E93',
+  '#636366', '#E0453C', '#2EA44F', '#AE8600', '#3478F6', '#BD4BC4', '#1596A4', '#AEAEB2'];
+
+async function loadTerminals() {
+  try {
+    const d = await api('/api/terminals', { quiet: true });
+    Object.assign(T, { supported: true, allowed: !!d.allowed, list: d.terminals || [], folder: d.folder || d.home || '' });
+  } catch (e) { if (e.status === 404) T.supported = false; }
+  $('#termBtn').classList.toggle('hidden', !T.supported);
+  return T;
+}
+
+$('#termBtn').onclick = async () => {
+  await loadTerminals();
+  if (!T.list.length) return openTerminal(T.folder);
+  openSheet(`<h3>Terminals</h3>
+    <div class="term-pick" id="tPick">
+      <button data-new="1"><span>New Terminal</span><span class="sub">${esc(shortPath(T.folder))}</span></button>
+      <div class="group-h">Open on the Mac</div>
+      ${T.list.map((t) => `<button data-id="${esc(t.id)}"><span>${esc(t.command || 'Terminal')}</span><span class="sub">${esc(shortPath(t.cwd))}</span></button>`).join('')}
+    </div>
+    <div class="btns"><button id="tCancel">Cancel</button></div>`);
+  $('#tCancel').onclick = closeSheet;
+  $('#tPick').onclick = (e) => {
+    const b = e.target.closest('button'); if (!b) return;
+    closeSheet();
+    if (b.dataset.new) openTerminal(T.folder); else showTerminal(b.dataset.id);
+  };
+};
+
+async function openTerminal(cwd) {
+  const size = termSize();
+  try {
+    const d = await api('/api/terminals', { body: { cwd, ...size } });
+    T.list.unshift(d.terminal);
+    showTerminal(d.terminal.id);
+  } catch (e) {
+    if (e.message === 'unauthorized') return;
+    openSheet(`<h3>Couldn't open a terminal</h3><p class="muted">${esc(e.message)}</p><div class="btns"><button class="primary" id="tOk">OK</button></div>`);
+    $('#tOk').onclick = closeSheet;
+  }
+}
+/// The size a new shell starts at; the real one follows as soon as the screen is drawn.
+function termSize() {
+  if (T.term && !$('#term').classList.contains('hidden')) return { cols: T.term.cols, rows: T.term.rows };
+  const r = $('#chatPane').getBoundingClientRect();
+  return { cols: Math.max(20, Math.floor((r.width - 16) / (T.size * 0.6))), rows: Math.max(8, Math.floor((r.height - 120) / (T.size * 1.2))) };
+}
+
+async function showTerminal(id, { push = true } = {}) {
+  // Leaves the chat that was open, if any.
+  if (S.current) { S.current = null; S.es?.close(); S.es = null; renderList(); }
+  $('#emptyChat').classList.add('hidden');
+  $('#chat').classList.add('hidden');
+  $('#term').classList.remove('hidden');
+  $('#termMenu').classList.add('hidden');
+  $('#app').classList.add('in-chat');
+  if (push && location.hash !== '#t=' + id) history.pushState({ term: id }, '', '#t=' + id);
+  if (T.id !== id) {
+    disconnectTerm();
+    const info = T.list.find((t) => t.id === id);
+    Object.assign(T, { id, ended: false, retry: 0, command: info?.command || '', cwd: info?.cwd || '' });
+    T.term?.reset();
+    termEnded(null);
+  }
+  let lib;
+  try { lib = await loadXterm(); } catch { return termEnded("Couldn't load the terminal."); }
+  if (T.id !== id) return;
+  if (!T.term) makeXterm(lib);
+  fitTerm();
+  if (!T.ws && !T.ended) connectTerm();
+  T.term.focus();
+}
+function hideTerminal() {
+  if ($('#term').classList.contains('hidden')) return;
+  disconnectTerm();
+  T.id = null;
+  $('#term').classList.add('hidden');
+  $('#termMenu').classList.add('hidden');
+}
+function termBack() { if (history.state?.term) history.back(); else { hideTerminal(); closeChat(); } }
+$('#termBack').onclick = termBack;
+
+function loadXterm() {
+  if (!T.lib) T.lib = (async () => {
+    const css = document.createElement('link');
+    css.rel = 'stylesheet'; css.href = '/vendor/xterm/xterm.css';
+    const styled = new Promise((r) => { css.onload = css.onerror = r; });
+    document.head.appendChild(css);
+    const [x, f] = await Promise.all([import('/vendor/xterm/xterm.mjs'), import('/vendor/xterm/addon-fit.mjs'), styled]);
+    return { Terminal: x.Terminal, FitAddon: f.FitAddon };
+  })().catch((e) => { T.lib = null; throw e; });
+  return T.lib;
+}
+function termTheme() {
+  const light = matchMedia('(prefers-color-scheme: light)').matches;
+  const css = getComputedStyle(document.documentElement);
+  const bg = css.getPropertyValue('--term-bg').trim(), fg = css.getPropertyValue('--term-fg').trim();
+  const colors = Object.fromEntries(TERM_COLORS.map((n, i) => [n, (light ? TERM_LIGHT : TERM_DARK)[i]]));
+  return { ...colors, background: bg, foreground: fg, cursor: fg, cursorAccent: bg, selectionBackground: light ? 'rgba(0,0,0,.18)' : 'rgba(255,255,255,.28)' };
+}
+function makeXterm(lib) {
+  const term = new lib.Terminal({
+    fontFamily: 'ui-monospace, "SF Mono", Menlo, Monaco, monospace', fontSize: T.size,
+    cursorBlink: true, scrollback: 10000, macOptionIsMeta: true, theme: termTheme(),
+  });
+  const fit = new lib.FitAddon();
+  term.loadAddon(fit);
+  term.open($('#termScreen'));
+  term.onData((d) => termInput(d));
+  term.onBinary((d) => termWrite(Uint8Array.from(d, (c) => c.charCodeAt(0))));
+  term.onResize(({ cols, rows }) => termSend({ type: 'resize', cols, rows }));
+  new ResizeObserver(() => { if (T.id) fitTerm(); }).observe($('#termScreen'));
+  matchMedia('(prefers-color-scheme: light)').addEventListener('change', () => { term.options.theme = termTheme(); });
+  T.term = term; T.fit = fit;
+}
+function fitTerm() { if (!$('#term').classList.contains('hidden')) try { T.fit?.fit(); } catch {} }
+
+function connectTerm() {
+  const id = T.id;
+  if (!id || T.ended || !T.term) return;
+  clearTimeout(T.timer); T.timer = null;
+  const q = `cols=${T.term.cols}&rows=${T.term.rows}${TOKEN ? '&token=' + encodeURIComponent(TOKEN) : ''}`;
+  const ws = new WebSocket(`${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}/api/terminals/${enc(id)}/socket?${q}`);
+  ws.binaryType = 'arraybuffer';
+  T.ws = ws; T.live = false;
+  termHeader();
+  ws.onmessage = (ev) => {
+    if (T.ws !== ws) return;
+    if (typeof ev.data !== 'string') return T.term.write(new Uint8Array(ev.data));
+    let m; try { m = JSON.parse(ev.data); } catch { return; }
+    if (m.type === 'hello') {
+      // The scrollback follows, so start from a clean screen.
+      T.live = true; T.retry = 0;
+      T.term.reset();
+      termHeader(m);
+      // A size that changed while the connection was opening never reached the Mac.
+      termSend({ type: 'resize', cols: T.term.cols, rows: T.term.rows });
+    } else if (m.type === 'status') termHeader(m);
+    else if (m.type === 'exit') termEnded(m.code ? `The shell ended (exit ${m.code}).` : 'The shell ended.');
+    else if (m.type === 'closed') termEnded({
+      idle: 'This terminal was closed after a while unused.',
+      'turned off': 'Terminal was turned off on the Mac.',
+      restart: 'Omni restarted on the Mac, which ended this terminal.',
+    }[m.reason] || 'This terminal was closed.');
+  };
+  ws.onclose = () => { if (T.ws === ws) { T.ws = null; T.live = false; termDropped(id); } };
+}
+function disconnectTerm() {
+  clearTimeout(T.timer); T.timer = null;
+  const ws = T.ws;
+  T.ws = null; T.live = false;
+  if (ws) { ws.onmessage = ws.onclose = null; try { ws.close(1000); } catch {} }
+}
+/// A page can't tell a refused connection from a dropped one, so it asks whether the terminal is still there.
+async function termDropped(id) {
+  if (T.id !== id || T.ended) return;
+  await loadTerminals();
+  if (T.id !== id || T.ws || T.ended) return;
+  if (T.supported && !T.allowed) return termEnded('Terminal is turned off on the Mac.');
+  if (T.supported && !T.list.some((t) => t.id === id)) return termEnded('This terminal has ended.');
+  termHeader();
+  T.retry = Math.min(T.retry + 1, 10);
+  T.timer = setTimeout(() => { if (T.id === id && !T.ws) connectTerm(); }, T.retry * 1000);
+}
+function termHeader(info) {
+  if (info?.command) T.command = info.command;
+  if (info?.cwd) T.cwd = info.cwd;
+  $('#termTitle').textContent = T.command || 'Terminal';
+  $('#termSub').textContent = T.live || T.ended ? shortPath(T.cwd) : T.retry ? 'Reconnecting…' : 'Connecting…';
+}
+function termEnded(text) {
+  T.ended = !!text;
+  $('#termEnded').classList.toggle('hidden', !text);
+  $('#termEndedText').textContent = text || '';
+  $('#termKeys').classList.toggle('hidden', !!text);
+  if (text) { disconnectTerm(); T.list = T.list.filter((t) => t.id !== T.id); T.term?.blur(); }
+  termHeader();
+}
+$('#termAgain').onclick = () => openTerminal(T.cwd || T.folder);
+
+function termWrite(bytes) { if (T.ws?.readyState === 1) T.ws.send(bytes); }
+function termSend(msg) { if (T.ws?.readyState === 1) T.ws.send(JSON.stringify(msg)); }
+/// Typing, with the key row's Ctrl applied to the next key.
+function termInput(d) {
+  if (T.ctrl && d.length === 1) {
+    const c = d.toUpperCase().charCodeAt(0);
+    if (c >= 64 && c <= 95) d = String.fromCharCode(c - 64);
+    else if (d === ' ') d = '\x00';
+    else if (d === '?') d = '\x7f';
+  }
+  if (T.ctrl) setCtrl(false);
+  termWrite(termBytes.encode(d));
+}
+function setCtrl(on) { T.ctrl = on; $('#termKeys [data-k="ctrl"]').classList.toggle('on', on); }
+
+// The key row (touch screens only): keeps the keyboard up, and sends what a phone keyboard lacks.
+$('#termKeys').addEventListener('pointerdown', (e) => e.preventDefault());
+$('#termKeys').onclick = (e) => {
+  const b = e.target.closest('button');
+  if (!b || !T.term) return;
+  const k = b.dataset.k;
+  const arrow = { up: 'A', down: 'B', right: 'C', left: 'D' }[k];
+  if (k === 'ctrl') setCtrl(!T.ctrl);
+  else if (arrow) { setCtrl(false); termWrite(termBytes.encode((T.term.modes.applicationCursorKeysMode ? '\x1bO' : '\x1b[') + arrow)); }
+  else if (k === 'esc' || k === 'tab') { setCtrl(false); termWrite(termBytes.encode(k === 'esc' ? '\x1b' : '\t')); }
+  else termInput(k);
+  T.term.focus();
+};
+
+$('#termMenuBtn').onclick = (e) => { e.stopPropagation(); $('#termMenu').classList.toggle('hidden'); };
+document.addEventListener('click', (e) => { if (!e.target.closest('#termMenu') && !e.target.closest('#termMenuBtn')) $('#termMenu').classList.add('hidden'); });
+$('#termMenu').addEventListener('click', (e) => { if (e.target.closest('button')) $('#termMenu').classList.add('hidden'); });
+$('#termCopy').onclick = () => { const t = T.term?.getSelection(); if (t) navigator.clipboard?.writeText(t); T.term?.focus(); };
+$('#termPaste').onclick = async () => {
+  try { const t = await navigator.clipboard.readText(); if (t && !T.ended) T.term?.paste(t); } catch {}
+  T.term?.focus();
+};
+function termFont(d) {
+  T.size = Math.min(24, Math.max(9, T.size + d));
+  localStorage.setItem('cr_term_size', T.size);
+  if (T.term) { T.term.options.fontSize = T.size; fitTerm(); }
+}
+$('#termBigger').onclick = () => termFont(1);
+$('#termSmaller').onclick = () => termFont(-1);
+$('#termNewHere').onclick = () => openTerminal(T.cwd || T.folder);
+$('#termClose').onclick = async () => {
+  const id = T.id;
+  if (!id || !confirm('Close this terminal? Anything running in it stops.')) return;
+  await api(`/api/terminals/${enc(id)}/close`, { body: {} }).catch(() => {});
+  T.list = T.list.filter((t) => t.id !== id);
+  termBack();
+};

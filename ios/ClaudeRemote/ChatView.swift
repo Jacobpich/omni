@@ -233,6 +233,12 @@ private struct ChatContent: View {
                     Button("Copy chat ID", systemImage: "doc.on.doc") {
                         UIPasteboard.general.string = chat.id.replacingOccurrences(of: #"^(codex|forge|claude-[\w-]+):"#, with: "", options: .regularExpression)
                     }
+                    // A shell on the Mac in this chat's folder.
+                    if app.terminalAllowed != nil, let cwd = chat.summary?.cwd ?? app.session(chat.id)?.cwd, !cwd.isEmpty {
+                        Button("Open Terminal Here", systemImage: "apple.terminal") {
+                            Task { await app.openTerminal(in: cwd) }
+                        }
+                    }
                     if chat.appId == "claude" {
                         Button("Show on Mac", systemImage: "desktopcomputer.and.arrow.down") {
                             Task { macMessage = await app.syncMac() }
