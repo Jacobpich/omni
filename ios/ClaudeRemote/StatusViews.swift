@@ -156,3 +156,26 @@ func toolGroupLabel(_ names: [String?]) -> String {
     let text = counts.prefix(3).map(phrase).joined(separator: ", ")
     return text.prefix(1).uppercased() + text.dropFirst()
 }
+
+
+/// Short names and looks for permission modes, for the chip under the message box.
+func modeShort(_ id: String, _ label: String) -> String {
+    switch id {
+    case "default": return "Ask first"
+    case "acceptEdits": return "Auto-edit"
+    case "plan": return "Plan"
+    case "auto": return "Auto"
+    case "bypassPermissions": return "Bypass"
+    case "dontAsk": return "Don't ask"
+    default: return label
+    }
+}
+func modeLook(_ id: String) -> (icon: String, color: Color) {
+    switch id {
+    case "acceptEdits": return ("pencil", .primary)
+    case "plan": return ("list.bullet.clipboard", .blue)
+    case "auto": return ("bolt.fill", .green)
+    case "bypassPermissions", "dontAsk": return ("exclamationmark.shield.fill", .orange)
+    default: return ("hand.raised", .secondary)
+    }
+}

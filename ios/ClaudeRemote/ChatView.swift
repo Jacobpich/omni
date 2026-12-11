@@ -353,6 +353,7 @@ private struct ChatContent: View {
                             .background(Color(.tertiarySystemFill), in: Circle())
                     }
                     .accessibilityLabel("Add photos")
+                    modeChip
                     Spacer()
                     sendButton
                 }
@@ -362,6 +363,28 @@ private struct ChatContent: View {
             .overlay(RoundedRectangle(cornerRadius: 24, style: .continuous).stroke(Color(.separator).opacity(0.4), lineWidth: 0.5))
         }
         .animation(.snappy(duration: 0.25), value: images.count)
+    }
+
+    /// How much the chat may do without asking, always in view (like Claude Code's mode line). Tap to change.
+    @ViewBuilder private var modeChip: some View {
+        let modes = app.provider(chat.appId)?.modes ?? []
+        if !modes.isEmpty {
+            let current = chat.permissionMode ?? chat.summary?.permissionMode ?? app.provider(chat.appId)?.defaultMode ?? "default"
+            let look = modeLook(current)
+            Menu {
+                Picker(chat.appId == "opencode" ? "Agent" : "Permissions", selection: Binding(
+                    get: { current }, set: { m in Task { await chat.setMode(m) } })) {
+                    ForEach(modes) { Text($0.label).tag($0.id) }
+                }
+            } label: {
+                Label(modes.first { $0.id == current }.map { modeShort($0.id, $0.label) } ?? current, systemImage: look.icon)
+                    .font(.footnote.weight(.semibold))
+                    .foregroundStyle(look.color)
+                    .padding(.horizontal, 10).frame(height: 34)
+                    .background(Color(.tertiarySystemFill), in: Capsule())
+            }
+            .accessibilityLabel("Permissions")
+        }
     }
 
     /// Send, or Stop while this phone's run is going and there's nothing typed (as in the Claude and ChatGPT apps).

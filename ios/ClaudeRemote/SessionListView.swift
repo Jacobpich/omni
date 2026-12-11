@@ -332,6 +332,9 @@ struct SessionListView: View {
                                 } else {
                                     Section([a.title ?? "\(appName(a.app)) wants to use \(a.tool)", a.summary?.split(separator: "\n").last.map { String($0.prefix(120)) }].compactMap { $0 }.joined(separator: "\n")) {
                                         Button("Approve", systemImage: "checkmark.circle") { Task { await app.answer(a, decision: "allow") } }
+                                        if a.app == "claude" {
+                                            Button("Approve + Auto from now on", systemImage: "bolt.fill") { Task { await app.answer(a, decision: "auto") } }
+                                        }
                                         if a.canAlways == true {
                                             Button("Always allow", systemImage: "checkmark.seal") { Task { await app.answer(a, decision: "always") } }
                                         }

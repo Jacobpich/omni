@@ -51,6 +51,12 @@ struct ApprovalCard: View {
                 Button("Allow") { answer("allow") }.buttonStyle(.filled)
             }
             .frame(maxWidth: .infinity, alignment: .trailing)
+            // Tired of tapping Allow: approve this one and let the chat run in Auto from now on.
+            if approval.app == "claude" {
+                Button { answer("auto") } label: { Label("Allow, then switch this chat to Auto", systemImage: "bolt.fill") }
+                    .font(.footnote.weight(.semibold))
+                    .frame(maxWidth: .infinity, alignment: .trailing)
+            }
         }
     }
 

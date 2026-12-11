@@ -600,6 +600,8 @@ class Runner {
         if (b.answers) result.updatedInput = { ...input, answers: b.answers };
         if (b.decision === 'always' && o.suggestions?.length) result.updatedPermissions = o.suggestions;
         done(result);
+        // "Approve + Auto": this one goes ahead and the chat stops asking for the rest of the run.
+        if (b.decision === 'auto') this.setMode('auto').catch(() => {});
       });
       this.pending.add(id);
       this.dones.set(id, done);
@@ -689,7 +691,8 @@ async function holdPermission(req, res, b) {
   id = addApproval({ sessionId: sid, provider: 'claude', tool, input, title: null, fromMac: true, canAlways: suggestions.length > 0,
     summary: clip(approvalSummary(tool, input), 4000) }, async (a) => {
     if (a.decision === 'deny') return end({ behavior: 'deny', message: a.message || 'The user denied this from their phone.' });
-    end({ behavior: 'allow', ...(a.decision === 'always' && suggestions.length ? { updatedPermissions: suggestions } : {}) });
+    end({ behavior: 'allow', ...(a.decision === 'always' && suggestions.length ? { updatedPermissions: suggestions } : {}),
+      ...(a.decision === 'auto' ? { updatedPermissions: [{ type: 'setMode', mode: 'auto', destination: 'session' }] } : {}) });
   });
   const started = Date.now();
   timer = setInterval(() => {

@@ -18,8 +18,10 @@ final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCent
                                            icon: UNNotificationActionIcon(systemImageName: "checkmark.circle"))
         let deny = UNNotificationAction(identifier: "deny", title: "Deny", options: [.authenticationRequired, .destructive],
                                         icon: UNNotificationActionIcon(systemImageName: "xmark.circle"))
+        let auto = UNNotificationAction(identifier: "auto", title: "Approve + Auto from now on", options: [.authenticationRequired],
+                                        icon: UNNotificationActionIcon(systemImageName: "bolt.fill"))
         UNUserNotificationCenter.current().setNotificationCategories([
-            UNNotificationCategory(identifier: "OMNI_APPROVAL", actions: [approve, deny], intentIdentifiers: [], options: [])
+            UNNotificationCategory(identifier: "OMNI_APPROVAL", actions: [approve, auto, deny], intentIdentifiers: [], options: [])
         ])
         return true
     }
@@ -47,9 +49,9 @@ final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCent
         let info = response.notification.request.content.userInfo
         let id = info["chatId"] as? String
         let action = response.actionIdentifier
-        if action == "approve" || action == "deny", let aid = info["approvalId"] as? String {
+        if ["approve", "deny", "auto"].contains(action), let aid = info["approvalId"] as? String {
             Task {
-                await AppDelegate.answer(approval: aid, chat: id ?? "", decision: action == "approve" ? "allow" : "deny")
+                await AppDelegate.answer(approval: aid, chat: id ?? "", decision: action == "approve" ? "allow" : action)
                 completionHandler()
             }
             return
