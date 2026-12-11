@@ -412,7 +412,10 @@ struct SessionListView: View {
             .font(.subheadline)
             .foregroundStyle(.secondary)
             .padding(.leading, 56 + CGFloat(r.depth) * 18)
-            .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+            // Right under its chat, as one block with it.
+            .padding(.top, 2)
+            .padding(.bottom, 12)
+            .frame(maxWidth: .infinity, alignment: .leading)
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
@@ -447,6 +450,7 @@ struct SessionListView: View {
                     Spacer()
                     Button("Show recent") { app.listFilter = "all" }.buttonStyle(.borderless)
                 }
+                .frame(minHeight: 44)
                 .font(.footnote)
                 .foregroundStyle(.secondary)
                 .listRowSeparator(.hidden)
@@ -464,7 +468,7 @@ struct SessionListView: View {
                                     Text(app.session(a.sessionId)?.displayTitle ?? "A chat").font(.caption).foregroundStyle(.secondary)
                                 }
                             } icon: { Image(systemName: "hand.raised.fill").foregroundStyle(.orange) }
-                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
                             .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
@@ -480,6 +484,7 @@ struct SessionListView: View {
                     #endif
                     if g.rows.isEmpty {
                         Text("No chats").font(.subheadline).foregroundStyle(.secondary)
+                            .padding(.vertical, 12)
                             .listRowSeparator(.hidden)
                             .listRowBackground(Color.clear)
                     }
@@ -500,6 +505,7 @@ struct SessionListView: View {
             }
         }
         .listStyle(.plain)
+        .environment(\.defaultMinListRowHeight, 0)   // the sub-chats line is shorter than a row
         .scrollContentBackground(.hidden)
         #if targetEnvironment(macCatalyst)
         .contentMargins(.horizontal, 6, for: .scrollContent)
