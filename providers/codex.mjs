@@ -590,7 +590,8 @@ export class CodexProvider {
     if (!this.bin) return { id: this.id, name: this.name, available: false, error: this.error, models: [], modes: [] };
     if (!this.infoCache || Date.now() - this.infoCache.at > 120000) {
       let models = [];
-      try { models = ((await (await this.readerRpc()).call('model/list', {}))?.data || []).filter((m) => !m.hidden); } catch {}
+      // Forge runs only the local model in its config.toml; the built-in catalog is OpenAI's cloud models.
+      if (this.flavor.id === 'codex') try { models = ((await (await this.readerRpc()).call('model/list', {}))?.data || []).filter((m) => !m.hidden); } catch {}
       const list = [{ id: '', label: `Default${this.base.model ? ` (${this.base.model})` : ''}` }];
       for (const m of models) list.push({ id: m.id, label: m.displayName || m.id, group: 'config' });
       for (const p of profiles(this.home)) list.push({ id: `profile:${p.name}`, label: `${p.name} profile${p.model ? ` — ${p.model}` : ''}${p.provider ? ` (${p.provider})` : ''}`, group: 'profile' });

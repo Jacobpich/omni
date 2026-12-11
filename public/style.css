@@ -176,19 +176,19 @@ button:disabled { opacity: .5; }
   .transcript { padding: 12px 12px 6px; }
 }
 
-/* apps (Claude / Codex / OpenCode) */
-:root { --p-claude: #d97757; --p-codex: #6b9eff; --p-opencode: #5fbf8f; }
+/* apps (Claude / Codex / Forge) */
+:root { --p-claude: #d97757; --p-codex: #6b9eff; --p-forge: #f5a524; }
 .seg { display: flex; margin: 6px 12px 2px; padding: 2px; border-radius: 10px; background: var(--panel2); border: 1px solid var(--line); }
 .seg button { flex: 1; border: none; background: transparent; padding: 5px 4px; font-size: 13px; color: var(--muted); border-radius: 8px; display: inline-flex; align-items: center; justify-content: center; gap: 5px; white-space: nowrap; }
 .seg button.on { background: var(--panel); color: var(--text); font-weight: 600; box-shadow: 0 1px 3px rgba(0,0,0,.25); }
 .seg button .n { font-size: 10px; font-weight: 700; color: #fff; background: var(--ok); border-radius: 99px; min-width: 15px; line-height: 15px; padding: 0 4px; }
 .seg button .n:empty { display: none; }
 .pdot { width: 8px; height: 8px; border-radius: 50%; flex: none; display: inline-block; }
-.pdot.claude { background: var(--p-claude); } .pdot.codex { background: var(--p-codex); } .pdot.opencode { background: var(--p-opencode); }
+.pdot.claude { background: var(--p-claude); } .pdot.codex { background: var(--p-codex); } .pdot.forge { background: var(--p-forge); }
 .ptag { font-size: 11px; font-weight: 600; padding: 0 6px; border-radius: 5px; line-height: 17px; flex: none; }
 .ptag.claude { color: var(--p-claude); background: color-mix(in srgb, var(--p-claude) 16%, transparent); }
 .ptag.codex { color: var(--p-codex); background: color-mix(in srgb, var(--p-codex) 16%, transparent); }
-.ptag.opencode { color: var(--p-opencode); background: color-mix(in srgb, var(--p-opencode) 16%, transparent); }
+.ptag.forge { color: var(--p-forge); background: color-mix(in srgb, var(--p-forge) 16%, transparent); }
 .app-pick { display: flex; gap: 6px; }
 .app-pick button { flex: 1; display: inline-flex; align-items: center; justify-content: center; gap: 6px; }
 .app-pick button.on { border-color: var(--text); background: var(--panel); font-weight: 600; }

@@ -75,7 +75,7 @@ struct NewChatView: View {
                     }
                     .pickerStyle(.navigationLink)
                     if let modes = p?.modes, !modes.isEmpty {
-                        Picker(appId == "opencode" ? "Agent" : "Permissions", selection: $mode) {
+                        Picker("Permissions", selection: $mode) {
                             ForEach(modes) { Text($0.label).tag($0.id) }
                         }
                     }

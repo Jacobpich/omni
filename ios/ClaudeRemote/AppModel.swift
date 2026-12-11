@@ -33,7 +33,7 @@ final class AppModel {
     var usage: [String: AppUsage] = (try? JSONDecoder().decode([String: AppUsage].self, from: UserDefaults.standard.data(forKey: "usage") ?? Data())) ?? [:]
     private var usageAt = Date.distantPast
     var debugShowNew = false   // `-new` launch argument (testing): opens the New chat sheet
-    /// Which app's chats the list shows: "all", "claude", "codex" or "opencode".
+    /// Which app's chats the list shows: "all", "claude", "codex" or "forge".
     var appFilter: String = UserDefaults.standard.string(forKey: "appFilter") ?? "all" {
         didSet { UserDefaults.standard.set(appFilter, forKey: "appFilter") }
     }
@@ -395,7 +395,7 @@ final class AppModel {
         }
     }
 
-    /// Models and modes for Claude, Codex and OpenCode, as this Mac has them set up.
+    /// Models and modes for Claude, Codex and Forge, as this Mac has them set up.
     func loadProviders() async {
         guard let api else { return }
         if let r: ProvidersResponse = try? await api.get("/api/providers") { providers = r.providers }

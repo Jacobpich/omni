@@ -95,7 +95,7 @@ struct AssistantIcon: View {
     var size: CGFloat = 46
 
     var body: some View {
-        if let i = a.icon, ["claude", "codex", "opencode"].contains(i) {
+        if let i = a.icon, ["claude", "codex", "forge"].contains(i) {
             AppIcon(app: i, size: size)
         } else if a.opensInside, let host = a.url.flatMap(URL.init(string:))?.host {
             SiteIcon(domain: host, name: a.name, size: size)

@@ -53,7 +53,7 @@ struct ChatSummary: Codable, Identifiable, Hashable {
     var live: LiveState?
     var provider: String?
     var modelProvider: String?
-    var project: String?      // the app's own project name (Claude: folder; Codex: sidebar project; OpenCode: folder)
+    var project: String?      // the app's own project name (Claude: folder; Codex and Forge: sidebar project)
     var parentId: String?     // Claude: the chat that started this one (nested under it, as on the Mac)
     var preview: String?      // Claude desktop: one-line summary of the last turn
     var outcome: String?      // Claude desktop: how the last turn ended ("completed", "needs_input", "blocked"…)
@@ -61,7 +61,7 @@ struct ChatSummary: Codable, Identifiable, Hashable {
     var seenAt: Double?       // Claude desktop: when the chat was last looked at on the Mac (ms)
     var turnEndAt: Double?    // Claude desktop: when the last turn ended (ms)
 
-    /// "claude", "codex" or "opencode".
+    /// "claude", "codex" or "forge".
     var app: String { provider ?? appForId(id) }
     var displayTitle: String { (title?.isEmpty == false ? title! : "Untitled") }
     var shortPath: String { (cwd ?? "").replacingOccurrences(of: #"^/Users/[^/]+"#, with: "~", options: .regularExpression) }
@@ -132,7 +132,7 @@ struct Item: Codable, Hashable, Identifiable {
 
 struct RunnerInfo: Codable, Hashable {
     var state: String?
-    var shared: Bool?      // OpenCode: the chat runs in OpenCode's own service, shared with the OpenCode app
+    var shared: Bool?      // the chat runs in a shared service (none of the current apps do)
     var permissionMode: String?
     var model: String?
     var partial: String?
@@ -235,30 +235,30 @@ let claudeFallback = ProviderInfo(
     modes: PermissionMode.allCases.map { Choice(id: $0.rawValue, label: $0.label) },
     defaultMode: "default", defaultModel: nil, projects: nil)
 
-/// Chat ids from the other apps carry a prefix: "codex:<id>", "opencode:<id>".
+/// Chat ids from the other apps carry a prefix: "codex:<id>", "forge:<id>".
 func appForId(_ id: String) -> String {
     if id.hasPrefix("codex:") { return "codex" }
-    if id.hasPrefix("opencode:") { return "opencode" }
+    if id.hasPrefix("forge:") { return "forge" }
     return "claude"
 }
 
 func appName(_ app: String) -> String {
     switch app {
     case "codex": "Codex"
-    case "opencode": "OpenCode"
+    case "forge": "Forge"
     default: "Claude"
     }
 }
 
-let appIds = ["claude", "codex", "opencode"]
+let appIds = ["claude", "codex", "forge"]
 
 /// Where a chat was started, as a short tag.
 func sourceTag(_ s: ChatSummary) -> String? {
     switch s.app {
     case "claude": return s.source == "desktop" ? "Desktop" : s.source == "remote" ? "Remote" : "CLI"
-    case "codex":
+    case "codex", "forge":
         switch s.source {
-        case "app": return "Codex app"
+        case "app": return s.app == "forge" ? "Forge app" : "Codex app"
         case "cli": return "CLI"
         case "exec": return "Exec"
         case "remote": return "Remote"
@@ -284,7 +284,8 @@ func ownerLabel(_ owner: String?) -> String {
     case "cli": "Terminal"
     case "remote": "Remote"
     case "codex-app": "Codex app"
-    case "shared", "opencode": "Mac"
+    case "forge-app": "Forge"
+    case "shared": "Mac"
     default: ""
     }
 }

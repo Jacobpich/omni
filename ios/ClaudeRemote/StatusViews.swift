@@ -104,7 +104,8 @@ func whereText(_ owner: String?) -> String {
     case "desktop": "in the Mac app"
     case "cli": "in a terminal"
     case "codex-app": "in the Codex app"
-    case "shared", "opencode": "in OpenCode"
+    case "forge-app": "in Forge"
+    case "shared": "on the Mac"
     default: "on the Mac"
     }
 }

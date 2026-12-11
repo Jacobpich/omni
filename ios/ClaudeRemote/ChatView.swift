@@ -188,7 +188,7 @@ private struct ChatContent: View {
                 Menu {
                     let modes = app.provider(chat.appId)?.modes ?? []
                     if !modes.isEmpty {
-                        Picker(chat.appId == "opencode" ? "Agent" : "Permissions", selection: Binding(
+                        Picker("Permissions", selection: Binding(
                             get: { chat.permissionMode ?? chat.summary?.permissionMode ?? app.provider(chat.appId)?.defaultMode ?? "default" },
                             set: { m in Task { await chat.setMode(m) } })) {
                             ForEach(modes) { Text($0.label).tag($0.id) }
@@ -207,7 +207,7 @@ private struct ChatContent: View {
                     }
                     Button("Rename", systemImage: "pencil") { newTitle = title; renaming = true }
                     Button("Copy chat ID", systemImage: "doc.on.doc") {
-                        UIPasteboard.general.string = chat.id.replacingOccurrences(of: #"^(codex|opencode):"#, with: "", options: .regularExpression)
+                        UIPasteboard.general.string = chat.id.replacingOccurrences(of: #"^(codex|forge):"#, with: "", options: .regularExpression)
                     }
                     if chat.appId == "claude" {
                         Button("Show on Mac", systemImage: "desktopcomputer.and.arrow.down") {
@@ -372,7 +372,7 @@ private struct ChatContent: View {
             let current = chat.permissionMode ?? chat.summary?.permissionMode ?? app.provider(chat.appId)?.defaultMode ?? "default"
             let look = modeLook(current)
             Menu {
-                Picker(chat.appId == "opencode" ? "Agent" : "Permissions", selection: Binding(
+                Picker("Permissions", selection: Binding(
                     get: { current }, set: { m in Task { await chat.setMode(m) } })) {
                     ForEach(modes) { Text($0.label).tag($0.id) }
                 }

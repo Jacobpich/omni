@@ -349,7 +349,7 @@ struct SessionListView: View {
                                 Button("Mark as unread", systemImage: "envelope.badge") { app.markUnread(r.s.id) }
                             }
                             Button("Copy chat ID", systemImage: "doc.on.doc") {
-                                UIPasteboard.general.string = r.s.id.replacingOccurrences(of: #"^(codex|opencode):"#, with: "", options: .regularExpression)
+                                UIPasteboard.general.string = r.s.id.replacingOccurrences(of: #"^(codex|forge):"#, with: "", options: .regularExpression)
                             }
                             Divider()
                             Button("Delete", systemImage: "trash", role: .destructive) { Task { await app.deleteChat(r.s.id) } }

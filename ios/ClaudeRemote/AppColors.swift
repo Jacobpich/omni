@@ -5,13 +5,13 @@ extension Color {
     static func app(_ id: String) -> Color {
         switch id {
         case "codex": Color(red: 0.42, green: 0.48, blue: 1.0)
-        case "opencode": Color(white: 0.55)
+        case "forge": Color(red: 0.96, green: 0.65, blue: 0.14)
         default: Color(red: 0.85, green: 0.47, blue: 0.34)
         }
     }
 }
 
-/// The app's own icon (Claude, Codex, OpenCode), or a grid for "all".
+/// The app's own icon (Claude, Codex, Forge), or a grid for "all".
 struct AppIcon: View {
     let app: String
     var size: CGFloat = 24
@@ -35,7 +35,7 @@ struct AppIcon: View {
     }
 }
 
-/// Small colored name tag ("Codex", "OpenCode").
+/// Small colored name tag ("Codex", "Forge").
 struct AppTag: View {
     let app: String
     var body: some View {

@@ -18,7 +18,7 @@ ctx.drawLinearGradient(bg, start: CGPoint(x: 512, y: 1024), end: CGPoint(x: 512,
 let glow = CGGradient(colorsSpace: cs, colors: [rgb(0x5B63C9, 0.30), rgb(0x5B63C9, 0)] as CFArray, locations: [0, 1])!
 ctx.drawRadialGradient(glow, startCenter: c, startRadius: 0, endCenter: c, endRadius: 470, options: [])
 
-// The three agents: Claude (coral), Codex (indigo), OpenCode (silver), woven into one O.
+// The three agents: Claude (coral), Codex (indigo), Forge (silver), woven into one O.
 // Each band overlaps the next; every band's head lies over the next band's tail, so they interlock all the way round.
 let agents: [(UInt32, UInt32)] = [(0xF59A76, 0xE06E4C), (0x98A1FF, 0x6E73F4), (0xFAFAFD, 0xC9CCD8)]
 let R: CGFloat = 300, W: CGFloat = 132

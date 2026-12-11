@@ -28,7 +28,7 @@ final class ChatModel {
     var count: Int { items.count }
     var partial = ""
     var runnerState: String?
-    var shared = false                    // OpenCode: runs in OpenCode's service, shared with the OpenCode app
+    var shared = false                    // runs in a shared service (none of the current apps do)
     var permissionMode: String?
     var model: String?
     /// The model picked for this chat in the ⋯ menu; sent with each message so the next reply uses it.
@@ -53,7 +53,7 @@ final class ChatModel {
         self.summary = app.session(id)
     }
 
-    /// "claude", "codex" or "opencode".
+    /// "claude", "codex" or "forge".
     var appId: String { summary?.app ?? appForId(id) }
     var appTitle: String { appName(appId) }
     var working: Bool { ["running", "starting", "needs_you"].contains(runnerState ?? "") }

@@ -1379,8 +1379,16 @@ if (ts) hosts.push(ts);
 for (const h of hosts) {
   const srv = h === hosts[0] ? server : http.createServer(server.listeners('request')[0]);
   srv.requestTimeout = 0;
+  // A restart can begin before the old server has let go of the port. Keep
+  // retrying for a minute, then quit so the host restarts us — never sit
+  // running without a port (the phone would just say it can't connect).
+  let tries = 0;
+  srv.on('error', (e) => {
+    console.error(`listen ${h}:${config.port} failed:`, e.message);
+    if (e.code === 'EADDRINUSE' && ++tries <= 30) return setTimeout(() => srv.listen(config.port, h), 2000);
+    if (e.code === 'EADDRINUSE') process.exit(1);
+  });
   srv.listen(config.port, h, () => console.log(`Claude Remote listening on http://${h}:${config.port}`));
-  srv.on('error', (e) => console.error(`listen ${h}:${config.port} failed:`, e.message));
 }
 if (!BIND && !ts) {
   // Tailscale not up yet (e.g. at login). Keep trying, then attach.

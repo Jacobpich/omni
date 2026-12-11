@@ -22,7 +22,7 @@ struct WidgetChat: Codable, Hashable, Identifiable {
     enum Kind: Int, Codable { case needsYou = 0, running = 1, active = 2 }
     var id: String
     var title: String
-    var app: String          // "claude", "codex", "opencode"
+    var app: String          // "claude", "codex", "forge"
     var kind: Kind
     var detail: String       // the line under the title
     var last: Date?
@@ -39,7 +39,7 @@ struct WidgetSnapshot: Codable, Hashable {
     var active: Int { chats.filter { $0.kind == .active }.count }
 
     static let sample = WidgetSnapshot(chats: [
-        WidgetChat(id: "1", title: "ScoreBoard data audit", app: "opencode", kind: .running, detail: "Running in OpenCode · 12m", last: Date()),
+        WidgetChat(id: "1", title: "ScoreBoard data audit", app: "forge", kind: .running, detail: "Running in Forge · 12m", last: Date()),
         WidgetChat(id: "2", title: "Claude remote access controller", app: "claude", kind: .running, detail: "Running from this phone", last: Date().addingTimeInterval(-60)),
         WidgetChat(id: "3", title: "Chat Status", app: "claude", kind: .active, detail: "ScoreBoard Qwen accuracy run; records fix confirmed", last: Date().addingTimeInterval(-300)),
         WidgetChat(id: "4", title: "Stockdesk", app: "claude", kind: .active, detail: "Studio covered: memory guard + auto-recovery", last: Date().addingTimeInterval(-7200)),
@@ -89,7 +89,7 @@ enum WidgetLoader {
         var out: [WidgetChat] = []
         for c in list where c.archived != true {
             let live = c.live ?? RawLive()
-            let app = c.provider ?? (c.id.hasPrefix("codex:") ? "codex" : c.id.hasPrefix("opencode:") ? "opencode" : "claude")
+            let app = c.provider ?? (c.id.hasPrefix("codex:") ? "codex" : c.id.hasPrefix("forge:") ? "forge" : "claude")
             let kind: WidgetChat.Kind
             var detail: String
             switch live.status {
@@ -128,7 +128,8 @@ enum WidgetLoader {
         case "desktop": "in the Mac app"
         case "cli": "in a terminal"
         case "codex-app": "in the Codex app"
-        case "shared", "opencode": "in OpenCode"
+        case "forge-app": "in Forge"
+        case "shared": "on the Mac"
         default: "on the Mac"
         }
     }

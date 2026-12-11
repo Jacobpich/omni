@@ -9,7 +9,7 @@ enum Paths {
     static let logFile = dataDir.appendingPathComponent("server.log")
     static let pidFile = dataDir.appendingPathComponent("server.pid")
 
-    /// Folders that hold `claude`, `codex`, `opencode` on a typical Mac.
+    /// Folders that hold `claude`, `codex` (Forge lives in ~/.forge/bin) on a typical Mac.
     static var toolDirs: [String] {
         [home.appendingPathComponent(".local/bin").path, "/opt/homebrew/bin", "/usr/local/bin"]
     }

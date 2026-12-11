@@ -35,14 +35,14 @@ const S = {
   providers: null,
 };
 
-// ---------- apps (Claude / Codex / OpenCode) ----------
-const APP_NAMES = { claude: 'Claude', codex: 'Codex', opencode: 'OpenCode' };
+// ---------- apps (Claude / Codex / Forge) ----------
+const APP_NAMES = { claude: 'Claude', codex: 'Codex', forge: 'Forge' };
 const FALLBACK_PROVIDERS = [{
   id: 'claude', name: 'Claude', available: true, defaultMode: 'default',
   models: [{ id: '', label: 'Default' }, { id: 'claude-opus-5-5', label: 'Opus 5.5' }, { id: 'claude-sonnet-5-5', label: 'Sonnet 5.5' }, { id: 'claude-haiku-5-5', label: 'Haiku 5.5' }, { id: 'claude-fable-5-2', label: 'Fable 5.2' }],
   modes: [{ id: 'default', label: 'Ask before acting' }, { id: 'acceptEdits', label: 'Auto-accept edits' }, { id: 'plan', label: 'Plan only' }, { id: 'auto', label: 'Auto' }, { id: 'bypassPermissions', label: 'Bypass all (careful)' }],
 }];
-const appOf = (s) => s?.provider || (String(s?.id || '').match(/^(codex|opencode):/)?.[1]) || 'claude';
+const appOf = (s) => s?.provider || (String(s?.id || '').match(/^(codex|forge):/)?.[1]) || 'claude';
 const appName = (s) => APP_NAMES[typeof s === 'string' ? s : appOf(s)] || 'Claude';
 const providerInfo = (id) => (S.providers || FALLBACK_PROVIDERS).find((p) => p.id === id) || (id === 'claude' ? FALLBACK_PROVIDERS[0] : null);
 const enc = (id) => encodeURIComponent(id);
@@ -126,11 +126,12 @@ function ago(t) {
 }
 const shortPath = (p) => (p || '').replace(/^\/Users\/[^/]+/, '~');
 const statusLabel = (live) => !live ? '' : live.status === 'running' ? 'Working' : live.status === 'needs_you' ? 'Needs you' : live.status === 'starting' ? 'Starting' : 'Open';
-const ownerLabel = (o) => ({ desktop: 'Mac app', cli: 'Terminal', remote: 'Remote', 'codex-app': 'Codex app', shared: 'Mac', opencode: 'OpenCode' }[o] || '');
+const ownerLabel = (o) => ({ desktop: 'Mac app', cli: 'Terminal', remote: 'Remote', 'codex-app': 'Codex app', 'forge-app': 'Forge', shared: 'Mac' }[o] || '');
 function sourceTag(s) {
   const a = appOf(s);
   if (a === 'claude') return s.source === 'desktop' ? 'Desktop' : s.source === 'remote' ? 'Remote' : 'CLI';
   if (a === 'codex') return { app: 'Codex app', cli: 'CLI', exec: 'Exec', remote: 'Remote' }[s.source] || '';
+  if (a === 'forge') return { app: 'Forge app', cli: 'CLI', exec: 'Exec', remote: 'Remote' }[s.source] || '';
   return '';
 }
 
@@ -171,8 +172,8 @@ function filtered() {
   }).sort((a, b) => (S.app === 'all' ? (!!b.live - !!a.live) : 0) || ((b.lastActivity || 0) - (a.lastActivity || 0)));
 }
 function renderTabs() {
-  const counts = { all: 0, claude: 0, codex: 0, opencode: 0 };
-  const busy = { all: 0, claude: 0, codex: 0, opencode: 0 };
+  const counts = { all: 0, claude: 0, codex: 0, forge: 0 };
+  const busy = { all: 0, claude: 0, codex: 0, forge: 0 };
   for (const s of S.sessions) {
     if (s.archived) continue;
     const a = appOf(s); counts.all++; counts[a] = (counts[a] || 0) + 1;
@@ -193,7 +194,7 @@ function renderTabs() {
 /**
  * Sections for the list. "All" groups by time; each app's own tab groups the way that app does on the Mac:
  * Claude by project folder with started chats nested under their parent, Codex by its sidebar projects,
- * OpenCode by day.
+ * Forge by project, like Codex (it's a Codex build).
  */
 function listGroups(list) {
   const now = Date.now();
@@ -232,21 +233,20 @@ function listGroups(list) {
       return { name: g.name, items: out };
     });
   }
-  if (S.app === 'codex') {
+  if (S.app === 'codex' || S.app === 'forge') {
     const groups = byKey(list, (s) => s.project, 'Other chats');
     if (S.filter === 'all' && !S.search) {
       // Projects with no chats still show, like the Codex app's sidebar.
-      for (const p of providerInfo('codex')?.projects || []) if (!groups.some((g) => g.name === p.label)) groups.splice(groups.findIndex((g) => g.name === 'Other chats') >>> 0, 0, { name: p.label, items: [] });
+      for (const p of providerInfo(S.app)?.projects || []) if (!groups.some((g) => g.name === p.label)) groups.splice(groups.findIndex((g) => g.name === 'Other chats') >>> 0, 0, { name: p.label, items: [] });
     }
     return groups;
   }
-  if (S.app === 'opencode') return byTime(list, false);
   return byTime(list, true);
 }
 function rowHTML(s) {
   const st = s.live ? s.live.status : 'none';
   const a = appOf(s), src = sourceTag(s), own = s.live ? ownerLabel(s.live.owner) : '';
-  const where = S.app === 'claude' || S.app === 'codex' ? '' : S.app === 'opencode' ? esc(s.project || '') : esc(shortPath(s.cwd));
+  const where = S.app === 'claude' || S.app === 'codex' || S.app === 'forge' ? '' : esc(shortPath(s.cwd));
   return `<li data-id="${esc(s.id)}" class="${S.current?.id === s.id ? 'sel' : ''}"${s.depth ? ` style="padding-left:${10 + 18 * s.depth}px"` : ''}>
       <div class="s-title">${s.depth ? '<span class="nest">↳</span>' : ''}<span class="dot ${st}"></span><span>${esc(s.title)}</span></div>
       <div class="s-time">${ago(s.lastActivity)}</div>
@@ -334,7 +334,7 @@ window.onpopstate = (e) => { if (e.state?.id) openSession(e.state.id, { push: fa
 function currentState() {
   const live = S.current?.live;
   if (S.runner && S.runner.state !== 'closed') {
-    // OpenCode chats run in its own service: we share them with the OpenCode app, never own them.
+    // A chat shared with a service that runs it (runner.shared): we never own it.
     if (S.runner.shared) return S.runner.state === 'idle' ? (live || null) : { owner: 'shared', status: S.runner.state };
     return { owner: 'remote', status: S.runner.state };
   }
@@ -352,12 +352,12 @@ function renderChatHeader() {
   if (S.runner?.model || s.model) bits.push(esc(S.runner?.model || s.model));
   $('#chatSub').innerHTML = bits.join(' · ');
   const active = st && (st.status === 'running' || st.status === 'needs_you' || st.status === 'starting');
-  // We can stop our own runs, and OpenCode runs wherever they started (it's one shared service).
-  const working = active && (st.owner === 'remote' || st.owner === 'shared' || (a === 'opencode' && st.owner === 'opencode'));
+  // We can stop our own runs and runs in a shared service.
+  const working = active && (st.owner === 'remote' || st.owner === 'shared');
   $('#stopBtn').classList.toggle('hidden', !working);
   const held = S.runner && S.runner.state !== 'closed' && !S.runner.shared;
   $('#releaseBtn').classList.toggle('hidden', !held);
-  $('#releaseBtn').textContent = a === 'codex' ? 'Let go (so the Codex app can write)' : 'Release to Mac app';
+  $('#releaseBtn').textContent = a === 'codex' ? 'Let go (so the Codex app can write)' : a === 'forge' ? 'Let go (so the Forge app can write)' : 'Release to Mac app';
   const want = S.runner?.permissionMode || s.permissionMode || providerInfo(a)?.defaultMode || 'default';
   if ([...$('#modeSel').options].some((o) => o.value === want)) $('#modeSel').value = want;
 }
@@ -640,7 +640,7 @@ document.addEventListener('click', (e) => { if (!e.target.closest('#chatMenu') &
 function renderModeOptions() {
   const a = appOf(S.current);
   const p = providerInfo(a) || { modes: [] };
-  $('#modeLabel').firstChild.textContent = a === 'opencode' ? 'Agent\n' : 'Permissions\n';
+  $('#modeLabel').firstChild.textContent = 'Permissions\n';
   $('#modeSel').innerHTML = (p.modes || []).map((m) => `<option value="${esc(m.id)}">${esc(m.label)}</option>`).join('');
   $('#modeLabel').classList.toggle('hidden', !(p.modes || []).length);
 }
@@ -648,8 +648,8 @@ $('#modeSel').onchange = async (e) => {
   const mode = e.target.value;
   S.pendingMode = mode; // sent with the next message, so it sticks even if nothing is running yet
   S.current.permissionMode = mode;
-  // OpenCode switches agents on the chat itself; Claude and Codex change a running session.
-  if (appOf(S.current) === 'opencode' || (S.runner && S.runner.state !== 'closed' && !S.runner.shared))
+  // Claude, Codex and Forge change a running session.
+  if ((S.runner && S.runner.state !== 'closed' && !S.runner.shared))
     await api(`/api/sessions/${enc(S.current.id)}/mode`, { body: { permissionMode: mode } }).catch(() => {});
 };
 $('#renameBtn').onclick = async () => {
@@ -658,7 +658,7 @@ $('#renameBtn').onclick = async () => {
   await api(`/api/sessions/${enc(S.current.id)}/rename`, { body: { title: t } });
   S.current.title = t; renderChatHeader(); loadSessions(true);
 };
-$('#copyIdBtn').onclick = () => { navigator.clipboard?.writeText(S.current.id.replace(/^(codex|opencode):/, '')); $('#chatMenu').classList.add('hidden'); };
+$('#copyIdBtn').onclick = () => { navigator.clipboard?.writeText(S.current.id.replace(/^(codex|forge):/, '')); $('#chatMenu').classList.add('hidden'); };
 $('#releaseBtn').onclick = async () => { await api(`/api/sessions/${enc(S.current.id)}/release`, { body: {} }); S.runner = null; renderChatHeader(); $('#chatMenu').classList.add('hidden'); };
 
 // attachments
@@ -718,7 +718,7 @@ $('#newBtn').onclick = async () => {
     $('#nModel').innerHTML = (p.models || []).map((m) => `<option value="${esc(m.id)}">${esc(m.label)}</option>`).join('');
     $('#nMode').innerHTML = (p.modes || []).map((m) => `<option value="${esc(m.id)}">${esc(m.label)}</option>`).join('');
     if (p.defaultMode) $('#nMode').value = p.defaultMode;
-    $('#nModeL').textContent = id === 'opencode' ? 'Agent' : 'Permissions';
+    $('#nModeL').textContent = 'Permissions';
     $('#nText').placeholder = `What should ${p.name} do?`;
   };
   $('#nApp').onclick = (e) => { const b = e.target.closest('button'); if (b && !b.disabled) pickApp(b.dataset.p); };
