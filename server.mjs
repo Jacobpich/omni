@@ -429,6 +429,13 @@ function entryToMessage(d) {
     if (m) return m[1].trim() ? { type: 'system', uuid: d.uuid, message: { content: m[1].replace(/`/g, '').trim() }, parent_tool_use_id: null } : null;
   }
   if (d.type === 'user' || d.type === 'assistant') return { type: d.type, uuid: d.uuid, message: d.message, parent_tool_use_id: null };
+  // A message you sent while Claude was working, taken in mid-turn: Claude Code keeps it as a queued command,
+  // not as a user message, so without this it vanished from the chat once you left and came back.
+  if (d.type === 'attachment' && d.attachment?.type === 'queued_command' && d.attachment.commandMode === 'prompt') {
+    const p = d.attachment.prompt;
+    if (typeof p !== 'string' && !Array.isArray(p)) return null;
+    return { type: 'user', uuid: d.uuid, message: { role: 'user', content: p }, parent_tool_use_id: null };
+  }
   if (d.type === 'system' && d.subtype === 'compact_boundary') return { type: 'system', uuid: d.uuid, message: { content: 'Conversation compacted' }, parent_tool_use_id: null };
   return null;
 }
@@ -454,7 +461,7 @@ function readTranscriptSync(id) {
     c.rest = all.subarray(lastNL + 1);
     const msgs = [];
     for (const line of all.subarray(0, lastNL).toString('utf8').split('\n')) {
-      if (!line || (!line.includes('"type":"user"') && !line.includes('"type":"assistant"') && !line.includes('compact_boundary'))) continue;
+      if (!line || (!line.includes('"type":"user"') && !line.includes('"type":"assistant"') && !line.includes('compact_boundary') && !line.includes('"queued_command"'))) continue;
       try { const m = entryToMessage(JSON.parse(line)); if (m) msgs.push(m); } catch {}
     }
     if (msgs.length) c.items.push(...normalize(msgs));
@@ -741,6 +748,84 @@ class Runner {
     indexCache.at = 0;
     emit('sessions', {});
   }
+}
+
+// ---------- messages waiting for the Mac ----------
+// A message sent while the chat is working in the Claude app or a terminal on the Mac waits here (on the Mac,
+// so leaving the chat on the phone doesn't lose it) and goes out as soon as that turn ends. "Send now" stops
+// the Mac's turn and sends it; Cancel drops it.
+const waitingMsgs = new Map(); // chat id -> [{ qid, text, images, at, model, permissionMode, error }]
+const waitingList = (id) => (waitingMsgs.get(id) || []).map(({ qid, text, images, at, error }) => ({ qid, text, images: images?.length || 0, at, error: error || null }));
+function emitWaiting(id) { emit('waiting', { id, items: waitingList(id) }, id); }
+let waitingT = null, delivering = false;
+function watchWaiting() { if (!waitingT) waitingT = setInterval(deliverWaiting, 2000); }
+async function deliverWaiting() {
+  if (delivering) return;
+  if (!waitingMsgs.size) { clearInterval(waitingT); waitingT = null; return; }
+  delivering = true;
+  try {
+    const live = liveProcesses();
+    for (const [id, list] of [...waitingMsgs]) {
+      if (!list.length) { waitingMsgs.delete(id); continue; }
+      if (list.some((q) => q.error)) continue;               // a failed one waits for Send now
+      // Claude Code's own status: 'busy' while it works, 'waiting' on a prompt in the Mac app.
+      const st = live.get(id)?.status;
+      if (st === 'busy' || st === 'waiting') continue;
+      await sendWaiting(id, false);
+    }
+  } finally { delivering = false; }
+}
+/** Sends a chat's waiting messages, in order. `stopMac` stops a turn still running on the Mac first. */
+async function sendWaiting(id, stopMac) {
+  const list = waitingMsgs.get(id) || [];
+  if (!list.length) return;
+  while (starting.has(id)) await starting.get(id);
+  let release; starting.set(id, new Promise((r) => { release = r; }));
+  waitingMsgs.delete(id);
+  try {
+    let r = runners.get(id);
+    let rest = list;
+    if (!r || r.closed) {
+      const cur = (await sessionIndex(true)).find((x) => x.id === id);
+      if (!cur) throw new HttpError(404, { error: 'Unknown chat' });
+      const [first] = list;
+      await startClaudeRunner(id, cur, { text: first.text, images: first.images, model: first.model, permissionMode: first.permissionMode, takeover: true, stopMac });
+      r = runners.get(id);
+      rest = list.slice(1);
+    }
+    for (const q of rest) r.send(q.text, q.images);
+  } catch (e) {
+    const message = e?.body?.message || e?.body?.error || e?.message || String(e);
+    waitingMsgs.set(id, [...list.map((q, i) => (i === 0 ? { ...q, error: message } : q)), ...(waitingMsgs.get(id) || [])]);
+  } finally {
+    starting.delete(id); release();
+    emitWaiting(id);
+    indexCache.at = 0; scheduleSessionsEvent();
+  }
+}
+
+/** Opens a Claude chat here (taking it from the Mac app if it has it open) and sends the first message. */
+async function startClaudeRunner(id, cur, b) {
+  const live = cur.live;
+  if (live && live.owner !== 'remote' && !b.fork) {
+    if ((live.status === 'running' || live.status === 'needs_you') && !b.stopMac) throw new HttpError(409, { error: 'busy', message: 'This chat is working on the Mac right now. Wait for it to finish, or send as a copy.' });
+    if (!b.takeover && config.autoTakeover === false) throw new HttpError(409, { error: 'open_elsewhere', owner: live.owner, message: `This chat is open in the ${live.owner === 'desktop' ? 'Claude desktop app' : 'terminal'} on the Mac.` });
+    try { process.kill(live.pid, 'SIGTERM'); } catch {}
+    if (!(await waitForExit(live.pid, 8000))) throw new HttpError(500, { error: 'Could not release the chat from the Mac app. Try again.' });
+  }
+  let newId = id;
+  if (b.fork) {
+    newId = accountOf(id).prefix + crypto.randomUUID();
+    remoteState.sessions[newId] = { title: `${cur.title} (copy)`.slice(0, 120), cwd: cur.cwd, createdAt: Date.now(), forkedFrom: id };
+    saveState();
+  }
+  const mode = b.permissionMode || chatModes()[id] || cur.permissionMode || 'default';
+  rememberMode(newId, mode);
+  const r = new Runner({ id: newId, cwd: cur.cwd || HOME, model: b.model || cur.model, effort: cur.effort, permissionMode: mode, resume: id, fork: !!b.fork });
+  runners.set(newId, r);
+  r.send(b.text || '', b.images || []);
+  indexCache.at = 0; emit('sessions', {});
+  return { id: newId, forked: !!b.fork };
 }
 
 function yieldToMac() {
@@ -1342,7 +1427,23 @@ code{word-break:break-all;font-size:12px;color:#a29f94;display:block;max-width:3
       const offset = limit && all.length > limit ? all.length - limit : 0;
       const items = offset ? all.slice(offset) : all;
       const r = runners.get(id);
-      return send(res, 200, { session: s || { id }, items, total: all.length, offset, runner: r ? { state: r.state, permissionMode: r.permissionMode, model: r.model, partial: r.partial } : null });
+      return send(res, 200, { session: s || { id }, items, total: all.length, offset, runner: r ? { state: r.state, permissionMode: r.permissionMode, model: r.model, partial: r.partial } : null, waiting: waitingList(id) });
+    }
+    if (action === 'waiting' && req.method === 'POST') {
+      // { qid, do: 'cancel' } drops a waiting message; { do: 'now' } stops the Mac's turn and sends them all.
+      const b = await body(req);
+      if (b.do === 'cancel') {
+        const left = (waitingMsgs.get(id) || []).filter((q) => q.qid !== b.qid);
+        if (left.length) waitingMsgs.set(id, left); else waitingMsgs.delete(id);
+        emitWaiting(id);
+        return send(res, 200, { ok: true });
+      }
+      if (b.do === 'now') {
+        await sendWaiting(id, true);
+        const failed = waitingMsgs.get(id)?.[0]?.error;
+        return failed ? send(res, 500, { error: failed }) : send(res, 200, { ok: true });
+      }
+      return send(res, 400, { error: 'Unknown action' });
     }
     if (action === 'suggestion' && req.method === 'GET') {
       const r = runners.get(id);
@@ -1372,27 +1473,19 @@ code{word-break:break-all;font-size:12px;color:#a29f94;display:block;max-width:3
         const fresh = await sessionIndex(true);
         const cur = fresh.find(x => x.id === id) || s;
         if (!cur) return send(res, 404, { error: 'Unknown chat' });
-        const live = cur.live;
-        if (live && live.owner !== 'remote' && !b.fork) {
-          if (live.status === 'running') return send(res, 409, { error: 'busy', message: 'This chat is working on the Mac right now. Wait for it to finish, or send as a copy.' });
-          if (!b.takeover && config.autoTakeover === false) return send(res, 409, { error: 'open_elsewhere', owner: live.owner, message: `This chat is open in the ${live.owner === 'desktop' ? 'Claude desktop app' : 'terminal'} on the Mac.` });
-          try { process.kill(live.pid, 'SIGTERM'); } catch {}
-          if (!(await waitForExit(live.pid, 8000))) return send(res, 500, { error: 'Could not release the chat from the Mac app. Try again.' });
+        // Working on the Mac: the message waits on the Mac and goes out when that turn ends
+        // (or earlier messages are still waiting, so this one lines up behind them).
+        if (!b.fork && b.wait !== false && ((cur.live && cur.live.owner !== 'remote' && (cur.live.status === 'running' || cur.live.status === 'needs_you')) || waitingMsgs.get(id)?.length)) {
+          const q = { qid: crypto.randomUUID(), text: b.text || '', images: b.images || [], at: Date.now(), model: b.model, permissionMode: b.permissionMode };
+          waitingMsgs.set(id, [...(waitingMsgs.get(id) || []), q]);
+          remember(id);
+          emitWaiting(id);
+          watchWaiting();
+          return send(res, 200, { id, waiting: true, qid: q.qid });
         }
-        let newId = id;
-        if (b.fork) {
-          newId = accountOf(id).prefix + crypto.randomUUID();
-          remoteState.sessions[newId] = { title: `${cur.title} (copy)`.slice(0, 120), cwd: cur.cwd, createdAt: Date.now(), forkedFrom: id };
-          saveState();
-        }
-        const mode = b.permissionMode || chatModes()[id] || cur.permissionMode || 'default';
-        rememberMode(newId, mode);
-        r = new Runner({ id: newId, cwd: cur.cwd || HOME, model: b.model || cur.model, effort: cur.effort, permissionMode: mode, resume: id, fork: !!b.fork });
-        runners.set(newId, r);
-        r.send(b.text || '', b.images || []);
-        remember(newId);
-        indexCache.at = 0; emit('sessions', {});
-        return send(res, 200, { id: newId, forked: !!b.fork });
+        const out = await startClaudeRunner(id, cur, b);
+        remember(out.id);
+        return send(res, 200, out);
         } finally { starting.delete(id); release(); }
       }
       if (b.clientId && seenClientIds.has(b.clientId)) return send(res, 200, { id: seenClientIds.get(b.clientId), duplicate: true });

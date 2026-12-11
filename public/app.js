@@ -333,6 +333,8 @@ async function refreshTranscript(scrollBottom) {
   S.items = d.items;
   if (d.session) S.current = { ...S.current, ...d.session };
   S.runner = d.runner;
+  S.waiting = d.waiting || [];
+  renderWaiting();
   if (d.runner?.partial) S.partial = d.runner.partial;
   S.showFrom = Math.max(0, S.items.length - 250);
   renderChatHeader();
@@ -503,6 +505,11 @@ function connectSession(id) {
     if (d.items.some((x) => x.kind === 'user')) setSuggestion(null);
     renderTranscript(false);
   });
+  es.addEventListener('waiting', (e) => {
+    const d = JSON.parse(e.data);
+    if (d.id !== S.current?.id) return;
+    S.waiting = d.items || []; renderWaiting();
+  });
   es.addEventListener('suggestion', (e) => {
     const d = JSON.parse(e.data);
     if (d.id === S.current?.id && !isWorking()) setSuggestion(d.text);
@@ -661,6 +668,7 @@ async function sendMessage(extra) {
     const d = await api(`/api/sessions/${enc(id)}/send`, { body: { text, images, clientId: S.pendingClientId || (S.pendingClientId = crypto.randomUUID?.() || String(Math.random())), ...(S.pendingMode ? { permissionMode: S.pendingMode } : {}), ...extra } });
     S.pendingClientId = null;
     input.value = ''; autosize(); S.attachments = []; renderAttachments(); hideNotice(); setSuggestion(null);
+    if (d.waiting) { refreshTranscript(false); return; }   // busy on the Mac: it waits there (see renderWaiting)
     S.items.push({ kind: 'user', text, images: images.length });
     if (d.id !== id) { await loadSessions(true); openSession(d.id); return; }
     S.runner = { ...(S.runner || {}), state: 'running' };
@@ -677,6 +685,20 @@ async function sendMessage(extra) {
       $('#forkBtn').onclick = () => sendMessage({ fork: true });
     } else showNotice(esc(e.message), true);
   } finally { $('#sendBtn').disabled = false; }
+}
+// Messages sent while the chat was working on the Mac wait there and go out when that turn ends.
+function renderWaiting() {
+  const w = S.waiting || [];
+  if (!w.length) { if ($('#notice').dataset.waiting) { delete $('#notice').dataset.waiting; hideNotice(); } return; }
+  const err = w.find((x) => x.error)?.error;
+  showNotice(`${w.length === 1 ? 'Your message' : `${w.length} messages`} will send when ${appName(S.current)} finishes on the Mac:` +
+    w.map((x) => `<div class="btns"><span style="flex:1">${esc(x.text || '(photos)')}</span><button data-cancel="${esc(x.qid)}">Cancel</button></div>`).join('') +
+    (err ? `<div>Couldn't send: ${esc(err)}</div>` : '') +
+    `<div class="btns"><button class="primary" id="sendNowBtn">Stop the Mac and send now</button></div>`, !!err);
+  $('#notice').dataset.waiting = '1';
+  const id = S.current.id;
+  $('#sendNowBtn').onclick = () => api(`/api/sessions/${enc(id)}/waiting`, { body: { do: 'now' } }).catch((e) => showNotice(esc(e.message), true));
+  for (const b of $('#notice').querySelectorAll('[data-cancel]')) b.onclick = () => api(`/api/sessions/${enc(id)}/waiting`, { body: { do: 'cancel', qid: b.dataset.cancel } }).catch(() => {});
 }
 function showNotice(html, err) { const n = $('#notice'); n.innerHTML = html; n.classList.toggle('err', !!err); n.classList.remove('hidden'); }
 function hideNotice() { $('#notice').classList.add('hidden'); }

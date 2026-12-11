@@ -145,7 +145,18 @@ struct TranscriptResponse: Codable {
     var total: Int?
     var offset: Int?
     var runner: RunnerInfo?
+    var waiting: [WaitingMessage]?
 }
+
+/// A message sent while the chat was working on the Mac; the Mac sends it when that turn ends.
+struct WaitingMessage: Codable, Identifiable, Hashable {
+    var qid: String
+    var text: String
+    var images: Int?
+    var error: String?
+    var id: String { qid }
+}
+struct WaitingEvent: Codable { var id: String; var items: [WaitingMessage] }
 
 struct TranscriptEvent: Codable {
     var id: String
@@ -180,7 +191,7 @@ extension Approval { var app: String { appForId(sessionId) } }
 
 struct ApprovalDone: Codable { var id: String; var sessionId: String? }
 
-struct SendResponse: Codable { var id: String; var forked: Bool?; var duplicate: Bool? }
+struct SendResponse: Codable { var id: String; var forked: Bool?; var duplicate: Bool?; var waiting: Bool? }
 struct NewChatResponse: Codable { var id: String }
 struct FoldersResponse: Codable { var folders: [String]; var home: String? }
 struct BrowseResponse: Codable { var dir: String; var parent: String; var dirs: [String] }

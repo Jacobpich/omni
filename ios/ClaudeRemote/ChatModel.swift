@@ -44,6 +44,8 @@ final class ChatModel {
     var sentImages: [String: [UIImage]] = [:]   // photos sent from here, by message text, to show in the bubble
     /// What you'll probably say next, guessed when a reply finishes; gray in the empty message box, swipe right to use it.
     var suggestion: String?
+    /// Messages sent while the chat was working on the Mac; they go out when it's done (kept on the Mac).
+    var waiting: [WaitingMessage] = []
 
     private var streamTask: Task<Void, Never>?
     private var reloadTask: Task<Void, Never>?
@@ -84,6 +86,7 @@ final class ChatModel {
             if let s = r.session { summary = s }
             offset = r.offset ?? 0
             setItems(r.items)
+            waiting = r.waiting ?? []
             if let run = r.runner {
                 runnerState = run.state
                 shared = run.shared == true
@@ -238,6 +241,10 @@ final class ChatModel {
             guard let d = try? dec.decode(ErrorEvent.self, from: data), d.id == nil || d.id == id else { return }
             notice = d.message
             Task { await app.checkAuth() }
+        case "waiting":
+            guard let d = try? dec.decode(WaitingEvent.self, from: data), d.id == id else { return }
+            withAnimation(.snappy) { waiting = d.items }
+            bump += 1
         case "suggestion":
             guard let d = try? dec.decode(PartialEvent.self, from: data), d.id == id, !working else { return }
             let t = d.text.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -304,6 +311,14 @@ final class ChatModel {
             let r: SendResponse = try await api.post("/api/sessions/\(id)/send", body)
             notice = nil
             if r.id != id { dropEcho(); return r.id }
+            // Busy on the Mac: it waits there (shown below the chat) instead of as a sent message.
+            if r.waiting == true {
+                dropEcho()
+                let mine: TranscriptResponse? = try? await api.get("/api/sessions/\(id)?limit=1")
+                if let w = mine?.waiting { waiting = w }
+                bump += 1
+                return id
+            }
             if let e = echo, let i = items.firstIndex(where: { $0.localId == e }) { items[i].pending = false; rebuild() }
             if runnerState == nil || runnerState == "idle" { runnerState = "running" }
             bump += 1
@@ -318,6 +333,18 @@ final class ChatModel {
             notice = error.localizedDescription
             noticeCanFork = false
             return nil
+        }
+    }
+
+    /// "now" stops the Mac's turn and sends what's waiting; "cancel" drops one waiting message.
+    func waitingAction(_ action: String, qid: String? = nil) async {
+        guard let api = app.api else { return }
+        var body: [String: Any] = ["do": action]
+        if let qid { body["qid"] = qid }
+        do {
+            let _: OKResponse = try await api.post("/api/sessions/\(id)/waiting", body)
+        } catch {
+            notice = error.localizedDescription
         }
     }
 

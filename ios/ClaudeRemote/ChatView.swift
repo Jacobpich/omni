@@ -87,6 +87,13 @@ private struct ChatContent: View {
                         }
                         .padding(.top, 2)
                     }
+                    ForEach(chat.waiting) { w in
+                        WaitingRow(message: w, appTitle: chat.appTitle) {
+                            Task { await chat.waitingAction("now") }
+                        } cancel: {
+                            Task { await chat.waitingAction("cancel", qid: w.qid) }
+                        }
+                    }
                     Color.clear.frame(height: 1).id("bottom")
                 }
                 .padding(.horizontal, 14)
@@ -504,6 +511,48 @@ private struct ChatContent: View {
 }
 
 final class GeoBox { var last: ScrollGeometry? }
+
+/// Your message waiting on the Mac for the chat's turn there to end. Send now stops that turn and sends it.
+private struct WaitingRow: View {
+    let message: WaitingMessage
+    let appTitle: String
+    var sendNow: () -> Void
+    var cancel: () -> Void
+    @State private var confirming = false
+
+    var body: some View {
+        HStack {
+            Spacer(minLength: 56)
+            VStack(alignment: .trailing, spacing: 6) {
+                if let n = message.images, n > 0 {
+                    Label("\(n) photo\(n > 1 ? "s" : "")", systemImage: "photo").font(.caption).foregroundStyle(.secondary)
+                }
+                if !message.text.isEmpty {
+                    Text(message.text).textSelection(.enabled)
+                        .lineSpacing(3)
+                        .padding(.horizontal, 16).padding(.vertical, 11)
+                        .background(Color(.secondarySystemFill), in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+                        .opacity(0.6)
+                }
+                Text(message.error.map { "Couldn't send: \($0)" } ?? "Sends when \(appTitle) finishes on the Mac")
+                    .font(.caption2).foregroundStyle(message.error == nil ? Color.secondary : Color.red)
+                HStack(spacing: 14) {
+                    Button("Cancel", role: .destructive, action: cancel)
+                    Button("Send now") { confirming = true }.bold()
+                }
+                .font(.caption)
+                .buttonStyle(.borderless)
+            }
+        }
+        .padding(.top, 10)
+        .confirmationDialog("Send now?", isPresented: $confirming, titleVisibility: .visible) {
+            Button("Stop the Mac and send", action: sendNow)
+            Button("Keep waiting", role: .cancel) {}
+        } message: {
+            Text("\(appTitle) is still working on this chat on the Mac. Sending now stops that and sends your message.")
+        }
+    }
+}
 
 /// The chat is stopped on a prompt in the Mac app or a terminal, which can't be answered from here.
 private struct MacWaitingBanner: View {
