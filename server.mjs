@@ -934,7 +934,9 @@ async function sendWaiting(id, stopMac) {
       const cur = (await sessionIndex(true)).find((x) => x.id === id);
       if (!cur) throw new HttpError(404, { error: 'Unknown chat' });
       const [first] = list;
-      await startClaudeRunner(id, cur, { text: first.text, images: first.images, model: first.model, permissionMode: first.permissionMode, takeover: true, stopMac });
+      // Taking the chat from the Mac only when the owner allows it (config.autoTakeover); otherwise a chat still
+      // open there refuses, as a send would.
+      await startClaudeRunner(id, cur, { text: first.text, images: first.images, model: first.model, permissionMode: first.permissionMode, takeover: takeoverAllowed(), stopMac });
       r = runners.get(id);
       rest = list.slice(1);
     }
@@ -951,6 +953,9 @@ async function sendWaiting(id, stopMac) {
     indexCache.at = 0; scheduleSessionsEvent();
   }
 }
+
+/// Whether Omni may take a chat from the Mac's Claude app or terminal (config.json's autoTakeover, on unless false).
+const takeoverAllowed = () => config.autoTakeover !== false;
 
 /** Opens a Claude chat here (taking it from the Mac app if it has it open) and sends the first message. */
 async function startClaudeRunner(id, cur, b) {
@@ -1618,6 +1623,7 @@ code{word-break:break-all;font-size:12px;color:#a29f94;display:block;max-width:3
         return send(res, 200, { ok: true });
       }
       if (b.do === 'now' || b.do === 'retry') {
+        if (!takeoverAllowed()) return send(res, 409, { error: 'open_elsewhere', message: 'Taking chats over from the Mac is turned off, so this message can only go once the chat is free there.' });
         if (b.do === 'retry' && !requeueFailed(id, b.qid)) return send(res, 404, { error: 'That message is gone.' });
         if (b.do === 'now') requeueFailed(id);
         const st = liveProcesses().get(id)?.status;
@@ -1656,8 +1662,9 @@ code{word-break:break-all;font-size:12px;color:#a29f94;display:block;max-width:3
         const cur = fresh.find(x => x.id === id) || s;
         if (!cur) return send(res, 404, { error: 'Unknown chat' });
         // Working on the Mac: the message waits on the Mac and goes out when that turn ends (or earlier messages
-        // are still waiting, so this one lines up behind them; failed ones aren't waiting and don't count).
-        if (!b.fork && b.wait !== false && ((cur.live && cur.live.owner !== 'remote' && (cur.live.status === 'running' || cur.live.status === 'needs_you')) || waitingMsgs.get(id)?.length)) {
+        // are still waiting, so this one lines up behind them; failed ones aren't waiting and don't count). Only
+        // while the chat may be taken from the Mac: with takeover off it's a 409, as it always was.
+        if (!b.fork && b.wait !== false && takeoverAllowed() && ((cur.live && cur.live.owner !== 'remote' && (cur.live.status === 'running' || cur.live.status === 'needs_you')) || waitingMsgs.get(id)?.length)) {
           const q = { qid: crypto.randomUUID(), text: b.text || '', images: b.images || [], at: Date.now(), model: b.model, permissionMode: b.permissionMode };
           waitingMsgs.set(id, [...(waitingMsgs.get(id) || []), q]);
           remember(id);

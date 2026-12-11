@@ -79,3 +79,25 @@ test('a waiting message that fails leaves the queue, shows as failed with its te
     assert.ok(srv.alive(), srv.log());
   } finally { sse.close(); mac.kill('SIGKILL'); await srv.stop(); }
 });
+
+test('with takeover off, a send to a chat busy on the Mac is refused as before (409), and nothing waits', { timeout: 30000 }, async () => {
+  const id = crypto.randomUUID();
+  const srv = await startServer({ config: { autoTakeover: false }, sessions: { [id]: { title: 'Takeover test', cwd: os.tmpdir(), createdAt: Date.now() } } });
+  const mac = macProcess(false);
+  try {
+    srv.macChat(id, mac.pid, 'busy');
+    const a = await srv.post(`/api/sessions/${id}/send`, { text: 'hello' });
+    assert.equal(a.status, 409, a.text);
+    assert.equal(a.body.error, 'busy');
+    assert.equal(a.body.waiting, undefined);
+    assert.deepEqual((await srv.get(`/api/sessions/${id}`)).body.waiting, []);
+    // Send now would stop the Mac's turn: not with takeover off.
+    assert.equal((await srv.post(`/api/sessions/${id}/waiting`, { do: 'now' })).status, 409);
+    // Idle but open on the Mac: still the Mac's, as before (the phone's own "take over" asks first).
+    srv.macChat(id, mac.pid, 'idle');
+    const b = await srv.post(`/api/sessions/${id}/send`, { text: 'hello' });
+    assert.equal(b.status, 409);
+    assert.equal(b.body.error, 'open_elsewhere');
+    assert.equal(mac.exitCode, null, 'the Mac process was left alone');
+  } finally { mac.kill('SIGKILL'); await srv.stop(); }
+});
