@@ -252,7 +252,7 @@ struct SessionListView: View {
                         Button { open(a.sessionId) } label: {
                             Label {
                                 VStack(alignment: .leading) {
-                                    Text("Needs your OK").font(.subheadline.bold())
+                                    Text(a.needsScreen ? app.approvalText(a) : "Needs your OK").font(.subheadline.bold())
                                     Text(app.session(a.sessionId)?.displayTitle ?? "A chat").font(.caption).foregroundStyle(.secondary)
                                 }
                             } icon: { Image(systemName: "hand.raised.fill").foregroundStyle(.orange) }
@@ -327,8 +327,8 @@ struct SessionListView: View {
                         .contextMenu {
                             // Waiting on you? Answer right from the list: hold the chat, then Approve, Always or Deny.
                             ForEach(app.approvals.values.filter { $0.sessionId == r.s.id }.sorted { $0.id < $1.id }) { a in
-                                if a.tool == "AskUserQuestion" || a.tool == "ExitPlanMode" {
-                                    Button(a.tool == "ExitPlanMode" ? "Open to review the plan" : "Open to answer", systemImage: "arrow.up.right") { open(r.s.id) }
+                                if a.needsScreen {
+                                    Button(a.boxKind == "plan" ? "Open to review the plan" : "Open to answer", systemImage: "arrow.up.right") { open(r.s.id) }
                                 } else {
                                     Section([a.title ?? "\(appName(a.app)) wants to use \(a.tool)", a.summary?.split(separator: "\n").last.map { String($0.prefix(120)) }].compactMap { $0 }.joined(separator: "\n")) {
                                         Button("Approve", systemImage: "checkmark.circle") { Task { await app.answer(a, decision: "allow") } }
@@ -336,7 +336,7 @@ struct SessionListView: View {
                                             Button("Approve + Auto from now on", systemImage: "bolt.fill") { Task { await app.answer(a, decision: "auto") } }
                                         }
                                         if a.canAlways == true {
-                                            Button("Always allow", systemImage: "checkmark.seal") { Task { await app.answer(a, decision: "always") } }
+                                            Button(a.alwaysLabel ?? "Always allow", systemImage: "checkmark.seal") { Task { await app.answer(a, decision: "always") } }
                                         }
                                         Button("Deny", systemImage: "xmark.circle", role: .destructive) { Task { await app.answer(a, decision: "deny") } }
                                     }

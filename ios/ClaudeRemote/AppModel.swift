@@ -271,7 +271,7 @@ final class AppModel {
                 do {
                     for try await (event, data) in api.events(session: nil) {
                         guard let self else { return }
-                        if !self.connected { self.connected = true; delay = 1; await self.refresh() }
+                        if !self.connected { self.connected = true; delay = 1; await self.refresh(); await self.syncApprovals() }
                         self.handleGlobal(event, data)
                     }
                 } catch {}
@@ -285,6 +285,7 @@ final class AppModel {
             while !Task.isCancelled {
                 try? await Task.sleep(nanoseconds: 15_000_000_000)
                 await self?.refresh()
+                await self?.syncApprovals()
             }
         }
     }
@@ -314,6 +315,15 @@ final class AppModel {
     func addApproval(_ a: Approval) {
         if approvals[a.id] == nil { UINotificationFeedbackGenerator().notificationOccurred(.warning) }
         approvals[a.id] = a
+    }
+
+    /// Drops boxes that were answered somewhere else (the Mac, another phone) while this one wasn't listening.
+    func syncApprovals() async {
+        guard let api else { return }
+        let before = Set(approvals.keys)
+        guard let r: ApprovalsResponse = try? await api.get("/api/approvals") else { return }   // an older Mac
+        let waiting = Set(r.approvals.map(\.id))
+        for id in before.subtracting(waiting) { approvals[id] = nil }
     }
 
     func refresh() async {
@@ -418,11 +428,15 @@ final class AppModel {
         if let a: AuthResponse = try? await api.get("/api/auth") { loggedIn = a.loggedIn }
     }
 
-    func answer(_ a: Approval, decision: String, message: String? = nil, answers: [String: String]? = nil) async {
+    /// `answerLists` has each pick of a question on its own (Codex and Forge want them that way); `content` is a form's values.
+    func answer(_ a: Approval, decision: String, message: String? = nil, answers: [String: String]? = nil,
+                answerLists: [String: [String]]? = nil, content: [String: JSONValue]? = nil) async {
         guard let api else { return }
         var body: [String: Any] = ["decision": decision]
         if let message, !message.isEmpty { body["message"] = message }
         if let answers { body["answers"] = answers }
+        if let answerLists { body["answerLists"] = answerLists }
+        if let content, let d = try? JSONEncoder().encode(content), let o = try? JSONSerialization.jsonObject(with: d) { body["content"] = o }
         approvals[a.id] = nil
         do { let _: OKResponse = try await api.post("/api/approvals/\(a.id)", body) }
         catch { lastError = error.localizedDescription }
@@ -448,9 +462,10 @@ final class AppModel {
     }
 
     func approvalText(_ a: Approval) -> String {
-        switch a.tool {
-        case "AskUserQuestion": return "Has a question for you"
-        case "ExitPlanMode": return "Plan ready for your OK"
+        switch a.boxKind {
+        case "question": return "Has a question for you"
+        case "plan": return "Plan ready for your OK"
+        case "form": return a.title ?? "Needs your answer"
         default: return a.title ?? "Wants to use \(a.tool)"
         }
     }

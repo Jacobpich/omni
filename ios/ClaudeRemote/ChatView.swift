@@ -150,7 +150,10 @@ private struct ChatContent: View {
                     }
                     ForEach(approvals) { a in ApprovalCard(approval: a) }
                     if approvals.isEmpty, chat.runnerState == nil, let live = chat.live, live.status == "needs_you" {
-                        MacWaitingBanner(text: waitingText(live.detail, app: chat.appId), where: whereText(live.owner))
+                        MacWaitingBanner(text: waitingText(live.detail, app: chat.appId), where: whereText(live.owner),
+                                         // Claude's prompts on the Mac can come here too, once that's switched on.
+                                         hint: isClaudeApp(chat.appId) && app.approveFromMac == false
+                                            ? "To answer Claude's prompts from here, switch on Settings › Notifications › Also prompts from the Mac's Claude app." : nil)
                     }
                     composer
                 }
@@ -558,6 +561,7 @@ private struct WaitingRow: View {
 private struct MacWaitingBanner: View {
     let text: String
     let `where`: String
+    var hint: String? = nil
 
     var body: some View {
         HStack(alignment: .top, spacing: 10) {
@@ -565,6 +569,7 @@ private struct MacWaitingBanner: View {
             VStack(alignment: .leading, spacing: 2) {
                 Text("\(text) \(`where`)").font(.subheadline.weight(.semibold))
                 Text("Answer it on the Mac. Once it's answered, you can keep going here.").font(.caption).foregroundStyle(.secondary)
+                if let hint { Text(hint).font(.caption).foregroundStyle(.secondary) }
             }
             Spacer(minLength: 0)
         }

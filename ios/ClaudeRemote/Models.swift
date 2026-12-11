@@ -30,6 +30,8 @@ enum JSONValue: Codable, Hashable {
     var string: String? { if case .string(let s) = self { return s }; return nil }
     var bool: Bool? { if case .bool(let b) = self { return b }; return nil }
     var array: [JSONValue]? { if case .array(let a) = self { return a }; return nil }
+    var object: [String: JSONValue]? { if case .object(let o) = self { return o }; return nil }
+    var number: Double? { if case .number(let n) = self { return n }; return nil }
 }
 
 // MARK: - Chats
@@ -176,6 +178,7 @@ struct PartialEvent: Codable { var id: String; var text: String }
 struct ResultEvent: Codable { var id: String; var isError: Bool?; var text: String? }
 struct ErrorEvent: Codable { var id: String?; var message: String }
 
+/// Something a chat is waiting on you for: a permission, a question, a plan, or a tool's form.
 struct Approval: Codable, Identifiable, Hashable {
     var id: String
     var sessionId: String
@@ -185,9 +188,25 @@ struct Approval: Codable, Identifiable, Hashable {
     var blockedPath: String?
     var canAlways: Bool?
     var summary: String?
+    /// "permission", "question", "plan" or "form" (older Macs leave it out).
+    var kind: String?
+    /// More ways to answer than Allow / Always / Deny, e.g. "Always allow commands starting with git status".
+    var choices: [ApprovalChoice]?
+    /// What Always means here when it isn't always (Codex and Forge: "Allow for this chat").
+    var alwaysLabel: String?
 }
 
-extension Approval { var app: String { appForId(sessionId) } }
+struct ApprovalChoice: Codable, Hashable { var id: String; var label: String; var deny: Bool? }
+
+extension Approval {
+    var app: String { appForId(sessionId) }
+    /// The kind of box, also for older Macs that only send the tool.
+    var boxKind: String { kind ?? (tool == "AskUserQuestion" ? "question" : tool == "ExitPlanMode" ? "plan" : "permission") }
+    /// Questions, plans and forms need the whole box: they're opened, not answered from a menu or notification.
+    var needsScreen: Bool { boxKind != "permission" }
+}
+
+struct ApprovalsResponse: Codable { var approvals: [Approval] }
 
 struct ApprovalDone: Codable { var id: String; var sessionId: String? }
 
