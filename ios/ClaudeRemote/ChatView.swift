@@ -334,7 +334,8 @@ private struct ChatContent: View {
                 }
                 ComposerField(text: $text, placeholder: "Message \(chat.appTitle)", onImages: { imgs in addImages(imgs) },
                               onVideo: { url in Task { await addVideo(url) } },
-                              onSubmit: { if canSend { Task { await send(fork: false) } } })
+                              onSubmit: { if canSend { Task { await send(fork: false) } } },
+                              suggestion: chat.working || !images.isEmpty ? nil : chat.suggestion)
                     .padding(.horizontal, 14)
                     .padding(.top, images.isEmpty && preparingVideos == 0 ? 4 : 0)
                 HStack(spacing: 8) {

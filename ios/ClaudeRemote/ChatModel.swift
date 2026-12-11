@@ -42,9 +42,12 @@ final class ChatModel {
     var bump = 0                          // changes whenever content grows; drives auto-scroll
     var activity: String?                 // what it's doing right now, in plain words ("Reading files")
     var sentImages: [String: [UIImage]] = [:]   // photos sent from here, by message text, to show in the bubble
+    /// What you'll probably say next, guessed when a reply finishes; gray in the empty message box, swipe right to use it.
+    var suggestion: String?
 
     private var streamTask: Task<Void, Never>?
     private var reloadTask: Task<Void, Never>?
+    private var suggestTask: Task<Void, Never>?
 
     init(id: String, app: AppModel) {
         self.id = id
@@ -92,6 +95,7 @@ final class ChatModel {
             }
             loading = false
             bump += 1
+            scheduleSuggestion()
         } catch {
             loading = false
             // A load cut off by a newer one (or by leaving the chat) isn't worth showing.
@@ -150,6 +154,22 @@ final class ChatModel {
         }
     }
 
+    /// Asks the Mac for Claude Code's guess at your next message once a reply has finished (the Mac keeps the latest one).
+    func scheduleSuggestion(after delay: Double = 0.4) {
+        suggestTask?.cancel()
+        // Only Claude Code hands these over (Codex and Forge don't), for chats Omni has run.
+        guard app.api != nil, isClaudeApp(appId), !working, !macWorking, items.last?.kind == "assistant" else { return }
+        suggestTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
+            guard let self, !Task.isCancelled, let api = self.app.api else { return }
+            let r: SuggestionResponse? = try? await api.get("/api/sessions/\(self.id)/suggestion")
+            guard !Task.isCancelled, !self.working, self.items.last?.kind == "assistant" else { return }
+            // Nothing back leaves one that came as an event: it's cleared as soon as you (or the Mac) send again.
+            let t = r?.text?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            if !t.isEmpty { self.suggestion = t }
+        }
+    }
+
     private func scheduleReload() {
         reloadTask?.cancel()
         reloadTask = Task { [weak self] in
@@ -192,7 +212,9 @@ final class ChatModel {
                 items.replaceSubrange(rel..., with: d.items)
                 rebuild()
                 if d.items.contains(where: { $0.kind == "assistant" }) { partial = "" }
+                if d.items.contains(where: { $0.kind == "user" }) { suggestion = nil }
                 bump += 1
+                scheduleSuggestion(after: 1.0)
             } else {
                 scheduleReload()
             }
@@ -203,6 +225,7 @@ final class ChatModel {
         case "state":
             guard let d = try? dec.decode(StateEvent.self, from: data), d.id == id else { return }
             runnerState = d.state == "closed" ? nil : d.state
+            if working { suggestTask?.cancel(); suggestion = nil } else { scheduleSuggestion() }
             if d.state == "closed" { shared = false }
             if let m = d.model { model = m }
             if let p = d.permissionMode { permissionMode = p }
@@ -215,6 +238,10 @@ final class ChatModel {
             guard let d = try? dec.decode(ErrorEvent.self, from: data), d.id == nil || d.id == id else { return }
             notice = d.message
             Task { await app.checkAuth() }
+        case "suggestion":
+            guard let d = try? dec.decode(PartialEvent.self, from: data), d.id == id, !working else { return }
+            let t = d.text.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !t.isEmpty { suggestion = t }
         case "approval":
             if let a = try? dec.decode(Approval.self, from: data) { app.addApproval(a) }
         case "approval_done":
@@ -230,6 +257,8 @@ final class ChatModel {
         guard let api = app.api else { return nil }
         sending = true
         defer { sending = false }
+        suggestTask?.cancel()
+        suggestion = nil
         // Show the message right away; the Mac's copy replaces it when it arrives.
         var echo: UUID?
         let key = text.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -323,3 +352,5 @@ final class ChatModel {
         await app.refresh()
     }
 }
+
+struct SuggestionResponse: Decodable { let text: String? }

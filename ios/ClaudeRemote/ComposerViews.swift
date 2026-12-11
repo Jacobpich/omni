@@ -76,6 +76,8 @@ struct ComposerField: UIViewRepresentable {
     var onVideo: ((URL) -> Void)? = nil
     /// On a Mac keyboard, Return sends (Shift-Return starts a new line).
     var onSubmit: (() -> Void)? = nil
+    /// Claude Code's guess at your next message: gray in the empty box; swipe right on it (Tab on a Mac) to use it.
+    var suggestion: String? = nil
 
     func makeUIView(context: Context) -> PasteTextView {
         let v = PasteTextView()
@@ -87,10 +89,11 @@ struct ComposerField: UIViewRepresentable {
         v.textContainer.lineFragmentPadding = 0
         v.isScrollEnabled = false
         v.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
-        v.placeholder.text = placeholder
+        v.basePlaceholder = placeholder
         v.onImages = onImages
         v.onVideo = onVideo
         v.onSubmit = onSubmit
+        v.suggestion = suggestion
         v.text = text
         v.refreshPlaceholder()
         return v
@@ -101,15 +104,22 @@ struct ComposerField: UIViewRepresentable {
         v.onImages = onImages
         v.onVideo = onVideo
         v.onSubmit = onSubmit
-        v.placeholder.text = placeholder
-        if v.text != text { v.text = text; v.refreshPlaceholder() }
+        v.basePlaceholder = placeholder
+        v.suggestion = suggestion
+        if v.text != text { v.text = text }
+        v.refreshPlaceholder()
     }
 
     func sizeThatFits(_ proposal: ProposedViewSize, uiView v: PasteTextView, context: Context) -> CGSize? {
         let w = proposal.width ?? 280
-        let fit = v.sizeThatFits(CGSize(width: w, height: .greatestFiniteMagnitude))
+        var fit = v.sizeThatFits(CGSize(width: w, height: .greatestFiniteMagnitude))
         let line = v.font?.lineHeight ?? 22
         let cap = line * CGFloat(maxLines) + v.textContainerInset.top + v.textContainerInset.bottom
+        // A suggestion can run to a few lines; the empty box grows to show it.
+        if v.text.isEmpty, !v.placeholder.isHidden {
+            let ph = v.placeholder.sizeThatFits(CGSize(width: w, height: .greatestFiniteMagnitude)).height
+            fit.height = max(fit.height, ph + v.textContainerInset.top + v.textContainerInset.bottom)
+        }
         let scroll = fit.height > cap
         if v.isScrollEnabled != scroll { DispatchQueue.main.async { v.isScrollEnabled = scroll } }
         return CGSize(width: w, height: min(fit.height, cap))
@@ -135,6 +145,13 @@ final class PasteTextView: UITextView {
     }
     var onSubmit: (() -> Void)?
     let placeholder = UILabel()
+    var basePlaceholder = ""
+    var suggestion: String? {
+        didSet { if oldValue != suggestion { refreshPlaceholder(); invalidateIntrinsicContentSize() } }
+    }
+    private let swipe = UISwipeGestureRecognizer()
+    private let swipeRules = SwipeRules()
+    private var showsSuggestion: Bool { text.isEmpty && !(suggestion ?? "").isEmpty }
 
     #if targetEnvironment(macCatalyst)
     /// Return sends (Shift-Return or Option-Return adds a line). A key command takes priority over the text
@@ -145,7 +162,14 @@ final class PasteTextView: UITextView {
         send.wantsPriorityOverSystemBehavior = true
         let enter = UIKeyCommand(input: "\u{3}", modifierFlags: [], action: #selector(sendFromKeyboard))   // keypad Enter
         enter.wantsPriorityOverSystemBehavior = true
-        return [send, enter] + (super.keyCommands ?? [])
+        var cmds = [send, enter]
+        if showsSuggestion {
+            // Tab takes the gray suggestion, as in Claude Code.
+            let tab = UIKeyCommand(input: "\t", modifierFlags: [], action: #selector(acceptSuggestion))
+            tab.wantsPriorityOverSystemBehavior = true
+            cmds.append(tab)
+        }
+        return cmds + (super.keyCommands ?? [])
     }
 
     @objc private func sendFromKeyboard() {
@@ -168,16 +192,46 @@ final class PasteTextView: UITextView {
         placeholder.textColor = .placeholderText
         placeholder.font = .preferredFont(forTextStyle: .body)
         placeholder.adjustsFontForContentSizeCategory = true
+        placeholder.numberOfLines = 4
+        placeholder.lineBreakMode = .byTruncatingTail
         placeholder.translatesAutoresizingMaskIntoConstraints = false
         addSubview(placeholder)
         NSLayoutConstraint.activate([
-            placeholder.leadingAnchor.constraint(equalTo: leadingAnchor),
+            placeholder.leadingAnchor.constraint(equalTo: frameLayoutGuide.leadingAnchor),
+            placeholder.trailingAnchor.constraint(lessThanOrEqualTo: frameLayoutGuide.trailingAnchor),
             placeholder.topAnchor.constraint(equalTo: topAnchor, constant: 8),
         ])
+        // Swipe right across the gray suggestion to put it in the box.
+        swipe.direction = .right
+        swipe.addTarget(self, action: #selector(acceptSuggestion))
+        swipeRules.canBegin = { [weak self] in self?.showsSuggestion ?? false }
+        swipe.delegate = swipeRules
+        addGestureRecognizer(swipe)
     }
     required init?(coder: NSCoder) { fatalError() }
 
-    func refreshPlaceholder() { placeholder.isHidden = !text.isEmpty }
+    func refreshPlaceholder() {
+        placeholder.isHidden = !text.isEmpty
+        placeholder.text = showsSuggestion ? suggestion : basePlaceholder
+        if showsSuggestion, let s = suggestion {
+            accessibilityHint = "Suggested: \(s). Swipe right to use it."
+            accessibilityCustomActions = [UIAccessibilityCustomAction(name: "Use suggestion") { [weak self] _ in
+                self?.acceptSuggestion(); return true
+            }]
+        } else {
+            accessibilityHint = nil
+            accessibilityCustomActions = nil
+        }
+    }
+
+    @objc func acceptSuggestion() {
+        guard showsSuggestion, let s = suggestion else { return }
+        text = s
+        delegate?.textViewDidChange?(self)   // tells SwiftUI, which keeps the draft
+        selectedRange = NSRange(location: (s as NSString).length, length: 0)
+        invalidateIntrinsicContentSize()
+        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+    }
 
     override func canPerformAction(_ action: Selector, withSender sender: Any?) -> Bool {
         if action == #selector(paste(_:)), UIPasteboard.general.hasImages || clipboardVideoType != nil { return true }
@@ -196,6 +250,20 @@ final class PasteTextView: UITextView {
             return
         }
         super.paste(sender)
+    }
+}
+
+/// The suggestion swipe only starts over a suggestion and works alongside the text view's own gestures. While a
+/// suggestion shows, the swipe-back-from-anywhere gesture (and other pans around the box) wait for it, so a swipe
+/// right on the suggestion fills the box instead of leaving the chat. With no suggestion it fails at once.
+private final class SwipeRules: NSObject, UIGestureRecognizerDelegate {
+    var canBegin: () -> Bool = { false }
+    func gestureRecognizerShouldBegin(_ g: UIGestureRecognizer) -> Bool { canBegin() }
+    func gestureRecognizer(_ g: UIGestureRecognizer, shouldRecognizeSimultaneouslyWith other: UIGestureRecognizer) -> Bool {
+        other.view === g.view
+    }
+    func gestureRecognizer(_ g: UIGestureRecognizer, shouldBeRequiredToFailBy other: UIGestureRecognizer) -> Bool {
+        other.view !== g.view && other is UIPanGestureRecognizer
     }
 }
 

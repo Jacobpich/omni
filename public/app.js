@@ -316,7 +316,7 @@ async function openSession(id, { push = true } = {}) {
   $('#chatMenu').classList.add('hidden');
   hideNotice();
   if (push && location.hash !== '#c=' + enc(id)) history.pushState({ id }, '', '#c=' + enc(id));
-  $('#input').placeholder = `Message ${appName(s)}…`;
+  setSuggestion(null);
   renderModeOptions();
   renderChatHeader();
   renderList();
@@ -337,6 +337,29 @@ async function refreshTranscript(scrollBottom) {
   S.showFrom = Math.max(0, S.items.length - 250);
   renderChatHeader();
   renderTranscript(scrollBottom);
+  fetchSuggestion();
+}
+
+// ---------- Claude Code's guess at your next message ----------
+// Gray in the empty box; Tab (or a swipe right on a phone) puts it in. Only Claude Code sends these.
+function setSuggestion(text) {
+  S.suggestion = text || null;
+  $('#input').placeholder = S.suggestion || `Message ${appName(S.current)}…`;
+  $('#input').classList.toggle('suggesting', !!S.suggestion);
+}
+const isWorking = () => ['running', 'starting', 'needs_you'].includes(S.runner?.state);
+async function fetchSuggestion() {
+  const id = S.current?.id;
+  if (!id || !isClaude(appOf(S.current)) || isWorking() || S.items[S.items.length - 1]?.kind !== 'assistant') return;
+  try {
+    const d = await api(`/api/sessions/${enc(id)}/suggestion`);
+    if (S.current?.id === id && d.text && !isWorking()) setSuggestion(d.text);
+  } catch {}
+}
+function acceptSuggestion() {
+  if (!S.suggestion || input.value) return false;
+  input.value = S.suggestion; autosize(); input.focus();
+  return true;
 }
 function closeChat() {
   S.current = null;
@@ -477,7 +500,12 @@ function connectSession(id) {
     else { refreshTranscript(false); return; }
     if (S.showFrom > S.items.length) S.showFrom = Math.max(0, S.items.length - 250);
     if (d.items.some((x) => x.kind === 'assistant')) S.partial = '';
+    if (d.items.some((x) => x.kind === 'user')) setSuggestion(null);
     renderTranscript(false);
+  });
+  es.addEventListener('suggestion', (e) => {
+    const d = JSON.parse(e.data);
+    if (d.id === S.current?.id && !isWorking()) setSuggestion(d.text);
   });
   es.addEventListener('partial', (e) => {
     const d = JSON.parse(e.data);
@@ -489,6 +517,7 @@ function connectSession(id) {
     if (d.id !== S.current?.id) return;
     S.runner = { ...(S.runner || {}), state: d.state, ...(d.model ? { model: d.model } : {}), ...(d.permissionMode ? { permissionMode: d.permissionMode } : {}) };
     if (d.state === 'closed') { S.runner = null; loadSessions(true); }
+    if (isWorking()) setSuggestion(null); else setTimeout(fetchSuggestion, 400);
     renderChatHeader(); renderTranscript(false);
   });
   es.addEventListener('result', (e) => {
@@ -610,9 +639,17 @@ const input = $('#input');
 input.addEventListener('input', autosize);
 function autosize() { input.style.height = 'auto'; input.style.height = Math.min(input.scrollHeight, 180) + 'px'; }
 input.addEventListener('keydown', (e) => {
+  if (e.key === 'Tab' && !e.shiftKey && acceptSuggestion()) { e.preventDefault(); return; }
   if (e.key === 'Enter' && !e.shiftKey && !e.isComposing && matchMedia('(hover: hover)').matches) { e.preventDefault(); $('#composer').requestSubmit(); }
 });
 $('#composer').onsubmit = (e) => { e.preventDefault(); sendMessage({}); };
+let swipeFrom = null;
+input.addEventListener('touchstart', (e) => { const t = e.touches[0]; swipeFrom = S.suggestion && !input.value ? { x: t.clientX, y: t.clientY } : null; }, { passive: true });
+input.addEventListener('touchend', (e) => {
+  const t = e.changedTouches[0];
+  if (swipeFrom && t.clientX - swipeFrom.x > 50 && Math.abs(t.clientY - swipeFrom.y) < 40) acceptSuggestion();
+  swipeFrom = null;
+});
 async function sendMessage(extra) {
   const text = input.value.trim();
   if (!text && !S.attachments.length) return;
@@ -623,7 +660,7 @@ async function sendMessage(extra) {
   try {
     const d = await api(`/api/sessions/${enc(id)}/send`, { body: { text, images, clientId: S.pendingClientId || (S.pendingClientId = crypto.randomUUID?.() || String(Math.random())), ...(S.pendingMode ? { permissionMode: S.pendingMode } : {}), ...extra } });
     S.pendingClientId = null;
-    input.value = ''; autosize(); S.attachments = []; renderAttachments(); hideNotice();
+    input.value = ''; autosize(); S.attachments = []; renderAttachments(); hideNotice(); setSuggestion(null);
     S.items.push({ kind: 'user', text, images: images.length });
     if (d.id !== id) { await loadSessions(true); openSession(d.id); return; }
     S.runner = { ...(S.runner || {}), state: 'running' };

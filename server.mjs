@@ -23,6 +23,7 @@ import { PermissionHook } from './providers/permhook.mjs';
 import { Usage } from './providers/usage.mjs';
 import { Accounts } from './providers/accounts.mjs';
 import { setClaudeProjectDirs } from './providers/links.mjs';
+import { Suggestions, textKey } from './providers/suggest.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const HOME = os.homedir();
@@ -187,6 +188,8 @@ const ascKeyId = config.ascKeyId || null;
 const usage = new Usage({ claudeBin: () => cliBin(), claudeAccounts: CLAUDE_ACCOUNTS.map((a) => ({ id: a.id, custom: a.custom, dir: a.dir })) });
 const push = new Push({ dataDir: DATA_DIR, skipKeyIds: [ascKeyId], teamId: config.push?.teamId, topic: config.push?.topic });
 // Omni Connect answers the hook first; the personal server is the fallback.
+// Claude Code's guess at your next message, gray in the message box.
+const suggestions = new Suggestions({ enabled: config.suggestions !== false });
 const permHook = new PermissionHook({ port: config.port, rank: EDITION === 'connect' ? 1 : 2, settingsFiles: CLAUDE_ACCOUNTS.map((a) => path.join(a.dir, 'settings.json')) });
 permHook.start();
 
@@ -604,6 +607,7 @@ class Runner {
       permissionMode: this.permissionMode,
       allowDangerouslySkipPermissions: true,
       includePartialMessages: true,
+      promptSuggestions: config.suggestions !== false,
       systemPrompt: { type: 'preset', preset: 'claude_code' },
       settingSources: ['user', 'project', 'local'],
       pathToClaudeCodeExecutable: cliBin(),
@@ -661,8 +665,18 @@ class Runner {
           }
         } else if (m.type === 'assistant') {
           this.partial = '';
+          if (!m.parent_tool_use_id) {
+            const texts = (m.message?.content || []).filter((c) => c.type === 'text' && c.text?.trim());
+            if (texts.length) this.lastText = texts[texts.length - 1].text;
+          }
           emit('partial', { id: this.id, text: '' }, this.id);
           this.setState('running');
+        } else if (m.type === 'prompt_suggestion') {
+          // Claude Code's own guess at your next message; it comes just after the turn's result.
+          if (this.lastText) {
+            suggestions.put(this.id, textKey(this.lastText), m.suggestion);
+            if (m.suggestion?.trim()) emit('suggestion', { id: this.id, text: m.suggestion.trim() }, this.id);
+          }
         } else if (m.type === 'result') {
           this.partial = '';
           this.lastResult = { isError: m.is_error, text: m.is_error ? (m.result || m.subtype) : null, cost: m.total_cost_usd };
@@ -1329,6 +1343,13 @@ code{word-break:break-all;font-size:12px;color:#a29f94;display:block;max-width:3
       const items = offset ? all.slice(offset) : all;
       const r = runners.get(id);
       return send(res, 200, { session: s || { id }, items, total: all.length, offset, runner: r ? { state: r.state, permissionMode: r.permissionMode, model: r.model, partial: r.partial } : null });
+    }
+    if (action === 'suggestion' && req.method === 'GET') {
+      const r = runners.get(id);
+      if (r && r.state !== 'idle') return send(res, 200, { text: null });
+      // Claude Code sends its guess about half a second after the reply; if it's later, the phone gets it as an event.
+      const text = await suggestions.get(id, await readTranscript(id), { waitMs: r ? 1500 : 0 });
+      return send(res, 200, { text });
     }
     if (action === 'send' && req.method === 'POST') {
       const b = await body(req);
