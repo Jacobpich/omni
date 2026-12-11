@@ -413,9 +413,12 @@ async function claudeIndex() {
     const acct = accountOf(s.id) || CLAUDE_ACCOUNTS[0];
     s.provider = acct.id;
     if (CLAUDE_ACCOUNTS.length > 1) s.providerName = acct.name;
-    // A desktop chat that moved into a worktree remembers the folder it started in.
+    // `project` is the chat's folder name, as it has always been. `repo` and `projectPath` are its project (its
+    // git repo, or the folder), for the By project list; a desktop chat that moved into a worktree remembers the
+    // folder it started in.
+    s.project = s.cwd ? path.basename(s.cwd) || s.cwd : null;
     const proj = projectOf(desk.get(s.id)?.originCwd || s.cwd);
-    s.project = proj?.name || null;
+    s.repo = proj?.name || null;
     s.projectPath = proj?.path || null;
     list.push(s);
   }

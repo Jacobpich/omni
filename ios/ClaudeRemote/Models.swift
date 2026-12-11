@@ -56,8 +56,9 @@ struct ChatSummary: Codable, Identifiable, Hashable {
     var live: LiveState?
     var provider: String?
     var modelProvider: String?
-    var project: String?      // the project's name: the git repo the chat's folder is in (Codex: its sidebar project)
-    var projectPath: String?  // the project's folder, which tells apart two projects with the same name
+    var project: String?      // the app's own project name (Claude: the chat's folder; Codex and Forge: sidebar project)
+    var repo: String?         // the chat's project for By project: its git repo or folder (Codex: its sidebar project)
+    var projectPath: String?  // that project's folder, which tells apart two projects with the same name
     var parentId: String?     // the chat that started or forked this one (nested under it)
     var preview: String?      // Claude desktop: one-line summary of the last turn
     var outcome: String?      // Claude desktop: how the last turn ended ("completed", "needs_input", "blocked"…)

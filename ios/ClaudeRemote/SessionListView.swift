@@ -87,7 +87,7 @@ struct SessionListView: View {
         Row(s: s, parentTitle: s.parentId.flatMap { app.session($0)?.displayTitle })
     }
 
-    private static func projectKey(_ s: ChatSummary) -> String { s.projectPath ?? s.project ?? "" }
+    private static func projectKey(_ s: ChatSummary) -> String { s.projectPath ?? s.repo ?? "" }
 
     /// A section per project, the one with the newest activity first and chats with no project last. Each chat
     /// that started others is followed by a "3 sub-chats" line; tap it to show them, nested under it.
@@ -125,7 +125,7 @@ struct SessionListView: View {
         var at: [String: Double] = [:]
         for root in roots.sorted(by: { latest($0, []) > latest($1, []) }) {
             let key = Self.projectKey(root)
-            var g = sections[key] ?? ChatGroup(id: "project:" + key, title: key.isEmpty ? Self.otherTitle : (root.project ?? root.folderName ?? key), rows: [])
+            var g = sections[key] ?? ChatGroup(id: "project:" + key, title: key.isEmpty ? Self.otherTitle : (root.repo ?? root.folderName ?? key), rows: [])
             func add(_ s: ChatSummary, _ depth: Int, _ seen: Set<String>) {
                 let parent = depth == 0 ? s.parentId.flatMap { app.session($0)?.displayTitle } : nil
                 g.rows.append(Row(s: s, depth: depth, parentTitle: parent, showFolder: Self.projectKey(s) != key))

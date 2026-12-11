@@ -88,7 +88,7 @@ final class AppModel {
     }
     /// How the list is laid out: "project" (a section per project, sub-chats under the chat that started them)
     /// or "recent" (one list, newest first). Chosen in Settings.
-    var listArrange: String = UserDefaults.standard.string(forKey: "listArrange") ?? "project" {
+    var listArrange: String = UserDefaults.standard.string(forKey: "listArrange") ?? "recent" {
         didSet { UserDefaults.standard.set(listArrange, forKey: "listArrange") }
     }
     /// Chats whose sub-chats are shown in the list (they're folded away until you tap "3 sub-chats").

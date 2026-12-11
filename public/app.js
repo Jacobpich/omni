@@ -31,8 +31,8 @@ async function api(path, opts = {}) {
 // ---------- state ----------
 const S = {
   sessions: [], filter: 'all', app: localStorage.getItem('cr_app') || 'all', search: '', current: null, items: [], showFrom: 0,
-  // "project": a section per project with sub-chats folded under the chat that started them; "recent": by time.
-  view: localStorage.getItem('cr_view') || 'project', expanded: new Set(),
+  // "recent" (the default): by time. "project": a section per project with sub-chats folded under the chat that started them.
+  view: localStorage.getItem('cr_view') || 'recent', expanded: new Set(),
   runner: null, partial: '', approvals: new Map(), es: null, globalEs: null, attachments: [], auth: null,
   providers: null,
 };
@@ -212,9 +212,9 @@ function renderTabs() {
   });
 }
 /**
- * Sections for the list. By project (the default), each project is a section, the one with the newest activity
+ * Sections for the list. Recent (the default) groups by time. By project, each project is a section, the one with the newest activity
  * first: the chat's git repo or folder, or for Codex and Forge their sidebar project. A chat another chat
- * started or forked sits under it, folded behind a "3 sub-chats" row. Recent groups by time instead.
+ * started or forked sits under it, folded behind a "3 sub-chats" row.
  */
 function listGroups(list) {
   const now = Date.now();
@@ -246,11 +246,11 @@ function listGroups(list) {
   const openPath = new Set();
   for (let c = S.current && list.find((x) => x.id === S.current.id); c?.parentId && !openPath.has(c.parentId); c = list.find((x) => x.id === c.parentId)) openPath.add(c.parentId);
 
-  const key = (s) => s.projectPath || s.project || '';
+  const key = (s) => s.projectPath || s.repo || '';
   const groups = new Map();
   for (const root of roots.map((x) => [x, latest(x)]).sort((a, b) => b[1] - a[1])) {
     const [r, at] = root, k = key(r);
-    if (!groups.has(k)) groups.set(k, { name: k ? r.project || k : 'Other chats', items: [], at, key: k });
+    if (!groups.has(k)) groups.set(k, { name: k ? r.repo || k : 'Other chats', items: [], at, key: k });
     const g = groups.get(k);
     const add = (x, depth, seen) => {
       g.items.push({ ...x, depth, from: depth ? null : parentTitle(x), otherProject: key(x) !== k });
@@ -290,7 +290,7 @@ function rowHTML(s) {
   const st = s.live ? s.live.status : 'none';
   const a = appOf(s), src = sourceTag(s), own = s.live ? ownerLabel(s.live.owner) : '';
   // By project the section names the project; a sub-chat says which chat started it when that's elsewhere.
-  const proj = S.view === 'recent' ? shortPath(s.cwd) : s.otherProject ? s.project || '' : '';
+  const proj = S.view === 'recent' ? shortPath(s.cwd) : s.otherProject ? s.repo || '' : '';
   const where = [s.from && `↳ ${esc(s.from)}`, proj && esc(proj)].filter(Boolean).join(' · ');
   return `<li data-id="${esc(s.id)}" class="${S.current?.id === s.id ? 'sel' : ''}"${s.depth ? ` style="padding-left:${10 + 18 * s.depth}px"` : ''}>
       <div class="s-title">${s.depth ? '<span class="nest">↳</span>' : ''}<span class="dot ${st}"></span><span>${esc(s.title)}</span></div>

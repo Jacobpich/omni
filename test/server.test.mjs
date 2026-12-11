@@ -6,6 +6,8 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { projectOf, nameProjects } from '../providers/common.mjs';
 import { startServer } from './server-helper.mjs';
 
 test('a WebSocket upgrade with a broken address is refused with 400, and the server stays up', async () => {
@@ -163,4 +165,34 @@ test('"Suggest my next message" is off until turned on, and new turns follow the
     assert.equal((await srv.post(`/api/sessions/${b}/send`, { text: 'hi' })).status, 200);
     assert.equal(await asked(2), true);
   } finally { await srv.stop(); fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
+// ---------- the chat list ----------
+
+test("a chat's project is its folder's name, as on main; By project uses repo and projectPath", { timeout: 30000 }, async () => {
+  // A chat in this repo's ios folder: `project` is "ios" (the folder), `repo` is the repo.
+  const cwd = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', 'ios');
+  const repo = projectOf(cwd);
+  const id = crypto.randomUUID(), other = crypto.randomUUID();
+  const srv = await startServer({ sessions: { [id]: { title: 'In ios', cwd, createdAt: Date.now() }, [other]: { title: 'At the root', cwd: path.dirname(cwd), createdAt: Date.now() } } });
+  try {
+    const list = (await srv.get('/api/sessions')).body.sessions;
+    const s = list.find((x) => x.id === id), t = list.find((x) => x.id === other);
+    assert.equal(s.project, 'ios');
+    assert.equal(s.repo, repo.name);
+    assert.equal(s.projectPath, repo.path);
+    assert.equal(t.project, path.basename(path.dirname(cwd)));
+    assert.equal(t.repo, repo.name);
+  } finally { await srv.stop(); }
+});
+
+test('two projects with the same name get their parent folder in repo, and project is left alone', () => {
+  const list = [
+    { project: 'app', repo: 'app', projectPath: '/a/x/app' },
+    { project: 'src', repo: 'app', projectPath: '/a/y/app' },
+    { project: 'web', repo: 'Website', projectPath: '/a/web' },
+    { project: 'web', repo: 'web', projectPath: '/a/web' },
+  ];
+  nameProjects(list);
+  assert.deepEqual(list.map((s) => [s.project, s.repo]), [['app', 'app (x)'], ['src', 'app (y)'], ['web', 'Website'], ['web', 'Website']]);
 });
