@@ -195,6 +195,11 @@ struct SettingsView: View {
                 Section {
                     Toggle("Chat finished or needs you", isOn: Binding(get: { app.notify }, set: { app.notify = $0 }))
                         .tint(.green)
+                    // Not only with push: with Omni open, prompts from the Mac show here even without notifications.
+                    if let on = app.approveFromMac {
+                        Toggle("Also prompts from the Mac's Claude app", isOn: Binding(get: { on }, set: { v in Task { await app.setApproveFromMac(v) } }))
+                            .tint(.green)
+                    }
                     if app.notify {
                         LabeledContent("Status", value: pushText)
                         if app.notifyAllowed == false {
@@ -206,11 +211,6 @@ struct SettingsView: View {
                             }
                         }
                         if let t = testResult { Text(t).font(.footnote).foregroundStyle(.secondary) }
-                        // Not only with push: with Omni open, prompts from the Mac show here even without notifications.
-                        if let on = app.approveFromMac {
-                            Toggle("Also prompts from the Mac's Claude app", isOn: Binding(get: { on }, set: { v in Task { await app.setApproveFromMac(v) } }))
-                                .tint(.green)
-                        }
                         // One-time setup so notifications arrive with the phone locked or in another app.
                         if app.push?.ready == false && app.macOwner {
                             Button("1. Make the key on Apple's site", systemImage: "safari") {
