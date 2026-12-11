@@ -439,6 +439,54 @@ function renderChatHeader() {
   $('#releaseBtn').textContent = a === 'codex' ? 'Let go (so the Codex app can write)' : a === 'forge' ? 'Let go (so the Forge app can write)' : 'Release to Mac app';
   const want = S.runner?.permissionMode || s.permissionMode || providerInfo(a)?.defaultMode || 'default';
   if ([...$('#modeSel').options].some((o) => o.value === want)) $('#modeSel').value = want;
+  // The model menu shows the chat's model; one that isn't in the list (or none known yet) shows as itself.
+  const models = switchableModels(a), cur = currentModel(s), pick = modelChoice(cur, models);
+  const sel = $('#modelSel');
+  sel.querySelector('option[data-other]')?.remove();
+  if (!pick && models.length) sel.insertAdjacentHTML('afterbegin', `<option data-other value="" disabled>${esc(cur ? cur.replace(/^claude-/, '') : 'Default')}</option>`);
+  sel.value = pick ? pick.id : '';
+}
+
+// ---------- the chat's model (beside Permissions in the ⋯ menu) ----------
+/** The models a chat can switch to: the app's list without "Default" and Codex profiles (picked only when a chat starts). */
+const switchableModels = (a) => (providerInfo(a)?.models || []).filter((m) => m.id && !m.id.startsWith('profile:'));
+/** The list entry for a model the Mac named: the same id, a dated one, one with a context suffix ("[1m]"), or an alias ("haiku"). */
+function modelChoice(id, models) {
+  const m = String(id || '').toLowerCase().replace(/\[.*\]$/, '');
+  if (!m) return null;
+  return models.find((x) => x.id.toLowerCase() === m) || models.find((x) => m.startsWith(x.id.toLowerCase() + '-'))
+    || models.find((x) => x.id.toLowerCase().split('-').includes(m)) || null;
+}
+/** The model the next reply uses: the one picked for the chat, else the one it runs on, else the app's default. */
+const currentModel = (s) => s.chosenModel || S.runner?.model || s.model || providerInfo(appOf(s))?.defaultModel || '';
+
+// ---------- pictures ----------
+// Items carry picture references ({ url, width, height }); the bytes come from the Mac when they scroll into view.
+// The key goes along in the address, as <img> can't send it as a header.
+const picSrc = (ref) => ref.url + (TOKEN ? `${ref.url.includes('?') ? '&' : '?'}token=${encodeURIComponent(TOKEN)}` : '');
+/** A picture's size in the chat: its own shape, no taller than `h` or wider than `w`, and never blown up. */
+function picSize(ref, h, w) {
+  const a = ref.width > 0 && ref.height > 0 ? ref.width / ref.height : 0;
+  if (!a) return `height:${h}px;width:auto;max-width:${w}px`;
+  h = Math.min(h, ref.height); w = Math.min(w, ref.width);
+  const width = Math.min(w, Math.max(h * 0.35, h * a));
+  return `width:${Math.round(width)}px;height:${Math.round(Math.min(h, width / a))}px`;
+}
+/** A row of thumbnails (what a tool returned); click one to see it large. */
+function picsHTML(refs, cls = '') {
+  return `<div class="pics ${cls}">${refs.map((r) => `<img class="pic" src="${esc(picSrc(r))}" alt="Picture" loading="lazy" decoding="async" style="${picSize(r, 150, 300)}">`).join('')}</div>`;
+}
+/** Pictures you attached: square, one large or several smaller. */
+function sentPicsHTML(refs) {
+  const side = refs.length === 1 ? 180 : 96;
+  return `<div class="pics sent">${refs.map((r) => `<img class="pic" src="${esc(picSrc(r))}" alt="Photo" loading="lazy" decoding="async" style="width:${side}px;height:${side}px">`).join('')}</div>`;
+}
+/** Pictures a model made: as wide as the reply, no taller than 560 px. */
+function madePicsHTML(refs) {
+  return `<div class="msg made">${refs.map((r) => {
+    const a = r.width > 0 && r.height > 0 ? r.width / r.height : 1;
+    return `<img class="pic" src="${esc(picSrc(r))}" alt="Picture" loading="lazy" decoding="async" style="aspect-ratio:${a};max-width:min(100%, ${Math.round(560 * a)}px)">`;
+  }).join('')}</div>`;
 }
 
 function toolResultsMap(items) {
@@ -448,8 +496,15 @@ function toolResultsMap(items) {
 }
 function itemHTML(it, results) {
   switch (it.kind) {
-    case 'user':
-      return `<div class="msg user"><div class="bubble">${esc(it.text)}${it.images ? `${it.text ? '\n' : ''}🖼 ${it.images} image${it.images > 1 ? 's' : ''}` : ''}</div></div>`;
+    case 'user': {
+      // Pictures you attached show above the message; until the Mac has them, a count stands in.
+      const pics = it.imageRefs?.length ? sentPicsHTML(it.imageRefs) : '';
+      const count = !pics && it.images ? `${it.text ? '\n' : ''}🖼 ${it.images} image${it.images > 1 ? 's' : ''}` : '';
+      const bubble = it.text || count ? `<div class="bubble">${esc(it.text)}${count}</div>` : '';
+      return `<div class="msg user">${pics}${bubble}</div>`;
+    }
+    case 'image':
+      return it.imageRefs?.length ? madePicsHTML(it.imageRefs) : '';
     case 'assistant':
       return `<div class="msg assistant"><div class="md">${md(it.text)}</div></div>`;
     case 'system':
@@ -458,8 +513,9 @@ function itemHTML(it, results) {
       const r = results.get(it.id);
       const first = (it.summary || '').split('\n')[0];
       const stat = r ? (r.isError ? '<span class="tstat err">failed</span>' : '<span class="tstat">✓</span>') : '<span class="tstat">…</span>';
+      // What the step returned as pictures stays in view under it, open or not.
       return `<details class="tool"><summary><span class="tname">${esc(it.name.replace(/^mcp__[^_]+(?:_[^_]+)*?__/, ''))}</span><span class="tsum">${esc(first)}</span>${stat}</summary>
-        <pre>${esc(it.summary)}</pre>${r && r.text ? `<pre class="res">${esc(r.text)}</pre>` : ''}</details>`;
+        <pre>${esc(it.summary)}</pre>${r && r.text ? `<pre class="res">${esc(r.text)}</pre>` : ''}</details>${r?.imageRefs?.length ? picsHTML(r.imageRefs, 'step') : ''}`;
     }
     default: return '';
   }
@@ -494,8 +550,10 @@ function toolGroupLabel(names) {
 function toolGroupHTML(tools, results) {
   const failed = tools.some((t) => results.get(t.id)?.isError);
   const label = toolGroupLabel(tools.map((t) => t.name));
+  // Folded, the latest pictures the steps returned show under it (open, each step shows its own).
+  const latest = tools.flatMap((t) => results.get(t.id)?.imageRefs || []).slice(-3);
   return `<details class="toolgroup"><summary>${esc(label)}${failed ? ' <span class="warn">⚠</span>' : ''} <span class="chev">›</span></summary>
-    <div class="steps">${tools.map((t) => itemHTML(t, results)).join('')}</div></details>`;
+    <div class="steps">${tools.map((t) => itemHTML(t, results)).join('')}</div></details>${latest.length ? picsHTML(latest, 'latest') : ''}`;
 }
 function renderTranscript(scrollBottom) {
   const el = $('#transcript');
@@ -524,6 +582,48 @@ function renderTranscript(scrollBottom) {
   if (scrollBottom || nearBottom) el.scrollTop = el.scrollHeight;
   renderApprovals();
 }
+
+// A picture clicked in the chat opens large; arrows move through its row, Escape or a click outside closes it.
+function openLightbox(img) {
+  const row = [...(img.closest('.pics, .made')?.querySelectorAll('img.pic') || [img])];
+  let i = Math.max(0, row.indexOf(img));
+  let lb = $('#lightbox');
+  if (!lb) {
+    lb = document.createElement('div');
+    lb.id = 'lightbox';
+    lb.className = 'lightbox';
+    lb.innerHTML = '<img alt="Picture"><div class="lb-bar"><span class="lb-n"></span><a class="lb-open" target="_blank" rel="noopener">Open original</a><button class="lb-close" aria-label="Close">✕</button></div>';
+    document.body.appendChild(lb);
+    lb.addEventListener('click', (e) => { if (e.target === lb || e.target.closest('.lb-close')) closeLightbox(); });
+  }
+  const show = () => {
+    const src = row[i].getAttribute('src');
+    lb.querySelector('img').src = src;
+    lb.querySelector('.lb-open').href = src;
+    lb.querySelector('.lb-n').textContent = row.length > 1 ? `${i + 1} of ${row.length}` : '';
+  };
+  if (lb.onkey) document.removeEventListener('keydown', lb.onkey);
+  lb.onkey = (e) => {
+    if (e.key === 'Escape') closeLightbox();
+    else if (e.key === 'ArrowRight' && i < row.length - 1) { i++; show(); }
+    else if (e.key === 'ArrowLeft' && i > 0) { i--; show(); }
+  };
+  document.addEventListener('keydown', lb.onkey);
+  show();
+  lb.classList.add('open');
+}
+function closeLightbox() {
+  const lb = $('#lightbox');
+  if (!lb) return;
+  lb.classList.remove('open');
+  document.removeEventListener('keydown', lb.onkey);
+  lb.onkey = null;
+  lb.querySelector('img').removeAttribute('src');
+}
+$('#transcript').addEventListener('click', (e) => {
+  const img = e.target.closest('img.pic');
+  if (img) { e.preventDefault(); openLightbox(img); }
+});
 
 // ---------- live events ----------
 function connectSession(id) {
@@ -840,6 +940,9 @@ function renderModeOptions() {
   $('#modeLabel').firstChild.textContent = 'Permissions\n';
   $('#modeSel').innerHTML = (p.modes || []).map((m) => `<option value="${esc(m.id)}">${esc(m.label)}</option>`).join('');
   $('#modeLabel').classList.toggle('hidden', !(p.modes || []).length);
+  const models = switchableModels(a);
+  $('#modelSel').innerHTML = models.map((m) => `<option value="${esc(m.id)}">${esc(m.label)}</option>`).join('');
+  $('#modelLabel').classList.toggle('hidden', !models.length);
 }
 $('#modeSel').onchange = async (e) => {
   const mode = e.target.value;
@@ -848,6 +951,14 @@ $('#modeSel').onchange = async (e) => {
   // Claude, Codex and Forge change a running session.
   if ((S.runner && S.runner.state !== 'closed' && !S.runner.shared))
     await api(`/api/sessions/${enc(S.current.id)}/mode`, { body: { permissionMode: mode } }).catch(() => {});
+};
+// The Mac keeps the pick for the chat: the next message (from here, the phone or the Mac) uses it.
+$('#modelSel').onchange = async (e) => {
+  const model = e.target.value;
+  if (!model || !S.current) return;
+  S.current.chosenModel = model;
+  renderChatHeader();
+  await api(`/api/sessions/${enc(S.current.id)}/model`, { body: { model } }).catch((err) => showNotice(esc(err.message), true));
 };
 $('#renameBtn').onclick = async () => {
   const t = prompt(isClaude(appOf(S.current)) ? 'Rename chat (shown in Omni):' : `Rename chat (also renames it in ${appName(S.current)}):`, S.current.title);

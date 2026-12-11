@@ -10,6 +10,7 @@ import readline from 'node:readline';
 import { spawn, execFile } from 'node:child_process';
 import { Feed, clip, oneLine, genericToolSummary, saveUpload, HttpError, HOME, sleep, projectOf, isScratchFolder, readHead } from './common.mjs';
 import { codexRequest, shellText } from './decisions.mjs';
+import { codexImages, imageRefs } from './images.mjs';
 
 const CODEX_HOME = process.env.CODEX_HOME || path.join(HOME, '.codex');
 const FORGE_HOME = process.env.FORGE_HOME || path.join(HOME, '.forge');
@@ -123,6 +124,19 @@ function profiles(home = CODEX_HOME) {
     out.push({ name: f.replace(/\.config\.toml$/, ''), model: t.model || null, provider: t.model_provider || null });
   }
   return out;
+}
+
+/**
+ * The models a Codex or Forge chat can use (the model button under the message box, and the new-chat sheet):
+ * "Default", the app-server's model/list, the config's own model when model/list doesn't name it (Forge's
+ * local model), then profiles, which can only be picked when a chat starts.
+ */
+export function modelChoices(base, listed = [], profs = []) {
+  const models = [{ id: '', label: `Default${base.model ? ` (${base.model})` : ''}` }];
+  for (const m of listed) models.push({ id: m.id, label: m.displayName || m.id, group: 'config' });
+  if (base.model && !listed.some((m) => m.id === base.model)) models.push({ id: base.model, label: base.model, group: 'config' });
+  for (const p of profs) models.push({ id: `profile:${p.name}`, label: `${p.name} profile${p.model ? ` — ${p.model}` : ''}${p.provider ? ` (${p.provider})` : ''}`, group: 'profile' });
+  return { models, defaultModel: base.model || listed.find((m) => m.isDefault)?.id || null };
 }
 
 // ---------- projects (the Codex app's sidebar) ----------
@@ -420,7 +434,7 @@ export class CodexProvider {
     let c = this.cache.get(tid);
     if (c?.loaded) return c;
     if (c?.loading) return c.loading;
-    c = { turns: new Map(), order: [], items: [], loaded: false };
+    c = { turns: new Map(), order: [], items: [], loaded: false, chatId: this.prefix + tid };
     this.cache.set(tid, c);
     if (this.cache.size > 30) this.cache.delete(this.cache.keys().next().value);
     c.loading = (async () => {
@@ -443,7 +457,17 @@ export class CodexProvider {
     })();
     try { return await c.loading; } catch (e) { this.cache.delete(tid); throw e; } finally { c.loading = null; }
   }
-  rebuild(c) { c.items = c.order.flatMap((id) => normalizeTurn(c.turns.get(id))); }
+  rebuild(c) { c.items = c.order.flatMap((id) => normalizeTurn(c.turns.get(id), c.chatId)); }
+
+  /** Picture `n` of a thread item (see providers/images.mjs), from the chat's loaded history. */
+  async image(tid, itemId, n) {
+    const c = await this.load(tid);
+    for (let i = c.order.length - 1; i >= 0; i--) {
+      const it = (c.turns.get(c.order[i])?.items || []).find((x) => x.id === itemId);
+      if (it) return codexImages(it)[n] || null;
+    }
+    return null;
+  }
 
   /** Re-reads the newest turns (cheap) and merges them in. */
   async refreshRecent(tid) {
@@ -570,7 +594,7 @@ export class CodexProvider {
     }
     const r = await this.getRunner(tid, b);
     if (b.permissionMode && b.permissionMode !== r.mode) r.mode = b.permissionMode;
-    // A model picked in the phone's ⋯ menu (profiles can only be chosen when a chat starts).
+    // The model picked for this chat; turn/start carries it (profiles can only be chosen when a chat starts).
     if (b.model && !b.model.startsWith('profile:')) r.model = b.model;
     await r.send(b.text || '', images, b.clientId);
     return { id: this.prefix + tid };
@@ -596,6 +620,13 @@ export class CodexProvider {
     r.mode = mode;
     this.ctx.emit('state', { id: this.prefix + tid, state: r.state, permissionMode: mode }, this.prefix + tid);
   }
+  /// A model picked for an open chat: each turn/start names the model, so the next turn uses it.
+  async setModel(tid, model) {
+    const r = this.runners.get(tid);
+    if (!r || r.closed || !model || model.startsWith('profile:')) return;
+    r.model = model;
+    this.ctx.emit('state', { id: this.prefix + tid, state: r.pending.size ? 'needs_you' : r.state, model, permissionMode: r.mode }, this.prefix + tid);
+  }
   async release(tid) { this.runners.get(tid)?.close(); }
   async rename(tid, title) {
     const rpc = this.rpcFor(tid) || await this.readerRpc();
@@ -609,13 +640,11 @@ export class CodexProvider {
   async info() {
     if (!this.bin) return { id: this.id, name: this.name, available: false, error: this.error, models: [], modes: [] };
     if (!this.infoCache || Date.now() - this.infoCache.at > 120000) {
+      this.base = tomlTop(path.join(this.home, 'config.toml'));
       let models = [];
       // Forge runs only the local model in its config.toml; the built-in catalog is OpenAI's cloud models.
       if (this.flavor.id === 'codex') try { models = ((await (await this.readerRpc()).call('model/list', {}))?.data || []).filter((m) => !m.hidden); } catch {}
-      const list = [{ id: '', label: `Default${this.base.model ? ` (${this.base.model})` : ''}` }];
-      for (const m of models) list.push({ id: m.id, label: m.displayName || m.id, group: 'config' });
-      for (const p of profiles(this.home)) list.push({ id: `profile:${p.name}`, label: `${p.name} profile${p.model ? ` — ${p.model}` : ''}${p.provider ? ` (${p.provider})` : ''}`, group: 'profile' });
-      this.infoCache = { at: Date.now(), value: { id: this.id, name: this.name, available: true, models: list, modes: this.flavor.id === 'codex' ? MODES : MODES.map((m) => m.id === 'default' ? { ...m, label: `${this.name} default (your config)` } : m), defaultMode: 'default' } };
+      this.infoCache = { at: Date.now(), value: { id: this.id, name: this.name, available: true, ...modelChoices(this.base, models, profiles(this.home)), modes: this.flavor.id === 'codex' ? MODES : MODES.map((m) => m.id === 'default' ? { ...m, label: `${this.name} default (your config)` } : m), defaultMode: 'default' } };
     }
     const projects = codexProjects(this.home).filter((p) => p.path.replace(/\/$/, '') !== HOME && !isScratchFolder(p.path));
     return { ...this.infoCache.value, projects: projects.map((p) => ({ label: p.label, path: p.path })) };
@@ -832,9 +861,21 @@ function textOf(content) {
   }).filter(Boolean).join('\n');
 }
 
-export function normalizeTurn(turn) {
+/**
+ * A Codex or Forge turn as chat items. `chatId` lets items point at their pictures: a tool's result carries
+ * `imageRefs` for what it looked at, your message for what you attached, and a picture a model made is its
+ * own `image` item, shown full width as part of the reply.
+ */
+export function normalizeTurn(turn, chatId = null) {
   if (!turn) return [];
   const items = [];
+  // Pictures in this item: what it looked at (on its tool result) or what it made (an `image` item after it).
+  const seen = (it) => (chatId ? imageRefs(codexImages(it), chatId, it.id, (s) => !s.made) : []);
+  const made = (it) => {
+    const refs = chatId ? imageRefs(codexImages(it), chatId, it.id, (s) => s.made) : [];
+    if (refs.length) items.push({ kind: 'image', uuid: `${it.id}:image`, imageRefs: refs });
+  };
+  const withRefs = (item, refs) => (refs.length ? { ...item, imageRefs: refs } : item);
   for (const it of turn.items || []) {
     const uuid = it.id;
     switch (it.type) {
@@ -845,7 +886,7 @@ export function normalizeTurn(turn) {
           else if (c.type === 'image' || c.type === 'localImage') images++;
           else if (c.type === 'mention' || c.type === 'skill') text += (text ? ' ' : '') + `@${c.name}`;
         }
-        if (text || images) items.push({ kind: 'user', uuid, text, images });
+        if (text || images) items.push(withRefs({ kind: 'user', uuid, text, images }, seen(it)));
         break;
       }
       case 'agentMessage':
@@ -871,12 +912,15 @@ export function normalizeTurn(turn) {
       }
       case 'mcpToolCall': {
         items.push({ kind: 'tool', uuid, id: it.id, name: `${it.server}.${it.tool}`, summary: clip(genericToolSummary(it.tool, it.arguments), 1500) });
-        if (it.status && it.status !== 'inProgress') items.push({ kind: 'tool_result', uuid, toolUseId: it.id, isError: it.status === 'failed', text: clip(it.error?.message || textOf(it.result?.content), 3000) });
+        if (it.status && it.status !== 'inProgress') {
+          items.push(withRefs({ kind: 'tool_result', uuid, toolUseId: it.id, isError: it.status === 'failed', text: clip(it.error?.message || textOf(it.result?.content), 3000) }, seen(it)));
+          made(it);
+        }
         break;
       }
       case 'dynamicToolCall': {
         items.push({ kind: 'tool', uuid, id: it.id, name: it.tool, summary: clip(genericToolSummary(it.tool, it.arguments), 1500) });
-        if (it.status && it.status !== 'inProgress') items.push({ kind: 'tool_result', uuid, toolUseId: it.id, isError: it.success === false, text: clip(textOf(it.contentItems), 3000) });
+        if (it.status && it.status !== 'inProgress') items.push(withRefs({ kind: 'tool_result', uuid, toolUseId: it.id, isError: it.success === false, text: clip(textOf(it.contentItems), 3000) }, seen(it)));
         break;
       }
       case 'webSearch':
@@ -885,7 +929,11 @@ export function normalizeTurn(turn) {
         break;
       case 'imageView':
         items.push({ kind: 'tool', uuid, id: it.id, name: 'ViewImage', summary: it.path || '' });
-        items.push({ kind: 'tool_result', uuid, toolUseId: it.id, isError: false, text: '' });
+        items.push(withRefs({ kind: 'tool_result', uuid, toolUseId: it.id, isError: false, text: '' }, seen(it)));
+        break;
+      case 'imageGeneration':
+        // A picture Codex made: part of the reply, full width.
+        if (it.status !== 'failed') made(it);
         break;
       case 'collabAgentToolCall':
         items.push({ kind: 'tool', uuid, id: it.id, name: 'Agent', summary: clip(it.prompt || String(it.tool || ''), 1500) });
