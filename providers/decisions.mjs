@@ -37,6 +37,25 @@ function ruleText(rule) {
 
 const isObj = (v) => !!v && typeof v === 'object' && !Array.isArray(v);
 
+/**
+ * A page a tool asks you to open, only when it's a web page (http or https). Anything else is dropped: a
+ * clauderemote:// link would re-pair the phone, a javascript: one would run on the web page, file: opens files.
+ */
+export function webURL(u) {
+  if (typeof u !== 'string' || !u.trim()) return null;
+  try {
+    const url = new URL(u.trim());
+    return url.protocol === 'https:' || url.protocol === 'http:' ? url.href : null;
+  } catch { return null; }
+}
+
+/** A page form's text and address, with a note in place of an address that isn't a web page. */
+function pageParts(message, rawURL) {
+  const url = webURL(rawURL);
+  const dropped = rawURL && !url ? "The tool's link isn't a web page (http or https), so Omni won't open it." : '';
+  return { url, summary: clip([message, url, dropped].filter(Boolean).join('\n\n'), 4000) };
+}
+
 // ---------- Claude ----------
 
 /** AskUserQuestion's answers: one line per question, several picks joined with ", " (as Claude Code does). */
@@ -81,11 +100,12 @@ export function claudeDecision(tool, input, b, suggestions = []) {
 export function claudeForm(r, appName = 'Claude') {
   const server = String(r.serverName || r.mcp_server_name || 'A tool');
   const mode = (r.mode || 'form') === 'url' ? 'url' : 'form';
+  const page = pageParts(r.message, r.url);
   return {
     kind: 'form', tool: 'MCP', canAlways: false,
     title: r.title || (mode === 'url' ? `${server} wants you to open a page` : `${server} is asking`),
-    summary: clip([r.message, r.url].filter(Boolean).join('\n\n'), 4000),
-    input: { server, app: appName, mode, message: String(r.message || ''), url: r.url || null, schema: r.requestedSchema || r.requested_schema || null },
+    summary: page.summary,
+    input: { server, app: appName, mode, message: String(r.message || ''), url: page.url, schema: r.requestedSchema || r.requested_schema || null },
   };
 }
 
@@ -183,11 +203,12 @@ export function codexRequest(method, p = {}, { name = 'Codex', items = new Map()
     case 'mcpServer/elicitation/request': {
       const server = p.serverName || 'A tool';
       const url = p.mode === 'url';
+      const page = pageParts(p.message, p.url);
       return {
         payload: { kind: 'form', tool: 'MCP', canAlways: false,
           title: url ? `${server} wants you to open a page` : `${server} is asking`,
-          summary: clip([p.message, p.url].filter(Boolean).join('\n\n'), 4000),
-          input: { server, app: name, mode: url ? 'url' : 'form', message: String(p.message || ''), url: p.url || null, schema: url ? null : p.requestedSchema || null } },
+          summary: page.summary,
+          input: { server, app: name, mode: url ? 'url' : 'form', message: String(p.message || ''), url: page.url, schema: url ? null : p.requestedSchema || null } },
         reply: (b) => { const r = formResult(b); return { action: r.action, content: r.content ?? null, _meta: null }; },
       };
     }

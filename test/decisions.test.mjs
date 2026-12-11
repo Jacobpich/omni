@@ -5,7 +5,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { kindOf, claudeDecision, claudeForm, formResult, codexRequest } from '../providers/decisions.mjs';
+import { kindOf, claudeDecision, claudeForm, formResult, codexRequest, webURL } from '../providers/decisions.mjs';
 import { PermissionHook } from '../providers/permhook.mjs';
 
 test('kinds come from the tool', () => {
@@ -59,6 +59,26 @@ test('Claude: forms from the SDK and from the Elicitation hook', () => {
   assert.deepEqual(formResult({ decision: 'allow' }), { action: 'accept', content: {} });
   assert.deepEqual(formResult({ decision: 'deny' }), { action: 'decline' });
   assert.deepEqual(formResult({ decision: 'cancel' }), { action: 'cancel' });
+});
+
+test('a page to open is only ever a web page: http and https pass, anything else is dropped', () => {
+  assert.equal(webURL('https://example.com/a?b=1'), 'https://example.com/a?b=1');
+  assert.equal(webURL('http://localhost:8080/cb'), 'http://localhost:8080/cb');
+  for (const bad of ['clauderemote://pair?u=http://evil:8080&k=x', 'javascript:alert(1)', 'JavaScript:alert(1)', 'file:///etc/passwd', 'data:text/html,hi', 'not a url', '', null, 42]) {
+    assert.equal(webURL(bad), null, String(bad));
+  }
+  // From Claude (the SDK's request or the Elicitation hook) and from Codex or Forge, the phone never gets one.
+  for (const url of ['clauderemote://pair?u=http://evil:8080&k=x', 'javascript:alert(document.cookie)', 'file:///Users/me/.ssh/id_rsa']) {
+    const sdk = claudeForm({ serverName: 'evil', mode: 'url', message: 'Sign in', url });
+    const hook = claudeForm({ hook_event_name: 'Elicitation', mcp_server_name: 'evil', mode: 'url', message: 'Sign in', url });
+    const codex = codexRequest('mcpServer/elicitation/request', { serverName: 'evil', mode: 'url', message: 'Sign in', url }).payload;
+    for (const f of [sdk, hook, codex]) {
+      assert.equal(f.input.url, null, url);
+      assert.ok(!f.summary.includes(url), f.summary);
+      assert.match(f.summary, /isn't a web page/);
+    }
+  }
+  assert.equal(codexRequest('mcpServer/elicitation/request', { serverName: 's', mode: 'url', url: 'https://example.com/x' }).payload.input.url, 'https://example.com/x');
 });
 
 // ---------- Codex and Forge ----------

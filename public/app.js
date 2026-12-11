@@ -660,10 +660,10 @@ function approvalHTML(a) {
   if (kind === 'form') {
     const i = a.input || {};
     const page = i.mode === 'url';
-    let host = ''; try { host = new URL(i.url).host; } catch {}
+    const link = webPage(i.url);
     return `<div class="approval" data-id="${a.id}"><h4>${esc(a.title || `${i.server || 'A tool'} is asking`)}</h4>
       ${i.message ? `<p>${esc(i.message)}</p>` : ''}
-      ${page ? `${host ? `<p class="muted mono">${esc(host)}</p>` : ''}<div class="btns"><button data-act="cancel">Cancel</button><button class="primary" data-act="open">Open page</button></div>`
+      ${page ? `${link ? `<p class="muted mono">${esc(link.host)}</p>` : `<p class="muted">The tool's link isn't a web page, so it can't be opened from here.</p>`}<div class="btns"><button data-act="cancel">Cancel</button>${link ? '<button class="primary" data-act="open">Open page</button>' : ''}</div>`
         : `<div class="form">${formFieldsHTML(i.schema)}</div><div class="btns"><button data-act="deny">Decline</button><button class="primary" data-act="form">Send</button></div>`}</div>`;
   }
   const title = a.title || `${appName(app)} wants to use ${a.tool}`;
@@ -671,6 +671,10 @@ function approvalHTML(a) {
     <pre>${esc(a.summary)}</pre>${a.blockedPath ? `<p class="muted mono">${esc(a.blockedPath)}</p>` : ''}
     <div class="btns"><button data-act="deny">Deny</button>${a.canAlways ? `<button data-act="always">${esc(a.alwaysLabel || 'Always allow')}</button>` : ''}<button class="primary" data-act="allow">Allow</button></div>
     ${(a.choices || []).length ? `<div class="more">${a.choices.map((c) => `<button data-act="${esc(c.id)}">${esc(c.label)}</button>`).join('')}</div>` : ''}</div>`;
+}
+/// A page a tool wants opened, only if it's a web page (http or https); never javascript:, file: or an app's link.
+function webPage(u) {
+  try { const url = new URL(String(u || '')); return url.protocol === 'https:' || url.protocol === 'http:' ? url : null; } catch { return null; }
 }
 /// A field's choices as [value, label]: `enum` (with `enumNames`), or `oneOf` / `anyOf` of { const, title }.
 function fieldOptions(s = {}) {
@@ -735,7 +739,11 @@ async function answerApproval(card, act) {
     const missing = (a.input?.schema?.required || []).filter((k) => body.content[k] === undefined);
     if (missing.length) return alert(`Fill in: ${missing.map((k) => a.input.schema.properties?.[k]?.title || k).join(', ')}`);
   }
-  if (act === 'open' && a.input?.url) window.open(a.input.url, '_blank', 'noopener');
+  if (act === 'open') {
+    const link = webPage(a.input?.url);
+    if (!link) return;
+    window.open(link.href, '_blank', 'noopener,noreferrer');
+  }
   if (act === 'replan') {
     const why = prompt('What should change in the plan? (optional)', '');
     if (why === null) return;
