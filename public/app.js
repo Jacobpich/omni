@@ -152,7 +152,7 @@ function ago(t) {
   return new Date(t).toLocaleDateString(undefined, { month: 'short', day: 'numeric' });
 }
 const shortPath = (p) => (p || '').replace(/^\/Users\/[^/]+/, '~');
-const statusLabel = (live) => !live ? '' : live.status === 'running' ? 'Working' : live.status === 'needs_you' ? 'Needs you' : live.status === 'starting' ? 'Starting' : live.status === 'background' ? bgLabel(live.background) : 'Open';
+const statusLabel = (live) => !live ? '' : live.compacting ? 'Compacting' : live.status === 'running' ? 'Working' : live.status === 'needs_you' ? 'Needs you' : live.status === 'starting' ? 'Starting' : live.status === 'background' ? bgLabel(live.background) : 'Open';
 /** "Waiting on 3 agents": the main agent is done and only background work runs. */
 function bgLabel(bg) {
   const n = (k, one) => `${k} ${one}${k === 1 ? '' : 's'}`;
@@ -304,7 +304,7 @@ function foldHTML(f) {
 }
 function rowHTML(s) {
   if (s.fold) return foldHTML(s);
-  const st = s.live ? s.live.status : 'none';
+  const st = s.live ? (s.live.compacting ? 'compacting' : s.live.status) : 'none';
   const a = appOf(s), src = sourceTag(s), own = s.live ? ownerLabel(s.live.owner) : '';
   // A sub-chat on its own line says which chat started it.
   const dir = s.showDir ? shortPath(s.cwd) : '';
@@ -430,8 +430,8 @@ function currentState() {
   const live = S.current?.live;
   if (S.runner && S.runner.state !== 'closed') {
     // A chat shared with a service that runs it (runner.shared): we never own it.
-    if (S.runner.shared) return S.runner.state === 'idle' ? (live || null) : { owner: 'shared', status: S.runner.state, background: S.runner.background };
-    return { owner: 'remote', status: S.runner.state, background: S.runner.background };
+    if (S.runner.shared) return S.runner.state === 'idle' ? (live || null) : { owner: 'shared', status: S.runner.state, background: S.runner.background, compacting: S.runner.compacting };
+    return { owner: 'remote', status: S.runner.state, background: S.runner.background, compacting: S.runner.compacting };
   }
   return live || null;
 }
@@ -442,7 +442,7 @@ function renderChatHeader() {
   const bits = [];
   const a = appOf(s);
   if (!isClaude(a) || severalClaudes()) bits.push(`<span class="ptag ${appClass(a)}">${appName(a)}</span>`);
-  if (st) bits.push(`<span class="dot ${st.status}"></span>${statusLabel(st)}${st.owner !== 'remote' && ownerLabel(st.owner) ? ' in ' + ownerLabel(st.owner) : ''}`);
+  if (st) bits.push(`<span class="dot ${st.compacting ? 'compacting' : st.status}"></span>${statusLabel(st)}${st.owner !== 'remote' && ownerLabel(st.owner) ? ' in ' + ownerLabel(st.owner) : ''}`);
   bits.push(esc(shortPath(s.cwd)));
   if (S.runner?.model || s.model) bits.push(esc(S.runner?.model || s.model));
   $('#chatSub').innerHTML = bits.join(' · ');
@@ -524,7 +524,7 @@ function itemHTML(it, results) {
     case 'assistant':
       return `<div class="msg assistant"><div class="md">${md(it.text)}</div></div>`;
     case 'system':
-      return `<div class="msg system">${esc(it.text)}</div>`;
+      return it.compact ? compactHTML(it.compact) : `<div class="msg system">${esc(it.text)}</div>`;
     case 'agent':
       return agentHTML(it, S.agents);
     case 'tool': {
@@ -537,6 +537,19 @@ function itemHTML(it, results) {
     }
     default: return '';
   }
+}
+/** "Conversation compacted · 3:42 PM": a divider, with the summary the chat kept folded under it. */
+function compactHTML(c) {
+  const d = c.at ? new Date(c.at) : null;
+  const when = !d ? '' : d.toDateString() === new Date().toDateString()
+    ? d.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })
+    : d.toLocaleString([], { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' });
+  const label = `Conversation compacted${when ? ' · ' + when : ''}`;
+  if (!c.summary) return `<div class="compact-div"><span>${esc(label)}</span></div>`;
+  const how = [c.trigger === 'manual' ? 'With /compact' : c.trigger === 'auto' ? 'Automatically, as the conversation filled up' : '',
+    c.tokens ? `${Math.round(c.tokens / 1000)}K tokens before` : ''].filter(Boolean).join(' · ');
+  return `<details class="compact-div"><summary><span>${esc(label)} <span class="chev">›</span></span></summary>
+    <div class="compact-sum">${how ? `<div class="how">${esc(how)}</div>` : ''}<div class="md">${md(c.summary)}</div></div></details>`;
 }
 // Same wording as the iPhone/Mac app: "Ran 3 commands, read 2 files".
 function toolGroupLabel(names) {
@@ -590,13 +603,14 @@ function renderTranscript(scrollBottom) {
   flush();
   if (S.partial) html += `<div class="msg assistant"><div class="md">${md(S.partial)}</div></div>`;
   const st = currentState();
-  if (st && st.status === 'background') {
+  if (st && st.compacting) html += `<div class="typing compacting"><span class="squeeze" aria-hidden="true"></span>Compacting conversation…</div>`;
+  else if (st && st.status === 'background') {
     // With agents among the background work, the line lists them (click one to read its transcript).
     const n = runningAgents().length;
     html += n ? `<button type="button" class="typing bg-agents" aria-haspopup="menu">⧗ ${esc(bgLabel(st.background))} <span class="chev">⌄</span></button>`
       : `<div class="typing">⧗ ${esc(bgLabel(st.background))}</div>`;
   }
-  if (st && (st.status === 'running' || st.status === 'starting')) html += `<div class="typing"><span class="dots"><span></span><span></span><span></span></span>${st.owner === 'remote' || st.owner === 'shared' ? `${appName(S.current)} is working` : 'Working on the Mac'}</div>`;
+  else if (st && (st.status === 'running' || st.status === 'starting')) html += `<div class="typing"><span class="dots"><span></span><span></span><span></span></span>${st.owner === 'remote' || st.owner === 'shared' ? `${appName(S.current)} is working` : 'Working on the Mac'}</div>`;
   if (!S.items.length && !S.partial && !st) html = '<div class="msg system">No messages yet.</div>';
   const open = new Set([...el.querySelectorAll('details[open]')].map((d) => d.dataset.k));
   el.innerHTML = html;
@@ -689,7 +703,7 @@ function connectSession(id) {
   es.addEventListener('state', (e) => {
     const d = JSON.parse(e.data);
     if (d.id !== S.current?.id) return;
-    S.runner = { ...(S.runner || {}), state: d.state, background: d.background, ...(d.model ? { model: d.model } : {}), ...(d.permissionMode ? { permissionMode: d.permissionMode } : {}) };
+    S.runner = { ...(S.runner || {}), state: d.state, background: d.background, compacting: !!d.compacting, ...(d.model ? { model: d.model } : {}), ...(d.permissionMode ? { permissionMode: d.permissionMode } : {}) };
     if (d.state === 'closed') { S.runner = null; loadSessions(true); }
     if (isWorking()) setSuggestion(null); else setTimeout(fetchSuggestion, 400);
     renderChatHeader(); renderTranscript(false);

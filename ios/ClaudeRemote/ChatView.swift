@@ -79,7 +79,9 @@ private struct ChatContent: View {
                         MessageRow(item: item, result: nil,
                                    photos: chat.sentImages[(item.text ?? "").trimmingCharacters(in: .whitespacesAndNewlines)] ?? [])
                     }
-                    if chat.working || chat.macWorking {
+                    if chat.compacting {
+                        CompactingStatusRow()
+                    } else if chat.working || chat.macWorking {
                         HStack(spacing: 8) {
                             if chat.runnerState == "needs_you" {
                                 Image(systemName: "exclamationmark.circle.fill").foregroundStyle(Color.needsYou)
@@ -311,7 +313,7 @@ private struct ChatContent: View {
     private var subtitle: String {
         var bits: [String] = []
         if chat.appId != "claude" || AppCatalog.severalClaudes { bits.append(chat.appTitle) }
-        if let st = chat.runnerState { bits.append(st == "needs_you" ? "Needs you" : st == "idle" ? "Ready" : chat.waitingOn ?? "Working") }
+        if let st = chat.runnerState { bits.append(st == "needs_you" ? "Needs you" : st == "idle" ? "Ready" : chat.compacting ? "Compacting" : chat.waitingOn ?? "Working") }
         else if let live = chat.live {
             let o = ownerLabel(live.owner)
             bits.append(o.isEmpty ? statusLabel(live) : "\(statusLabel(live)) in \(o)")
@@ -521,7 +523,8 @@ struct MessageRow: View {
         case "tool":
             ToolRow(item: item, result: result)
         case "system":
-            Text(item.text ?? "").font(.caption).foregroundStyle(.secondary).frame(maxWidth: .infinity)
+            if let c = item.compact { CompactDivider(info: c) }
+            else { Text(item.text ?? "").font(.caption).foregroundStyle(.secondary).frame(maxWidth: .infinity) }
         default:
             EmptyView()
         }

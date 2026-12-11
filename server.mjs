@@ -29,6 +29,7 @@ import { kindOf, claudeDecision, claudeForm, formResult, macPromptGate, MAC_AWAY
 import { ForgeVoice, ForgeVoiceLine, refuseUpgrade } from './providers/voice.mjs';
 import { claudeImages, imageRefs, readImage } from './providers/images.mjs';
 import { AgentTracker, AGENT_TOOLS, honestStatus } from './providers/subagents.mjs';
+import { sdkCompacting, compactInfo, cleanSummary, CompactTrail } from './providers/compact.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const HOME = os.homedir();
@@ -507,7 +508,9 @@ function normalize(messages, chatId) {
     const msg = m.message || {};
     if (m.type === 'system') {
       const t = msg.content || msg.subtype || '';
-      if (typeof t === 'string' && t && !/^\s*$/.test(t)) items.push({ kind: 'system', uuid: m.uuid, text: clip(cleanUserText(t), 600) });
+      // A compaction stays a "system" note for apps that don't know `compact`; newer ones draw it as a divider.
+      if (m.compact) items.push({ kind: 'system', uuid: m.uuid, text: 'Conversation compacted', compact: m.compact });
+      else if (typeof t === 'string' && t && !/^\s*$/.test(t)) items.push({ kind: 'system', uuid: m.uuid, text: clip(cleanUserText(t), 600) });
       continue;
     }
     if (m.parent_tool_use_id) continue; // subagent internals
@@ -550,7 +553,8 @@ function entryToMessage(d, sidechain = false) {
   if (d.type === 'user' && typeof d.message?.content === 'string') {
     const c = d.message.content.trim();
     if (c.startsWith('<command-name>') || c.startsWith('<local-command-caveat>')) return null;
-    const m = c.match(/^<local-command-stdout>([\s\S]*)<\/local-command-stdout>$/);
+    // A command's output, or its error (a /compact that failed says why), is a note too.
+    const m = c.match(/^<local-command-(?:stdout|stderr)>([\s\S]*)<\/local-command-(?:stdout|stderr)>$/);
     if (m) return m[1].trim() ? { type: 'system', uuid: d.uuid, message: { content: m[1].replace(/`/g, '').trim() }, parent_tool_use_id: null } : null;
   }
   if (d.type === 'user' || d.type === 'assistant') return { type: d.type, uuid: d.uuid, message: d.message, parent_tool_use_id: null };
@@ -562,20 +566,44 @@ function entryToMessage(d, sidechain = false) {
     if (!sidechain && typeof p === 'string' && p.trimStart().startsWith('<agent-message')) return null;   // a sub-agent's report, shown on its row
     return { type: 'user', uuid: d.uuid, message: { role: 'user', content: p }, parent_tool_use_id: null };
   }
-  if (d.type === 'system' && d.subtype === 'compact_boundary') return { type: 'system', uuid: d.uuid, message: { content: 'Conversation compacted' }, parent_tool_use_id: null };
+  if (d.type === 'system' && d.subtype === 'compact_boundary') return { type: 'system', uuid: d.uuid, message: { content: 'Conversation compacted' }, compact: compactInfo(d), parent_tool_use_id: null };
   return null;
+}
+/**
+ * A transcript line as a chat message, minding compaction (providers/compact.mjs): the summary after a
+ * boundary goes on its divider, and what compaction leaves behind ("No response requested.", /compact's own
+ * "Compacted" note) is left out. `c` is the transcript's cache entry (its trail and items); `msgs` this read's.
+ */
+function transcriptMessage(c, d, msgs, sidechain = false) {
+  const role = c.trail.add(d);
+  if (role === 'filler' || role === 'leftover') return null;
+  if (role === 'summary') { attachSummary(c, msgs, cleanSummary(d.message?.content)); return null; }
+  return entryToMessage(d, sidechain);
+}
+function attachSummary(c, msgs, summary) {
+  if (!summary) return;
+  for (let i = msgs.length - 1; i >= Math.max(0, msgs.length - 30); i--) {
+    if (msgs[i].compact) { msgs[i].compact.summary ||= summary; return; }
+  }
+  // The boundary came in an earlier read: change its divider and have the watcher send it again.
+  for (let i = c.items.length - 1; i >= Math.max(0, c.items.length - 30); i--) {
+    const it = c.items[i];
+    if (!it.compact) continue;
+    if (!it.compact.summary) { c.items[i] = { ...it, compact: { ...it.compact, summary } }; c.changedFrom = Math.min(c.changedFrom ?? i, i); }
+    return;
+  }
 }
 function readTranscriptSync(id) {
   let c = tcache.get(id);
   if (!c || !c.file) {
     const file = transcriptFile(id);
     if (!file) return [];
-    c = { file, offset: 0, rest: Buffer.alloc(0), items: [], pictures: new Map(), agents: new AgentTracker() };
+    c = { file, offset: 0, rest: Buffer.alloc(0), items: [], pictures: new Map(), agents: new AgentTracker(), trail: new CompactTrail() };
     tcache.set(id, c);
     if (tcache.size > 40) tcache.delete(tcache.keys().next().value);
   }
   let st; try { st = fs.statSync(c.file); } catch { return c.items; }
-  if (st.size < c.offset) { c.offset = 0; c.rest = Buffer.alloc(0); c.items = []; c.pictures = new Map(); c.agents = new AgentTracker(); }
+  if (st.size < c.offset) { c.offset = 0; c.rest = Buffer.alloc(0); c.items = []; c.pictures = new Map(); c.agents = new AgentTracker(); c.trail = new CompactTrail(); c.changedFrom = 0; }
   if (st.size > c.offset) {
     const buf = Buffer.alloc(st.size - c.offset);
     const fd = fs.openSync(c.file, 'r');
@@ -596,7 +624,7 @@ function readTranscriptSync(id) {
         try {
           const d = JSON.parse(line.toString('utf8'));
           c.agents.add(d);
-          const m = queued ? null : entryToMessage(d);
+          const m = queued ? (c.trail.add(d), null) : transcriptMessage(c, d, msgs);
           if (m) {
             msgs.push(m);
             if (m.uuid && line.includes(IMAGE_KEY)) c.pictures.set(m.uuid, [base + start, nl - start]);
@@ -651,9 +679,15 @@ function watchSession(id) {
     if (st.size === w.size) return;
     w.size = st.size;
     const items = readTranscriptSync(id);
-    if (w.len === -1) { w.len = items.length; emit('transcript', { id, from: items.length, items: [], total: items.length }, id); return; }
-    if (items.length !== w.len) {
-      const from = Math.min(w.len, items.length);
+    const c2 = tcache.get(id);
+    // A /compact started or finished in the Claude app: the chat's row says so.
+    if (c2 && c2.trail.compacting !== !!w.compacting) { w.compacting = c2.trail.compacting; indexCache.at = 0; scheduleSessionsEvent(); }
+    if (w.len === -1) { w.len = items.length; if (c2) c2.changedFrom = null; emit('transcript', { id, from: items.length, items: [], total: items.length }, id); return; }
+    // An earlier item changed (a divider got its summary): send from there.
+    const changed = c2?.changedFrom ?? null;
+    if (c2) c2.changedFrom = null;
+    if (items.length !== w.len || changed != null) {
+      const from = Math.min(w.len, items.length, changed ?? Infinity);
       emit('transcript', { id, from, items: items.slice(from), total: items.length }, id);
       w.len = items.length;
     }
@@ -766,16 +800,16 @@ function readAgentTranscriptSync(id, agentId) {
     const main = tcache.get(id)?.file || transcriptFile(id);
     const file = main && subagentFile(main, agentId);
     if (!file || !fs.existsSync(file)) return null;
-    c = { file, offset: 0, rest: Buffer.alloc(0), items: [], agents: new AgentTracker({ sidechain: true }) };
+    c = { file, offset: 0, rest: Buffer.alloc(0), items: [], agents: new AgentTracker({ sidechain: true }), trail: new CompactTrail({ sidechain: true }) };
     acache.set(key, c);
     if (acache.size > 20) acache.delete(acache.keys().next().value);
   }
   const lines = newLines(c);
-  if (c.reset) { c.reset = false; c.items = []; c.agents = new AgentTracker({ sidechain: true }); }
+  if (c.reset) { c.reset = false; c.items = []; c.agents = new AgentTracker({ sidechain: true }); c.trail = new CompactTrail({ sidechain: true }); }
   const msgs = [];
   for (const line of lines) {
     if (!line) continue;
-    try { const d = JSON.parse(line); c.agents.add(d); const m = entryToMessage(d, true); if (m) msgs.push(m); } catch {}
+    try { const d = JSON.parse(line); c.agents.add(d); const m = transcriptMessage(c, d, msgs, true); if (m) msgs.push(m); } catch {}
   }
   if (msgs.length) c.items.push(...normalize(msgs));
   return c;
@@ -845,7 +879,7 @@ function tailLines(file, bytes) {
 const macBgCache = new Map(); // chat id -> { key, act }
 function macActivity(id, lp, cwd) {
   const proc = { alive: true, since: lp.startedAt || 0 };
-  if (tcache.get(id)?.agents) { readTranscriptSync(id); return tcache.get(id).agents.activity(proc); }
+  if (tcache.get(id)?.agents) { readTranscriptSync(id); const c = tcache.get(id); return { ...c.agents.activity(proc), compacting: c.trail.compacting }; }
   const acct = accountOf(id);
   const guess = acct && cwd ? path.join(acct.projectsDir, cwd.replace(/[^a-zA-Z0-9]/g, '-'), rawId(id) + '.jsonl') : null;
   const file = guess && fs.existsSync(guess) ? guess : transcriptFile(id);
@@ -853,13 +887,14 @@ function macActivity(id, lp, cwd) {
   const key = `${st.size}:${st.mtimeMs}:${proc.since}`;
   const hit = macBgCache.get(id);
   if (hit?.key === key) return hit.act;
-  const t = new AgentTracker();
+  const t = new AgentTracker(), trail = new CompactTrail();
   for (const line of tailLines(file, 512 * 1024)) {
-    if (line.startsWith('{"type":"queue-operation"') || line.includes('"type":"user"') || line.includes('"type":"assistant"') || line.includes('"queued_command"')) {
-      try { t.add(JSON.parse(line)); } catch {}
+    if (line.startsWith('{"type":"queue-operation"') || line.includes('"type":"user"') || line.includes('"type":"assistant"') || line.includes('"queued_command"') || line.includes('"compact_boundary"')) {
+      try { const d = JSON.parse(line); t.add(d); trail.add(d); } catch {}
     }
   }
   const act = t.activity(proc);
+  act.compacting = trail.compacting;
   if (t.mainIdle) {
     // Agents started earlier than these lines: running until their meta file says finished (or a notification
     // here ended them), and only if this process ran them.
@@ -881,6 +916,8 @@ function macActivity(id, lp, cwd) {
 }
 function honestLive(live, id, lp, cwd) {
   const act = macActivity(id, lp, cwd);
+  // A /compact typed in the Claude app is still going: compacting, not thinking (nor waiting on agents).
+  if (act?.compacting && lp.status === 'busy') { live.compacting = true; return; }
   const st = honestStatus(live.status, act);
   if (st !== live.status) { live.status = st; live.background = { agents: act.agents, tasks: act.tasks }; }
 }
@@ -1056,7 +1093,17 @@ class Runner {
     for (const t of this.bg.values()) { if (/agent/.test(t.task_type || '') || t.subagent_type) agents++; else tasks++; }
     return { agents, tasks };
   }
-  bgInfo() { return this.state === 'background' ? { background: this.bgCounts() } : {}; }
+  /// What the phone shows besides the state: the background work it waits on, and whether it's compacting.
+  bgInfo() { return { ...(this.state === 'background' ? { background: this.bgCounts() } : {}), ...(this.compacting ? { compacting: true } : {}) }; }
+  /// Claude Code compacting the conversation (automatically or for /compact): the phone shows that, not thinking.
+  setCompacting(on, m) {
+    if (!!this.compacting === on) return;
+    this.compacting = on;
+    if (!on && m?.compact_result === 'failed') emit('error', { id: this.id, message: `Couldn't compact the conversation${m.compact_error ? `: ${m.compact_error}` : '.'}` }, this.id);
+    emit('state', { id: this.id, state: this.state, permissionMode: this.permissionMode, ...this.bgInfo() }, this.id);
+    indexCache.at = 0;
+    scheduleSessionsEvent();
+  }
   noteMain(done) { if (this.mainDone !== done) { this.mainDone = done; this.setState(this.base || this.state); } }
   /// Background agents and commands, from the level message (CLIs that send it) or the start and end edges.
   noteTask(m) {
@@ -1075,6 +1122,8 @@ class Runner {
     try {
       for await (const m of this.q) {
         this.lastActive = Date.now();
+        const compacting = sdkCompacting(m);
+        if (compacting !== null) this.setCompacting(compacting, m);
         if (m.type === 'stream_event') {
           const ev = m.event;
           if (m.parent_tool_use_id) continue;
@@ -1109,6 +1158,7 @@ class Runner {
           }
         } else if (m.type === 'result') {
           this.partial = '';
+          this.setCompacting(false);
           this.lastResult = { isError: m.is_error, text: m.is_error ? (m.result || m.subtype) : null, cost: m.total_cost_usd };
           emit('result', { id: this.id, ...this.lastResult }, this.id);
           // A result while background agents still run isn't the end: Claude wakes again for their reports.
@@ -1189,6 +1239,7 @@ class Runner {
     try { this.q.close?.(); } catch {}
     this.wake?.();
     if (runners.get(this.id) === this) runners.delete(this.id);
+    this.compacting = false;
     this.state = 'closed';
     emit('state', { id: this.id, state: 'closed' }, this.id);
     indexCache.at = 0;
