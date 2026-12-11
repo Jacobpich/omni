@@ -125,6 +125,19 @@ function profiles(home = CODEX_HOME) {
   return out;
 }
 
+/**
+ * The models a Codex or Forge chat can use (the model button under the message box, and the new-chat sheet):
+ * "Default", the app-server's model/list, the config's own model when model/list doesn't name it (Forge's
+ * local model), then profiles, which can only be picked when a chat starts.
+ */
+export function modelChoices(base, listed = [], profs = []) {
+  const models = [{ id: '', label: `Default${base.model ? ` (${base.model})` : ''}` }];
+  for (const m of listed) models.push({ id: m.id, label: m.displayName || m.id, group: 'config' });
+  if (base.model && !listed.some((m) => m.id === base.model)) models.push({ id: base.model, label: base.model, group: 'config' });
+  for (const p of profs) models.push({ id: `profile:${p.name}`, label: `${p.name} profile${p.model ? ` — ${p.model}` : ''}${p.provider ? ` (${p.provider})` : ''}`, group: 'profile' });
+  return { models, defaultModel: base.model || listed.find((m) => m.isDefault)?.id || null };
+}
+
 // ---------- projects (the Codex app's sidebar) ----------
 // The Codex app's projects are the folders in config.toml's [projects."<path>"] tables. Their names live in
 // the app's account data; the app hands them to its agent through the `list_projects` tool, so the latest
@@ -570,7 +583,7 @@ export class CodexProvider {
     }
     const r = await this.getRunner(tid, b);
     if (b.permissionMode && b.permissionMode !== r.mode) r.mode = b.permissionMode;
-    // A model picked in the phone's ⋯ menu (profiles can only be chosen when a chat starts).
+    // The model picked for this chat; turn/start carries it (profiles can only be chosen when a chat starts).
     if (b.model && !b.model.startsWith('profile:')) r.model = b.model;
     await r.send(b.text || '', images, b.clientId);
     return { id: this.prefix + tid };
@@ -596,6 +609,13 @@ export class CodexProvider {
     r.mode = mode;
     this.ctx.emit('state', { id: this.prefix + tid, state: r.state, permissionMode: mode }, this.prefix + tid);
   }
+  /// A model picked for an open chat: each turn/start names the model, so the next turn uses it.
+  async setModel(tid, model) {
+    const r = this.runners.get(tid);
+    if (!r || r.closed || !model || model.startsWith('profile:')) return;
+    r.model = model;
+    this.ctx.emit('state', { id: this.prefix + tid, state: r.pending.size ? 'needs_you' : r.state, model, permissionMode: r.mode }, this.prefix + tid);
+  }
   async release(tid) { this.runners.get(tid)?.close(); }
   async rename(tid, title) {
     const rpc = this.rpcFor(tid) || await this.readerRpc();
@@ -609,13 +629,11 @@ export class CodexProvider {
   async info() {
     if (!this.bin) return { id: this.id, name: this.name, available: false, error: this.error, models: [], modes: [] };
     if (!this.infoCache || Date.now() - this.infoCache.at > 120000) {
+      this.base = tomlTop(path.join(this.home, 'config.toml'));
       let models = [];
       // Forge runs only the local model in its config.toml; the built-in catalog is OpenAI's cloud models.
       if (this.flavor.id === 'codex') try { models = ((await (await this.readerRpc()).call('model/list', {}))?.data || []).filter((m) => !m.hidden); } catch {}
-      const list = [{ id: '', label: `Default${this.base.model ? ` (${this.base.model})` : ''}` }];
-      for (const m of models) list.push({ id: m.id, label: m.displayName || m.id, group: 'config' });
-      for (const p of profiles(this.home)) list.push({ id: `profile:${p.name}`, label: `${p.name} profile${p.model ? ` — ${p.model}` : ''}${p.provider ? ` (${p.provider})` : ''}`, group: 'profile' });
-      this.infoCache = { at: Date.now(), value: { id: this.id, name: this.name, available: true, models: list, modes: this.flavor.id === 'codex' ? MODES : MODES.map((m) => m.id === 'default' ? { ...m, label: `${this.name} default (your config)` } : m), defaultMode: 'default' } };
+      this.infoCache = { at: Date.now(), value: { id: this.id, name: this.name, available: true, ...modelChoices(this.base, models, profiles(this.home)), modes: this.flavor.id === 'codex' ? MODES : MODES.map((m) => m.id === 'default' ? { ...m, label: `${this.name} default (your config)` } : m), defaultMode: 'default' } };
     }
     const projects = codexProjects(this.home).filter((p) => p.path.replace(/\/$/, '') !== HOME && !isScratchFolder(p.path));
     return { ...this.infoCache.value, projects: projects.map((p) => ({ label: p.label, path: p.path })) };
