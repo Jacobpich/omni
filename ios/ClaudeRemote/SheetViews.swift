@@ -206,6 +206,10 @@ struct SettingsView: View {
                             }
                         }
                         if let t = testResult { Text(t).font(.footnote).foregroundStyle(.secondary) }
+                        if app.push?.ready == true, let on = app.approveFromMac {
+                            Toggle("Also prompts from the Mac's Claude app", isOn: Binding(get: { on }, set: { v in Task { await app.setApproveFromMac(v) } }))
+                                .tint(.green)
+                        }
                         // One-time setup so notifications arrive with the phone locked or in another app.
                         if app.push?.ready == false && app.macOwner {
                             Button("1. Make the key on Apple's site", systemImage: "safari") {
@@ -229,7 +233,7 @@ struct SettingsView: View {
                     } else if app.notify && app.push?.ready == false {
                         Text("Right now Omni can only notify you while it's open. To get notifications on the lock screen and in other apps, the Mac needs an Apple Push key (one time): tap 1, name it Omni, tick Apple Push Notifications service (APNs), Continue, Register, then Download. Then tap 2 and pick the AuthKey file from Downloads. (Downloading it on the Mac works too — Omni picks it up by itself.)")
                     } else {
-                        Text("You get one notification when a chat stops running, and one when it needs your answer. Tap it to open the chat.")
+                        Text("You get one notification when a chat stops running, and one when it needs your answer. Tap it to open the chat, or long-press a permission prompt to Approve or Deny it right there. With the Mac's Claude app switched on too, prompts from Claude chats in the Mac app or Terminal come to your phone whenever nobody's using the Mac; when you're at the Mac they show there as usual.")
                     }
                 }
                 Section {

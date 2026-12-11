@@ -487,6 +487,20 @@ final class AppModel {
     func loadPushStatus() async {
         guard let api else { return }
         if let r: PushStatus = try? await api.get("/api/push") { push = r }
+        struct HookState: Codable { var enabled: Bool }
+        approveFromMac = (try? await api.get("/api/push/approvals", as: HookState.self))?.enabled
+    }
+
+    /// Whether prompts from the Claude app and Terminal on the Mac come to the phone while nobody's at the Mac
+    /// (nil: this Mac's Omni is too old to offer it).
+    var approveFromMac: Bool?
+
+    func setApproveFromMac(_ on: Bool) async {
+        guard let api else { return }
+        struct HookState: Codable { var enabled: Bool }
+        approveFromMac = on
+        do { approveFromMac = try await api.post("/api/push/approvals", ["enabled": on], as: HookState.self).enabled }
+        catch { approveFromMac = !on; lastError = error.localizedDescription }
     }
 
     /// Hands the Apple Push key to the Mac, which keeps it if Apple accepts it. nil = it worked.

@@ -19,6 +19,7 @@ import { HttpError, withTimeout, pruneUploads } from './providers/common.mjs';
 import { Assistants } from './providers/assistants.mjs';
 import { AppHub } from './providers/apps.mjs';
 import { Push, ChatWatcher } from './providers/push.mjs';
+import { PermissionHook } from './providers/permhook.mjs';
 import { Usage } from './providers/usage.mjs';
 import { Accounts } from './providers/accounts.mjs';
 
@@ -109,6 +110,9 @@ const hiddenChats = () => (remoteState.hidden ||= {});
 const ascKeyId = config.ascKeyId || null;
 const usage = new Usage({ claudeBin: () => cliBin() });
 const push = new Push({ dataDir: DATA_DIR, skipKeyIds: [ascKeyId], teamId: config.push?.teamId, topic: config.push?.topic });
+// Omni Connect answers the hook first; the personal server is the fallback.
+const permHook = new PermissionHook({ port: config.port, rank: EDITION === 'connect' ? 1 : 2 });
+permHook.start();
 
 // Child processes must use this Mac's own Claude Code login, not the desktop app's private proxy.
 function childEnv() {
@@ -234,7 +238,7 @@ async function claudeIndex() {
       // Claude writes "waiting" (with what for: a permission dialog, a question…) when it's stopped on the person.
       status: lp.status === 'busy' ? 'running' : lp.status === 'waiting' ? 'needs_you' : 'idle', detail: lp.status === 'waiting' ? lp.waitingFor : null };
     else s.live = null;
-    if (runner?.pending.size) s.live.status = 'needs_you';
+    if ((runner?.pending.size || pendingApprovals(s.id)) && s.live) s.live.status = 'needs_you';
     if (s.title) s.title = String(s.title).replace(/\s+/g, ' ').slice(0, 140);
     s.provider = 'claude';
     s.project = s.cwd ? path.basename(s.cwd) || s.cwd : null;
@@ -417,7 +421,23 @@ function addApproval(payload, answer) {
   payload.provider = payload.provider || 'claude';
   approvals.set(id, { payload, answer });
   emit('approval', payload);
+  pushApproval(payload).catch(() => {});
   return id;
+}
+// The phone hears about every approval, even with Omni closed. Plain permissions get Approve/Deny on the
+// notification itself; questions and plans open the chat instead.
+async function pushApproval(a) {
+  if (!push.canReach) return;
+  const chat = (await sessionIndex().catch(() => [])).find((x) => x.id === a.sessionId);
+  const app = a.provider === 'codex' ? 'Codex' : a.provider === 'opencode' ? 'OpenCode' : 'Claude';
+  const question = a.tool === 'AskUserQuestion', plan = a.tool === 'ExitPlanMode';
+  if (!approvals.has(a.id)) return;   // answered while we looked the chat up
+  await push.notify({
+    title: chat?.title || (a.fromMac ? 'Claude on your Mac' : 'A chat'),
+    subtitle: question ? `${app} has a question` : plan ? `${app} has a plan for your OK` : a.title || `${app} wants to use ${a.tool}`,
+    body: question ? String(a.input?.questions?.[0]?.question || 'Tap to answer.') : plan ? 'Tap to read it.' : clip(String(a.summary || ''), 300) || 'Long-press to approve or deny.',
+    chatId: a.sessionId, kind: 'needs', approval: { id: a.id, buttons: !question && !plan },
+  });
 }
 function finishApproval(id) {
   const a = approvals.get(id);
@@ -646,6 +666,38 @@ function macIdleSeconds() {
     const m = execFileSync('/usr/sbin/ioreg', ['-c', 'IOHIDSystem', '-d', '4'], { encoding: 'utf8', timeout: 3000 }).match(/"HIDIdleTime" = (\d+)/);
     return m ? Number(m[1]) / 1e9 : 0;
   } catch { return 0; }
+}
+const AWAY_AFTER = 45;   // seconds without keyboard or mouse before prompts go to the phone
+/// A permission prompt from a Claude app or Terminal chat (the hook). Held for the phone while nobody is at the
+/// Mac; 204 = let the Mac show its own dialog, 202 = not this server (no phone to send it to).
+async function holdPermission(req, res, b) {
+  const sid = String(b.session_id || ''), tool = String(b.tool_name || '');
+  if (!push.canReach) { res.writeHead(202); return res.end(); }
+  const mine = runners.get(sid);
+  const pass = () => { if (!res.writableEnded) { res.writeHead(204); res.end(); } };
+  // Omni's own chats already ask the phone; questions and plans need the full screen.
+  if ((mine && !mine.closed) || tool === 'AskUserQuestion' || tool === 'ExitPlanMode' || !sid || macIdleSeconds() < AWAY_AFTER) return pass();
+  const input = b.tool_input && typeof b.tool_input === 'object' ? b.tool_input : {};
+  const suggestions = Array.isArray(b.permission_suggestions) ? b.permission_suggestions : [];
+  let id = null, timer = null;
+  const end = (out) => {
+    clearInterval(timer);
+    if (!finishApproval(id)) return;
+    if (!out) return pass();
+    send(res, 200, { hookSpecificOutput: { hookEventName: 'PermissionRequest', decision: out } });
+  };
+  id = addApproval({ sessionId: sid, provider: 'claude', tool, input, title: null, fromMac: true, canAlways: suggestions.length > 0,
+    summary: clip(approvalSummary(tool, input), 4000) }, async (a) => {
+    if (a.decision === 'deny') return end({ behavior: 'deny', message: a.message || 'The user denied this from their phone.' });
+    end({ behavior: 'allow', ...(a.decision === 'always' && suggestions.length ? { updatedPermissions: suggestions } : {}) });
+  });
+  const started = Date.now();
+  timer = setInterval(() => {
+    // Back at the Mac, or waited long enough: hand it to Claude's own dialog.
+    if (macIdleSeconds() < 3 || Date.now() - started > 570_000) end(null);
+  }, 2000);
+  res.on('close', () => { if (!res.writableEnded) end(null); });   // the hook gave up (Claude moved on)
+  indexCache.at = 0; emit('sessions', {});
 }
 function desktopBusy() {
   return [...liveProcesses().values()].filter(p => p.entrypoint === 'claude-desktop' && p.status !== 'idle');
@@ -908,7 +960,21 @@ code{word-break:break-all;font-size:12px;color:#a29f94;display:block;max-width:3
     return send(res, 404, { error: 'not found' });
   }
 
+  // ----- Claude Code's permission hook (this Mac only, with the hook's own secret) -----
+  if (p === '/api/hook/permission' && req.method === 'POST') {
+    if (!isLocal(req) || !permHook.checks(req.headers['x-omni-hook'])) return send(res, 403, { error: 'Mac only' });
+    return holdPermission(req, res, await body(req, 2 * 1024 * 1024));
+  }
+
   if (!authed(req, url)) return send(res, 401, { error: 'bad token' });
+
+  // Settings › Notifications › "Approve from notifications": installs or removes the Claude Code hook.
+  if (p === '/api/push/approvals' && req.method === 'GET') return send(res, 200, { enabled: permHook.installed() });
+  if (p === '/api/push/approvals' && req.method === 'POST') {
+    const b = await body(req);
+    try { return send(res, 200, { enabled: permHook.setEnabled(b.enabled !== false) }); }
+    catch (e) { return send(res, 500, { error: `Couldn't update Claude's settings: ${e.message}` }); }
+  }
   if (cookieToken(req) !== config.token && p !== '/api/forget') res.setHeader('set-cookie', AUTH_COOKIE());
 
   // SSE
@@ -1203,6 +1269,8 @@ code{word-break:break-all;font-size:12px;color:#a29f94;display:block;max-width:3
     const a = approvals.get(m[1]);
     if (!a) return send(res, 404, { error: 'Already answered' });
     const b = await body(req);
+    // Answers from a notification name their chat, so one from another Mac's Omni can't land on the wrong prompt.
+    if (b.sessionId && b.sessionId !== a.payload.sessionId) return send(res, 404, { error: 'Already answered' });
     await a.answer(b);
     return send(res, 200, { ok: true });
   }
@@ -1314,6 +1382,6 @@ process.on('SIGTERM', shutdown);
 process.on('SIGINT', shutdown);
 
 // Notify the phone when a chat finishes or needs you; look for a downloaded push key now and then.
-new ChatWatcher({ push, list: async () => (await sessionIndex()).filter(s => !hiddenChats()[s.id]) }).start();
+new ChatWatcher({ push, list: async () => (await sessionIndex()).filter(s => !hiddenChats()[s.id]), hasApproval: (id) => pendingApprovals(id) > 0 }).start();
 setInterval(() => { push.findKey().catch(() => {}); }, 60_000);
 push.findKey().catch(() => {});

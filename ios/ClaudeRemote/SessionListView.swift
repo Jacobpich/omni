@@ -325,6 +325,20 @@ struct SessionListView: View {
                             Button { newTitle = r.s.displayTitle; renaming = r.s } label: { Label("Rename", systemImage: "pencil") }.tint(.orange)
                         }
                         .contextMenu {
+                            // Waiting on you? Answer right from the list: hold the chat, then Approve, Always or Deny.
+                            ForEach(app.approvals.values.filter { $0.sessionId == r.s.id }.sorted { $0.id < $1.id }) { a in
+                                if a.tool == "AskUserQuestion" || a.tool == "ExitPlanMode" {
+                                    Button(a.tool == "ExitPlanMode" ? "Open to review the plan" : "Open to answer", systemImage: "arrow.up.right") { open(r.s.id) }
+                                } else {
+                                    Section([a.title ?? "\(appName(a.app)) wants to use \(a.tool)", a.summary?.split(separator: "\n").last.map { String($0.prefix(120)) }].compactMap { $0 }.joined(separator: "\n")) {
+                                        Button("Approve", systemImage: "checkmark.circle") { Task { await app.answer(a, decision: "allow") } }
+                                        if a.canAlways == true {
+                                            Button("Always allow", systemImage: "checkmark.seal") { Task { await app.answer(a, decision: "always") } }
+                                        }
+                                        Button("Deny", systemImage: "xmark.circle", role: .destructive) { Task { await app.answer(a, decision: "deny") } }
+                                    }
+                                }
+                            }
                             Button("Rename", systemImage: "pencil") { newTitle = r.s.displayTitle; renaming = r.s }
                             if unread {
                                 Button("Mark as read", systemImage: "envelope.open") { app.markSeen(r.s.id) }

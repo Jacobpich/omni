@@ -126,12 +126,15 @@ export class Push {
     });
   }
 
-  /// Sends one notification to every registered phone.
-  async notify({ title, subtitle, body, chatId, kind }) {
+  get canReach() { return this.ready && this.state.devices.length > 0; }
+
+  /// Sends one notification to every registered phone. `approval` adds Approve/Deny (long-press the notification).
+  async notify({ title, subtitle, body, chatId, kind, approval }) {
     if (!this.ready || !this.state.devices.length) return;
     const payload = {
-      aps: { alert: { title, subtitle, body }, sound: 'default', 'thread-id': chatId, 'interruption-level': kind === 'needs' ? 'time-sensitive' : 'active' },
-      chatId, kind,
+      aps: { alert: { title, subtitle, body }, sound: 'default', 'thread-id': chatId, 'interruption-level': kind === 'needs' ? 'time-sensitive' : 'active',
+        ...(approval?.buttons ? { category: 'OMNI_APPROVAL' } : {}) },
+      chatId, kind, ...(approval ? { approvalId: approval.id } : {}),
     };
     for (const d of [...this.state.devices]) {
       try {
@@ -146,8 +149,8 @@ export class Push {
 
 /// Watches every chat and notifies when one finishes running or starts waiting on you.
 export class ChatWatcher {
-  constructor({ push, list, interval = 6000 }) {
-    this.push = push; this.list = list; this.interval = interval;
+  constructor({ push, list, interval = 6000, hasApproval = () => false }) {
+    this.push = push; this.list = list; this.interval = interval; this.hasApproval = hasApproval;
     this.prev = new Map();      // id -> last status
     this.ran = new Map();       // id -> true once seen running
     this.ending = new Map();    // id -> first poll it looked finished (confirm on the next poll, so brief pauses don't count)
@@ -175,7 +178,8 @@ export class ChatWatcher {
       if (st === 'running' || st === 'starting') { this.ran.set(c.id, true); this.ending.delete(c.id); continue; }
       if (st === 'needs_you') {
         this.ending.delete(c.id);
-        if (was !== 'needs_you') {
+        // An approval already sent its own push (with Approve/Deny); don't cover it with a plain one.
+        if (was !== 'needs_you' && !this.hasApproval(c.id)) {
           this.ran.set(c.id, true);
           await this.push.notify({ title: name, subtitle: `${app} needs you`, body: needsText(c.live?.detail), chatId: c.id, kind: 'needs' });
         }
