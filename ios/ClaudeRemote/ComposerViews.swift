@@ -1,6 +1,7 @@
 import SwiftUI
 import UIKit
 import UniformTypeIdentifiers
+import AVFoundation
 
 // MARK: - Images
 
@@ -14,6 +15,42 @@ func pendingImage(from img: UIImage) -> PendingImage? {
     let small = UIGraphicsImageRenderer(size: size, format: fmt).image { _ in img.draw(in: CGRect(origin: .zero, size: size)) }
     guard let jpg = small.jpegData(compressionQuality: 0.85) else { return nil }
     return PendingImage(preview: small, base64: jpg.base64EncodedString())
+}
+
+/// Videos Omni accepts from the clipboard, a drop or the library.
+let movieTypes: [UTType] = [.movie, .video, .mpeg4Movie, .quickTimeMovie]
+
+/// A video for the message: a 720p copy (quick to send over Tailscale) plus four stills, since Claude reads
+/// pictures but can't play video. The Mac gets the file so Claude can look closer if it needs to.
+func pendingVideo(from src: URL) async -> PendingImage? {
+    let asset = AVURLAsset(url: src)
+    guard let dur = try? await asset.load(.duration).seconds, dur.isFinite, dur > 0 else { return nil }
+    let gen = AVAssetImageGenerator(asset: asset)
+    gen.appliesPreferredTrackTransform = true
+    gen.maximumSize = CGSize(width: 1600, height: 1600)
+    var stills: [UIImage] = []
+    for f in [0.05, 0.35, 0.65, 0.95] {
+        if let (cg, _) = try? await gen.image(at: CMTime(seconds: dur * f, preferredTimescale: 600)) { stills.append(UIImage(cgImage: cg)) }
+    }
+    guard let first = stills.first, let cover = pendingImage(from: first) else { return nil }
+    let out = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".mp4")
+    if let ex = AVAssetExportSession(asset: asset, presetName: AVAssetExportPreset1280x720) {
+        do { try await ex.export(to: out, as: .mp4) } catch { return nil }
+    } else { return nil }
+    return PendingImage(preview: cover.preview, base64: cover.base64, video: out, seconds: dur,
+                        stills: stills.compactMap { pendingImage(from: $0)?.base64 })
+}
+
+/// A video picked from the photo library, copied somewhere Omni can read it.
+struct PickedMovie: Transferable {
+    let url: URL
+    static var transferRepresentation: some TransferRepresentation {
+        FileRepresentation(contentType: .movie) { SentTransferredFile($0.url) } importing: { got in
+            let copy = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + "." + (got.file.pathExtension.isEmpty ? "mov" : got.file.pathExtension))
+            try FileManager.default.copyItem(at: got.file, to: copy)
+            return PickedMovie(url: copy)
+        }
+    }
 }
 
 /// An image from the clipboard, for the system Paste button (which pastes without the "Allow Paste" prompt).
@@ -36,6 +73,7 @@ struct ComposerField: UIViewRepresentable {
     var placeholder: String
     var maxLines = 6
     var onImages: ([UIImage]) -> Void
+    var onVideo: ((URL) -> Void)? = nil
     /// On a Mac keyboard, Return sends (Shift-Return starts a new line).
     var onSubmit: (() -> Void)? = nil
 
@@ -51,6 +89,7 @@ struct ComposerField: UIViewRepresentable {
         v.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         v.placeholder.text = placeholder
         v.onImages = onImages
+        v.onVideo = onVideo
         v.onSubmit = onSubmit
         v.text = text
         v.refreshPlaceholder()
@@ -60,6 +99,7 @@ struct ComposerField: UIViewRepresentable {
     func updateUIView(_ v: PasteTextView, context: Context) {
         context.coordinator.parent = self
         v.onImages = onImages
+        v.onVideo = onVideo
         v.onSubmit = onSubmit
         v.placeholder.text = placeholder
         if v.text != text { v.text = text; v.refreshPlaceholder() }
@@ -89,6 +129,10 @@ struct ComposerField: UIViewRepresentable {
 
 final class PasteTextView: UITextView {
     var onImages: (([UIImage]) -> Void)?
+    var onVideo: ((URL) -> Void)?
+    private var clipboardVideoType: String? {
+        UIPasteboard.general.types.first { t in UTType(t).map { u in movieTypes.contains { u.conforms(to: $0) } } ?? false }
+    }
     var onSubmit: (() -> Void)?
     let placeholder = UILabel()
 
@@ -136,12 +180,17 @@ final class PasteTextView: UITextView {
     func refreshPlaceholder() { placeholder.isHidden = !text.isEmpty }
 
     override func canPerformAction(_ action: Selector, withSender sender: Any?) -> Bool {
-        if action == #selector(paste(_:)), UIPasteboard.general.hasImages { return true }
+        if action == #selector(paste(_:)), UIPasteboard.general.hasImages || clipboardVideoType != nil { return true }
         return super.canPerformAction(action, withSender: sender)
     }
 
     override func paste(_ sender: Any?) {
         let pb = UIPasteboard.general
+        if let t = clipboardVideoType, let data = pb.data(forPasteboardType: t) {
+            let ext = UTType(t)?.preferredFilenameExtension ?? "mov"
+            let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + "." + ext)
+            if (try? data.write(to: url)) != nil { onVideo?(url); return }
+        }
         if pb.hasImages, let imgs = pb.images, !imgs.isEmpty {
             onImages?(imgs)
             return

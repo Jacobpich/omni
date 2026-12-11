@@ -6,6 +6,11 @@ struct PendingImage: Identifiable {
     let id = UUID()
     let preview: UIImage
     let base64: String
+    /// For a video: a smaller copy to send to the Mac, how long it runs, and a few stills (JPEG, base64)
+    /// that go along as pictures so Claude can see what's in it.
+    var video: URL? = nil
+    var seconds: Double = 0
+    var stills: [String] = []
 }
 
 @Observable
@@ -240,9 +245,26 @@ final class ChatModel {
         func dropEcho() {
             if let e = echo, let i = items.firstIndex(where: { $0.localId == e }) { items.remove(at: i); rebuild() }
         }
+        // Videos go to the Mac as files first; the message says where, and carries a few stills as pictures.
+        var sendText = text
+        var pictures: [String] = []
+        for img in images {
+            guard let v = img.video else { pictures.append(img.base64); continue }
+            do {
+                let path = try await api.upload(v, ext: "mp4")
+                let secs = Int(img.seconds.rounded())
+                sendText += (sendText.isEmpty ? "" : "\n\n") + "[Video, \(secs) s: \(path) — \(img.stills.count) stills from it are attached]"
+                pictures.append(contentsOf: img.stills)
+            } catch {
+                dropEcho()
+                notice = "Couldn't send the video: \(error.localizedDescription)"
+                noticeCanFork = false
+                return nil
+            }
+        }
         var body: [String: Any] = [
-            "text": text,
-            "images": images.map { ["type": "image/jpeg", "data": $0.base64] },
+            "text": sendText,
+            "images": pictures.map { ["type": "image/jpeg", "data": $0] },
             "clientId": clientId,
             "takeover": true,
         ]

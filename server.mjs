@@ -15,7 +15,7 @@ import { query, listSessions, getSessionMessages } from '@anthropic-ai/claude-ag
 import QRCode from 'qrcode';
 import { CodexProvider } from './providers/codex.mjs';
 import { OpenCodeProvider } from './providers/opencode.mjs';
-import { HttpError, withTimeout, pruneUploads } from './providers/common.mjs';
+import { HttpError, withTimeout, pruneUploads, UPLOAD_DIR } from './providers/common.mjs';
 import { Assistants } from './providers/assistants.mjs';
 import { AppHub } from './providers/apps.mjs';
 import { Push, ChatWatcher } from './providers/push.mjs';
@@ -967,6 +967,25 @@ code{word-break:break-all;font-size:12px;color:#a29f94;display:block;max-width:3
   }
 
   if (!authed(req, url)) return send(res, 401, { error: 'bad token' });
+
+  // A video (or any file) from the phone, saved as-is for Claude to open. Uploads are cleared after a week.
+  if (p === '/api/upload' && req.method === 'POST') {
+    const ext = String(url.searchParams.get('ext') || 'bin').toLowerCase().replace(/[^a-z0-9]/g, '').slice(0, 8) || 'bin';
+    fs.mkdirSync(UPLOAD_DIR, { recursive: true });
+    const file = path.join(UPLOAD_DIR, `${Date.now()}-${crypto.randomBytes(4).toString('hex')}.${ext}`);
+    const LIMIT = 1024 * 1024 * 1024;
+    let size = 0, tooBig = false;
+    const out = fs.createWriteStream(file, { mode: 0o600 });
+    await new Promise((resolve, reject) => {
+      req.on('data', (c) => { size += c.length; if (size > LIMIT && !tooBig) { tooBig = true; req.unpipe(out); out.destroy(); } });
+      req.on('error', reject);
+      out.on('error', reject);
+      out.on('finish', resolve); out.on('close', resolve);
+      req.pipe(out);
+    });
+    if (tooBig || !size) { fs.rmSync(file, { force: true }); return send(res, tooBig ? 413 : 400, { error: tooBig ? 'That file is over 1 GB.' : 'Empty file' }); }
+    return send(res, 200, { path: file, size });
+  }
 
   // Settings › Notifications › "Approve from notifications": installs or removes the Claude Code hook.
   if (p === '/api/push/approvals' && req.method === 'GET') return send(res, 200, { enabled: permHook.installed() });

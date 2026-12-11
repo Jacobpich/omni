@@ -29,6 +29,7 @@ private struct ChatContent: View {
     @Environment(AppModel.self) private var app
     @State private var text = ""
     @State private var images: [PendingImage] = []
+    @State private var preparingVideos = 0
     @State private var dropping = false
     @State private var picks: [PhotosPickerItem] = []
     @State private var showLibrary = false
@@ -159,7 +160,7 @@ private struct ChatContent: View {
             }
         // Drop pictures anywhere on the chat (on a Mac: drag the screenshot thumbnail from the corner of the
         // screen, or an image from Finder or a web page) and they join the message like pasted ones.
-        .onDrop(of: [.image, .fileURL], isTargeted: $dropping) { providers in takeDrop(providers) }
+        .onDrop(of: [.image, .movie, .fileURL], isTargeted: $dropping) { providers in takeDrop(providers) }
         .overlay {
             if dropping {
                 RoundedRectangle(cornerRadius: 16, style: .continuous)
@@ -243,9 +244,14 @@ private struct ChatContent: View {
                 addImages([r, r])
                 text = "Here's the screenshot, what's wrong with this?"
             }
+            // Testing: `-demoVideo <file>` adds that video, as if picked from the library.
+            let args = ProcessInfo.processInfo.arguments
+            if let i = args.firstIndex(of: "-demoVideo"), i + 1 < args.count, images.isEmpty {
+                await addVideo(URL(fileURLWithPath: args[i + 1]))
+            }
         }
         .onChange(of: app.showTools) { _, _ in chat.rebuild() }
-        .photosPicker(isPresented: $showLibrary, selection: $picks, maxSelectionCount: 6, matching: .images)
+        .photosPicker(isPresented: $showLibrary, selection: $picks, maxSelectionCount: 6, matching: .any(of: [.images, .videos]))
         .fullScreenCover(isPresented: $showCamera) {
             CameraPicker { img in addImages([img]) }.ignoresSafeArea()
         }
@@ -282,14 +288,14 @@ private struct ChatContent: View {
     }
 
     private var canSend: Bool {
-        !(text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && images.isEmpty)
+        preparingVideos == 0 && !(text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && images.isEmpty)
     }
 
     private var composer: some View {
         VStack(spacing: 8) {
             // One box, as in the Claude and ChatGPT apps: photos on top, then the text, then + and Send.
             VStack(alignment: .leading, spacing: 2) {
-                if !images.isEmpty {
+                if !images.isEmpty || preparingVideos > 0 {
                     ScrollView(.horizontal, showsIndicators: false) {
                         HStack(spacing: 10) {
                             ForEach(images) { img in
@@ -297,6 +303,15 @@ private struct ChatContent: View {
                                     .frame(width: 72, height: 72)
                                     .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
                                     .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).stroke(.quaternary))
+                                    .overlay(alignment: .bottomLeading) {
+                                        if img.video != nil {
+                                            Label(Duration.seconds(img.seconds).formatted(.time(pattern: .minuteSecond)), systemImage: "play.fill")
+                                                .font(.caption2.bold()).foregroundStyle(.white)
+                                                .padding(.horizontal, 5).padding(.vertical, 2)
+                                                .background(.black.opacity(0.55), in: Capsule())
+                                                .padding(5)
+                                        }
+                                    }
                                     .overlay(alignment: .topTrailing) {
                                         Button { withAnimation(.snappy) { images.removeAll { $0.id == img.id } } } label: {
                                             Image(systemName: "xmark.circle.fill").font(.system(size: 20)).symbolRenderingMode(.palette)
@@ -307,17 +322,24 @@ private struct ChatContent: View {
                                     }
                                     .transition(.scale.combined(with: .opacity))
                             }
+                            // A video takes a few seconds to shrink and pull stills from.
+                            ForEach(0..<preparingVideos, id: \.self) { _ in
+                                ProgressView()
+                                    .frame(width: 72, height: 72)
+                                    .background(Color(.tertiarySystemFill), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                            }
                         }
                         .padding(.horizontal, 12).padding(.top, 12).padding(.bottom, 2)
                     }
                 }
                 ComposerField(text: $text, placeholder: "Message \(chat.appTitle)", onImages: { imgs in addImages(imgs) },
+                              onVideo: { url in Task { await addVideo(url) } },
                               onSubmit: { if canSend { Task { await send(fork: false) } } })
                     .padding(.horizontal, 14)
-                    .padding(.top, images.isEmpty ? 4 : 0)
+                    .padding(.top, images.isEmpty && preparingVideos == 0 ? 4 : 0)
                 HStack(spacing: 8) {
                     Menu {
-                        Button { showLibrary = true } label: { Label("Photo Library", systemImage: "photo.on.rectangle") }
+                        Button { showLibrary = true } label: { Label("Photos & Videos", systemImage: "photo.on.rectangle") }
                         if UIImagePickerController.isSourceTypeAvailable(.camera) {
                             Button { showCamera = true } label: { Label("Take Photo", systemImage: "camera") }
                         }
@@ -371,7 +393,15 @@ private struct ChatContent: View {
     private func takeDrop(_ providers: [NSItemProvider]) -> Bool {
         var took = false
         for p in providers {
-            if p.canLoadObject(ofClass: UIImage.self) {
+            if let t = movieTypes.first(where: { p.hasItemConformingToTypeIdentifier($0.identifier) }) {
+                took = true
+                _ = p.loadFileRepresentation(forTypeIdentifier: t.identifier) { url, _ in
+                    guard let url else { return }
+                    let copy = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + "." + url.pathExtension)
+                    guard (try? FileManager.default.copyItem(at: url, to: copy)) != nil else { return }
+                    Task { @MainActor in await addVideo(copy) }
+                }
+            } else if p.canLoadObject(ofClass: UIImage.self) {
                 took = true
                 _ = p.loadObject(ofClass: UIImage.self) { obj, _ in
                     if let img = obj as? UIImage { DispatchQueue.main.async { addImages([img]) } }
@@ -379,12 +409,26 @@ private struct ChatContent: View {
             } else if p.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier) {
                 took = true
                 _ = p.loadObject(ofClass: URL.self) { url, _ in
-                    guard let url, let img = UIImage(contentsOfFile: url.path) else { return }
+                    guard let url else { return }
+                    if let u = UTType(filenameExtension: url.pathExtension), movieTypes.contains(where: { u.conforms(to: $0) }) {
+                        Task { @MainActor in await addVideo(url) }
+                        return
+                    }
+                    guard let img = UIImage(contentsOfFile: url.path) else { return }
                     DispatchQueue.main.async { addImages([img]) }
                 }
             }
         }
         return took
+    }
+
+    private func addVideo(_ url: URL) async {
+        guard images.count < 8 else { return }
+        preparingVideos += 1
+        let v = await pendingVideo(from: url)
+        preparingVideos -= 1
+        if let v { withAnimation(.snappy) { images.append(v) } }
+        else { chat.notice = "Couldn't read that video."; chat.noticeCanFork = false }
     }
 
     private func addImages(_ imgs: [UIImage]) {
@@ -423,11 +467,15 @@ private struct ChatContent: View {
     private func loadPicks(_ items: [PhotosPickerItem]) async {
         guard !items.isEmpty else { return }
         var imgs: [UIImage] = []
+        picks = []
+        var movies: [URL] = []
         for item in items {
-            if let data = try? await item.loadTransferable(type: Data.self), let img = UIImage(data: data) { imgs.append(img) }
+            if item.supportedContentTypes.contains(where: { $0.conforms(to: .movie) }) {
+                if let m = try? await item.loadTransferable(type: PickedMovie.self) { movies.append(m.url) }
+            } else if let data = try? await item.loadTransferable(type: Data.self), let img = UIImage(data: data) { imgs.append(img) }
         }
         addImages(imgs)
-        picks = []
+        for m in movies { await addVideo(m) }
     }
 }
 

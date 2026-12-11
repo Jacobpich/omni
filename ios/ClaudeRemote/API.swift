@@ -52,6 +52,20 @@ final class API: @unchecked Sendable {
         try await run(request(path, method: "POST", body: body))
     }
 
+    /// Sends a file (a video) to the Mac as-is; returns where the Mac saved it.
+    func upload(_ file: URL, ext: String) async throws -> String {
+        var r = request("/api/upload?ext=\(ext)", method: "POST")
+        r.setValue("application/octet-stream", forHTTPHeaderField: "content-type")
+        r.timeoutInterval = 600
+        let (data, resp) = try await session.upload(for: r, fromFile: file)
+        let status = (resp as? HTTPURLResponse)?.statusCode ?? 0
+        let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+        guard status == 200, let path = obj?["path"] as? String else {
+            throw APIError(status: status, code: nil, message: obj?["error"] as? String ?? "The Mac didn't take the file (\(status)).")
+        }
+        return path
+    }
+
     private func run<T: Decodable>(_ req: URLRequest) async throws -> T {
         let (data, resp) = try await session.data(for: req)
         let status = (resp as? HTTPURLResponse)?.statusCode ?? 0
