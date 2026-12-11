@@ -22,7 +22,7 @@ test('Claude: allow, always and deny', () => {
   const rule = [{ type: 'addRules', rules: [{ toolName: 'Bash', ruleContent: 'ls' }], behavior: 'allow', destination: 'localSettings' }];
   assert.deepEqual(claudeDecision('Bash', input, { decision: 'allow' }, rule), { behavior: 'allow', updatedInput: input });
   assert.deepEqual(claudeDecision('Bash', input, { decision: 'always' }, rule).updatedPermissions, rule);
-  assert.deepEqual(claudeDecision('Bash', input, { decision: 'deny', message: 'Use ls -la' }), { behavior: 'deny', message: 'Use ls -la' });
+  assert.deepEqual(claudeDecision('Bash', input, { decision: 'deny', message: 'Use ls -la' }), { behavior: 'deny', message: 'The user denied this from their phone and said: Use ls -la' });
   assert.equal(claudeDecision('Bash', input, { decision: 'deny' }).message, 'The user denied this from their phone.');
   assert.deepEqual(claudeDecision('Bash', input, { decision: 'auto' }).updatedPermissions, [{ type: 'setMode', mode: 'auto', destination: 'session' }]);
 });

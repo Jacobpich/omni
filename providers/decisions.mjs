@@ -52,7 +52,10 @@ const DENIED = {
 export function claudeDecision(tool, input, b, suggestions = []) {
   const i = isObj(input) ? input : {};
   if (b.decision === 'deny' || b.decision === 'cancel') {
-    return { behavior: 'deny', message: String(b.message || '').trim() || DENIED[tool] || 'The user denied this from their phone.' };
+    const note = String(b.message || '').trim();
+    // A bare note reads to Claude like a settings rule, so say it came from the user.
+    if (note && !DENIED[tool]) return { behavior: 'deny', message: `The user denied this from their phone and said: ${note}` };
+    return { behavior: 'deny', message: note || DENIED[tool] || 'The user denied this from their phone.' };
   }
   let updatedInput = i;
   if (tool === 'AskUserQuestion' || b.answers) {
