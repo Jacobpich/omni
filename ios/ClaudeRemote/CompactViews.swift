@@ -56,7 +56,8 @@ struct CompactingLabel: View {
 /// summary the chat kept (Claude chats; Codex and Forge keep none).
 struct CompactDivider: View {
     let info: CompactInfo
-    @State private var open = false
+    /// Testing: `-openCompact` opens every divider's summary, to check the layout.
+    @State private var open = ProcessInfo.processInfo.arguments.contains("-openCompact")
     @Environment(\.displayScale) private var scale
 
     private var summary: String? { info.summary.flatMap { $0.isEmpty ? nil : $0 } }
