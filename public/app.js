@@ -37,17 +37,35 @@ const S = {
 
 // ---------- apps (Claude / Codex / Forge) ----------
 const APP_NAMES = { claude: 'Claude', codex: 'Codex', forge: 'Forge' };
+// A Mac can run Claude Code under more than one account (Personal, Work…): each is its own app, "claude"
+// and then "claude-…", and their chat ids start with "claude-…:".
+const isClaude = (a) => a === 'claude' || String(a || '').startsWith('claude-');
+const severalClaudes = () => (S.providers || []).filter((p) => isClaude(p.id)).length > 1;
+/// CSS class for an app's color: the first Claude account is "claude", the others "claude2".
+const appClass = (a) => (isClaude(a) && a !== 'claude' ? 'claude2' : a);
 const FALLBACK_PROVIDERS = [{
   id: 'claude', name: 'Claude', available: true, defaultMode: 'default',
   models: [{ id: '', label: 'Default' }, { id: 'claude-opus-5-5', label: 'Opus 5.5' }, { id: 'claude-sonnet-5-5', label: 'Sonnet 5.5' }, { id: 'claude-haiku-5-5', label: 'Haiku 5.5' }, { id: 'claude-fable-5-2', label: 'Fable 5.2' }],
   modes: [{ id: 'default', label: 'Ask before acting' }, { id: 'acceptEdits', label: 'Auto-accept edits' }, { id: 'plan', label: 'Plan only' }, { id: 'auto', label: 'Auto' }, { id: 'bypassPermissions', label: 'Bypass all (careful)' }],
 }];
-const appOf = (s) => s?.provider || (String(s?.id || '').match(/^(codex|forge):/)?.[1]) || 'claude';
+const appOf = (s) => s?.provider || (String(s?.id || '').match(/^(codex|forge|claude-[\w-]+):/)?.[1]) || 'claude';
 const appName = (s) => APP_NAMES[typeof s === 'string' ? s : appOf(s)] || 'Claude';
-const providerInfo = (id) => (S.providers || FALLBACK_PROVIDERS).find((p) => p.id === id) || (id === 'claude' ? FALLBACK_PROVIDERS[0] : null);
+const providerInfo = (id) => (S.providers || FALLBACK_PROVIDERS).find((p) => p.id === id) || (isClaude(id) ? FALLBACK_PROVIDERS[0] : null);
 const enc = (id) => encodeURIComponent(id);
 async function loadProviders() {
   try { S.providers = (await api('/api/providers')).providers; } catch { if (!S.providers) S.providers = null; }
+  if (S.providers) {
+    for (const p of S.providers) APP_NAMES[p.id] = p.name;
+    // One tab per app the Mac has, in its order (two Claude accounts make two tabs).
+    const tabs = $('#appTabs');
+    const want = ['all', ...S.providers.map((p) => p.id)];
+    if ([...tabs.querySelectorAll('button')].map((b) => b.dataset.p).join() !== want.join()) {
+      tabs.innerHTML = want.map((id) => id === 'all' ? '<button data-p="all">All</button>'
+        : `<button data-p="${esc(id)}"><span class="pdot ${appClass(id)}"></span>${esc(S.providers.find((p) => p.id === id)?.short || APP_NAMES[id])}</button>`).join('');
+      if (!want.includes(S.app)) { S.app = 'all'; localStorage.setItem('cr_app', S.app); }
+      if (typeof renderList === 'function') renderList();
+    }
+  }
   return S.providers || FALLBACK_PROVIDERS;
 }
 
@@ -129,7 +147,7 @@ const statusLabel = (live) => !live ? '' : live.status === 'running' ? 'Working'
 const ownerLabel = (o) => ({ desktop: 'Mac app', cli: 'Terminal', remote: 'Remote', 'codex-app': 'Codex app', 'forge-app': 'Forge', shared: 'Mac' }[o] || '');
 function sourceTag(s) {
   const a = appOf(s);
-  if (a === 'claude') return s.source === 'desktop' ? 'Desktop' : s.source === 'remote' ? 'Remote' : 'CLI';
+  if (isClaude(a)) return s.source === 'desktop' ? 'Desktop' : s.source === 'remote' ? 'Remote' : 'CLI';
   if (a === 'codex') return { app: 'Codex app', cli: 'CLI', exec: 'Exec', remote: 'Remote' }[s.source] || '';
   if (a === 'forge') return { app: 'Forge app', cli: 'CLI', exec: 'Exec', remote: 'Remote' }[s.source] || '';
   return '';
@@ -186,7 +204,7 @@ function renderTabs() {
     if (!n) { n = document.createElement('span'); n.className = 'n'; b.appendChild(n); }
     n.textContent = busy[p] ? String(busy[p]) : '';
     n.title = busy[p] ? `${busy[p]} working or waiting` : '';
-    const off = p !== 'all' && p !== 'claude' && S.providers && !providerInfo(p)?.available;
+    const off = p !== 'all' && !isClaude(p) && S.providers && !providerInfo(p)?.available;
     b.title = off ? `${APP_NAMES[p]} isn't reachable right now` : `${counts[p] || 0} chats`;
     b.style.opacity = off ? '.5' : '';
   });
@@ -220,7 +238,7 @@ function listGroups(list) {
     groups.sort((a, b) => (a.name === other) - (b.name === other) || b.at - a.at);
     return groups;
   };
-  if (S.app === 'claude') {
+  if (isClaude(S.app)) {
     // Chats a chat started sit right under it (in its project), as in the desktop sidebar.
     const ids = new Set(list.map((x) => x.id));
     const kids = new Map();
@@ -246,12 +264,12 @@ function listGroups(list) {
 function rowHTML(s) {
   const st = s.live ? s.live.status : 'none';
   const a = appOf(s), src = sourceTag(s), own = s.live ? ownerLabel(s.live.owner) : '';
-  const where = S.app === 'claude' || S.app === 'codex' || S.app === 'forge' ? '' : esc(shortPath(s.cwd));
+  const where = isClaude(S.app) || S.app === 'codex' || S.app === 'forge' ? '' : esc(shortPath(s.cwd));
   return `<li data-id="${esc(s.id)}" class="${S.current?.id === s.id ? 'sel' : ''}"${s.depth ? ` style="padding-left:${10 + 18 * s.depth}px"` : ''}>
       <div class="s-title">${s.depth ? '<span class="nest">↳</span>' : ''}<span class="dot ${st}"></span><span>${esc(s.title)}</span></div>
       <div class="s-time">${ago(s.lastActivity)}</div>
-      <div class="s-sub">${S.app === 'all' ? `<span class="ptag ${a}">${appName(a)}</span>` : ''}${src ? `<span class="tag">${src}</span>` : ''}
-        ${s.live ? `<span>${statusLabel(s.live)}${own ? ' · ' + own : ''}</span>${where || (a !== 'claude' && s.model) ? ' ·' : ''}` : ''}${where ? `<span>${where}</span>` : ''}${a !== 'claude' && s.model ? `${where ? ' · ' : ''}<span>${esc(s.model)}</span>` : ''}</div>
+      <div class="s-sub">${S.app === 'all' ? `<span class="ptag ${appClass(a)}">${appName(a)}</span>` : ''}${src ? `<span class="tag">${src}</span>` : ''}
+        ${s.live ? `<span>${statusLabel(s.live)}${own ? ' · ' + own : ''}</span>${where || (!isClaude(a) && s.model) ? ' ·' : ''}` : ''}${where ? `<span>${where}</span>` : ''}${!isClaude(a) && s.model ? `${where ? ' · ' : ''}<span>${esc(s.model)}</span>` : ''}</div>
     </li>`;
 }
 function renderList() {
@@ -346,7 +364,7 @@ function renderChatHeader() {
   const st = currentState();
   const bits = [];
   const a = appOf(s);
-  if (a !== 'claude') bits.push(`<span class="ptag ${a}">${appName(a)}</span>`);
+  if (!isClaude(a) || severalClaudes()) bits.push(`<span class="ptag ${appClass(a)}">${appName(a)}</span>`);
   if (st) bits.push(`<span class="dot ${st.status}"></span>${statusLabel(st)}${st.owner !== 'remote' && ownerLabel(st.owner) ? ' in ' + ownerLabel(st.owner) : ''}`);
   bits.push(esc(shortPath(s.cwd)));
   if (S.runner?.model || s.model) bits.push(esc(S.runner?.model || s.model));
@@ -535,7 +553,7 @@ function renderApprovals() {
 }
 function approvalHTML(a) {
   if (a.tool === 'AskUserQuestion' && Array.isArray(a.input?.questions)) {
-    return `<div class="approval" data-id="${a.id}"><h4>${a.title && appOf({ id: a.sessionId }) !== 'claude' ? esc(a.title) : `${appName({ id: a.sessionId })} has a question`}</h4>
+    return `<div class="approval" data-id="${a.id}"><h4>${a.title && !isClaude(appOf({ id: a.sessionId })) ? esc(a.title) : `${appName({ id: a.sessionId })} has a question`}</h4>
       ${a.input.questions.map((q, qi) => `<div class="q" data-q="${qi}" data-multi="${q.multiSelect ? 1 : 0}">
         <div class="qh">${esc(q.question)}</div>
         <div class="opts">${(q.options || []).map((o) => `<button type="button" data-label="${esc(o.label)}">${esc(o.label)}<small>${esc(o.description || '')}</small></button>`).join('')}</div>
@@ -653,7 +671,7 @@ $('#modeSel').onchange = async (e) => {
     await api(`/api/sessions/${enc(S.current.id)}/mode`, { body: { permissionMode: mode } }).catch(() => {});
 };
 $('#renameBtn').onclick = async () => {
-  const t = prompt(appOf(S.current) === 'claude' ? 'Rename chat (shown in Omni):' : `Rename chat (also renames it in ${appName(S.current)}):`, S.current.title);
+  const t = prompt(isClaude(appOf(S.current)) ? 'Rename chat (shown in Omni):' : `Rename chat (also renames it in ${appName(S.current)}):`, S.current.title);
   if (!t) return;
   await api(`/api/sessions/${enc(S.current.id)}/rename`, { body: { title: t } });
   S.current.title = t; renderChatHeader(); loadSessions(true);
@@ -702,7 +720,7 @@ $('#newBtn').onclick = async () => {
   let chosen = f.folders[0] || f.home;
   let app = S.app !== 'all' && provs.some((p) => p.id === S.app && p.available) ? S.app : 'claude';
   openSheet(`<h3>New chat</h3>
-    <div class="app-pick" id="nApp">${provs.map((p) => `<button type="button" data-p="${p.id}" ${p.available ? '' : `disabled title="${esc(p.error || 'Not available')}"`}><span class="pdot ${p.id}"></span>${esc(p.name)}</button>`).join('')}</div>
+    <div class="app-pick" id="nApp">${provs.map((p) => `<button type="button" data-p="${p.id}" ${p.available ? '' : `disabled title="${esc(p.error || 'Not available')}"`}><span class="pdot ${appClass(p.id)}"></span>${esc(p.short || p.name)}</button>`).join('')}</div>
     <label>Folder<input id="nFolder" value="${esc(chosen)}" autocapitalize="off" spellcheck="false"></label>
     <div class="folder-list" id="nFolders"></div>
     <div class="row">

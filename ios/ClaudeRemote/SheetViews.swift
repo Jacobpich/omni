@@ -22,8 +22,8 @@ struct NewChatView: View {
             Form {
                 Section {
                     Picker("App", selection: $appId) {
-                        ForEach(appIds, id: \.self) { id in
-                            Text(appName(id)).tag(id)
+                        ForEach(app.appIds, id: \.self) { id in
+                            Text(appShortName(id)).tag(id)
                         }
                     }
                     .pickerStyle(.segmented)

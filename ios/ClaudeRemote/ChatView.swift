@@ -207,7 +207,7 @@ private struct ChatContent: View {
                     }
                     Button("Rename", systemImage: "pencil") { newTitle = title; renaming = true }
                     Button("Copy chat ID", systemImage: "doc.on.doc") {
-                        UIPasteboard.general.string = chat.id.replacingOccurrences(of: #"^(codex|forge):"#, with: "", options: .regularExpression)
+                        UIPasteboard.general.string = chat.id.replacingOccurrences(of: #"^(codex|forge|claude-[\w-]+):"#, with: "", options: .regularExpression)
                     }
                     if chat.appId == "claude" {
                         Button("Show on Mac", systemImage: "desktopcomputer.and.arrow.down") {
@@ -276,7 +276,7 @@ private struct ChatContent: View {
 
     private var subtitle: String {
         var bits: [String] = []
-        if chat.appId != "claude" { bits.append(chat.appTitle) }
+        if chat.appId != "claude" || AppCatalog.severalClaudes { bits.append(chat.appTitle) }
         if let st = chat.runnerState { bits.append(st == "needs_you" ? "Needs you" : st == "idle" ? "Ready" : "Working") }
         else if let live = chat.live {
             let o = ownerLabel(live.owner)

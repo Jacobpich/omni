@@ -1,4 +1,5 @@
 import Foundation
+import Observation
 
 // MARK: - Loose JSON (tool inputs can be anything)
 
@@ -196,6 +197,10 @@ struct ProviderInfo: Codable, Identifiable, Hashable {
     var defaultMode: String?
     var defaultModel: String?
     var projects: [ProjectInfo]?
+    /// "claude" for every Claude account (a Mac can have several, e.g. Personal and Work).
+    var kind: String?
+    /// A short name for tight spots, e.g. "Work".
+    var short: String?
 }
 struct ProjectInfo: Codable, Hashable { var label: String; var path: String? }
 struct ProvidersResponse: Codable { var providers: [ProviderInfo] }
@@ -235,27 +240,61 @@ let claudeFallback = ProviderInfo(
     modes: PermissionMode.allCases.map { Choice(id: $0.rawValue, label: $0.label) },
     defaultMode: "default", defaultModel: nil, projects: nil)
 
-/// Chat ids from the other apps carry a prefix: "codex:<id>", "forge:<id>".
+/// The apps the Mac offers, in its order, from /api/providers. A Mac can run Claude Code under more than one
+/// account (say Personal and Work): each is its own app, "claude" and then "claude-…". Until the Mac answers
+/// (or with an older Mac), the usual three. Observable, so icons and names redraw when the list arrives.
+@Observable final class AppCatalog {
+    static let shared = AppCatalog()
+    var ids = ["claude", "codex", "forge"]
+    var names: [String: String] = [:]
+    var shorts: [String: String] = [:]
+
+    static func update(_ providers: [ProviderInfo]) {
+        guard !providers.isEmpty else { return }
+        let c = shared
+        let ids = providers.map(\.id)
+        let names = Dictionary(providers.map { ($0.id, $0.name) }, uniquingKeysWith: { a, _ in a })
+        let shorts = Dictionary(providers.compactMap { p in p.short.map { (p.id, $0) } }, uniquingKeysWith: { a, _ in a })
+        if c.ids != ids { c.ids = ids }
+        if c.names != names { c.names = names }
+        if c.shorts != shorts { c.shorts = shorts }
+    }
+    static var ids: [String] { shared.ids }
+    /// More than one Claude account on this Mac.
+    static var severalClaudes: Bool { shared.ids.filter(isClaudeApp).count > 1 }
+}
+
+var appIds: [String] { AppCatalog.ids }
+
+/// Any Claude account ("claude", "claude-work"…).
+func isClaudeApp(_ app: String) -> Bool { app == "claude" || app.hasPrefix("claude-") }
+
+/// Chat ids from the other apps carry a prefix: "codex:<id>", "forge:<id>", "claude-work:<id>".
+/// The first Claude account's chats have none.
 func appForId(_ id: String) -> String {
-    if id.hasPrefix("codex:") { return "codex" }
-    if id.hasPrefix("forge:") { return "forge" }
+    if let i = id.firstIndex(of: ":") {
+        let p = String(id[..<i])
+        if p == "codex" || p == "forge" || p.hasPrefix("claude-") { return p }
+    }
     return "claude"
 }
 
 func appName(_ app: String) -> String {
+    if let n = AppCatalog.shared.names[app] { return n }
     switch app {
-    case "codex": "Codex"
-    case "forge": "Forge"
-    default: "Claude"
+    case "codex": return "Codex"
+    case "forge": return "Forge"
+    default: return "Claude"
     }
 }
 
-let appIds = ["claude", "codex", "forge"]
+/// The app's short name ("Work"), or its name.
+func appShortName(_ app: String) -> String { AppCatalog.shared.shorts[app] ?? appName(app) }
 
 /// Where a chat was started, as a short tag.
 func sourceTag(_ s: ChatSummary) -> String? {
     switch s.app {
-    case "claude": return s.source == "desktop" ? "Desktop" : s.source == "remote" ? "Remote" : "CLI"
+    case let a where isClaudeApp(a): return s.source == "desktop" ? "Desktop" : s.source == "remote" ? "Remote" : "CLI"
     case "codex", "forge":
         switch s.source {
         case "app": return s.app == "forge" ? "Forge app" : "Codex app"

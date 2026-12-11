@@ -11,7 +11,8 @@ import os from 'node:os';
 import crypto from 'node:crypto';
 import { spawn, execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { query, listSessions, getSessionMessages } from '@anthropic-ai/claude-agent-sdk';
+import { Worker } from 'node:worker_threads';
+import { query } from '@anthropic-ai/claude-agent-sdk';
 import QRCode from 'qrcode';
 import { CodexProvider, FLAVORS } from './providers/codex.mjs';
 import { HttpError, withTimeout, pruneUploads, UPLOAD_DIR } from './providers/common.mjs';
@@ -21,6 +22,7 @@ import { Push, ChatWatcher } from './providers/push.mjs';
 import { PermissionHook } from './providers/permhook.mjs';
 import { Usage } from './providers/usage.mjs';
 import { Accounts } from './providers/accounts.mjs';
+import { setClaudeProjectDirs } from './providers/links.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const HOME = os.homedir();
@@ -30,9 +32,6 @@ const DATA_DIR = process.env.OMNI_DATA_DIR || path.join(HOME, '.claude-remote');
 const EDITION = process.env.OMNI_EDITION || 'personal';
 const CONFIG_FILE = path.join(DATA_DIR, 'config.json');
 const STATE_FILE = path.join(DATA_DIR, 'sessions.json');
-const CLAUDE_DIR = path.join(HOME, '.claude');
-const LIVE_DIR = path.join(CLAUDE_DIR, 'sessions');
-const DESKTOP_DIR = path.join(HOME, 'Library/Application Support/Claude/claude-code-sessions');
 // Which Claude Code to drive: OMNI_CLAUDE_BIN, else the copy that ships with the SDK (hand-run server),
 // else the one installed on this Mac (Omni Connect, which doesn't bundle Claude Code).
 // Claude Code binary. Looked up again whenever the one in use disappears (the Claude app updates its copy).
@@ -84,6 +83,78 @@ saveJSON(CONFIG_FILE, config);
 const OWNER = EDITION !== 'connect' && config.ownerFeatures !== false;
 const accounts = new Accounts({ config, save: () => saveJSON(CONFIG_FILE, config) });
 if (process.env.CR_PORT) config.port = Number(process.env.CR_PORT); // test instances
+
+// ---------- Claude accounts ----------
+// A Mac can run Claude Code under more than one account, each with its own folder (CLAUDE_CONFIG_DIR):
+// say Personal and Work. Each account is its own app in Omni, with its own tab, chats, sign-in and usage.
+// Set them in config.json:
+//   "claudeAccounts": [
+//     { "name": "Claude Personal", "short": "Personal", "dir": "~/…/Personal/cli-data", "appDir": "~/…/Personal/desktop-data" },
+//     { "id": "claude-work", "name": "Claude Work", "short": "Work", "dir": "~/…/Work/cli-data", "appDir": "~/…/Work/desktop-data" } ]
+// `dir` is the account's Claude Code folder, written exactly as its CLAUDE_CONFIG_DIR (Claude Code keys its
+// sign-in to that exact path). `appDir` is the Claude desktop app's data folder for that account, if it has one.
+// The first account is "claude" and keeps plain chat ids; the others are "claude-…" and their chat ids
+// start with "<id>:". With no list, there is one account: CLAUDE_CONFIG_DIR, else ~/.claude.
+const expandHome = (p) => (typeof p === 'string' && p.startsWith('~/') ? path.join(HOME, p.slice(2)) : p);
+const CLAUDE_ACCOUNTS = (() => {
+  const given = Array.isArray(config.claudeAccounts) ? config.claudeAccounts.filter((a) => a && a.dir) : [];
+  const list = given.length ? given : [{ name: 'Claude', dir: process.env.CLAUDE_CONFIG_DIR || null }];
+  const out = [];
+  for (const [i, a] of list.entries()) {
+    let id = i === 0 ? 'claude' : String(a.id || a.short || a.name || '').toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '');
+    if (i > 0 && !id.startsWith('claude-')) id = 'claude-' + (id.replace(/^claude/, '') || i + 1);
+    if (out.some((x) => x.id === id)) id += '-' + (i + 1);
+    const custom = !!a.dir;
+    const dir = custom ? expandHome(String(a.dir)) : path.join(HOME, '.claude');
+    const appDir = a.appDir ? expandHome(String(a.appDir)) : (i === 0 ? path.join(HOME, 'Library/Application Support/Claude') : null);
+    out.push({
+      id, prefix: i === 0 ? '' : id + ':', name: String(a.name || (i === 0 ? 'Claude' : id)), short: a.short ? String(a.short) : null,
+      dir, custom, ownApp: !!a.appDir, liveDir: path.join(dir, 'sessions'), projectsDir: path.join(dir, 'projects'),
+      desktopDir: appDir ? path.join(appDir, 'claude-code-sessions') : null,
+      env: custom ? { CLAUDE_CONFIG_DIR: dir } : {},
+    });
+  }
+  return out;
+})();
+const CLAUDE_BY_ID = new Map(CLAUDE_ACCOUNTS.map((a) => [a.id, a]));
+const isClaudeApp = (pid) => CLAUDE_BY_ID.has(pid);
+/// The account a Claude chat id belongs to ("claude-work:<uuid>" → Work; a plain uuid → the first account).
+function accountOf(id) {
+  const i = String(id).indexOf(':');
+  return i < 0 ? CLAUDE_ACCOUNTS[0] : CLAUDE_BY_ID.get(String(id).slice(0, i)) || null;
+}
+/// The id Claude Code itself uses for a chat (no account prefix).
+const rawId = (id) => { const i = String(id).indexOf(':'); return i < 0 ? String(id) : String(id).slice(i + 1); };
+/// Environment for a Claude Code run in this account: this Mac's own login for that account.
+function claudeEnv(acct) {
+  const env = childEnv();
+  if (acct.custom) env.CLAUDE_CONFIG_DIR = acct.dir; else delete env.CLAUDE_CONFIG_DIR;
+  return env;
+}
+/// Display name of any app (Claude accounts, Codex, Forge).
+function appLabel(pid) {
+  if (CLAUDE_BY_ID.has(pid)) return CLAUDE_BY_ID.get(pid).name;
+  return pid === 'codex' ? 'Codex' : pid === 'forge' ? 'Forge' : 'Claude';
+}
+// Claude Code reads its folder from CLAUDE_CONFIG_DIR, so each account's chat list is read in a worker
+// thread with that account's environment.
+const listWorkers = new Map();
+function listClaudeSessions(acct, opts) {
+  let w = listWorkers.get(acct.id);
+  if (!w) {
+    const env = { ...process.env };
+    if (acct.custom) env.CLAUDE_CONFIG_DIR = acct.dir; else delete env.CLAUDE_CONFIG_DIR;
+    const worker = new Worker(new URL('./providers/claude-list.mjs', import.meta.url), { env });
+    worker.unref();
+    w = { worker, seq: 0, waiting: new Map() };
+    worker.on('message', ({ seq, list, error }) => { const r = w.waiting.get(seq); w.waiting.delete(seq); r?.(error ? [] : list); });
+    worker.on('error', (e) => { console.log(`chat list (${acct.name}): ${e.message}`); listWorkers.delete(acct.id); for (const r of w.waiting.values()) r([]); });
+    listWorkers.set(acct.id, w);
+  }
+  const seq = ++w.seq;
+  return withTimeout(new Promise((r) => { w.waiting.set(seq, r); w.worker.postMessage({ seq, opts }); }), 15000, []);
+}
+setClaudeProjectDirs(CLAUDE_ACCOUNTS.map((a) => ({ prefix: a.prefix, dir: a.projectsDir })));
 const remoteState = loadJSON(STATE_FILE, { sessions: {} });
 const saveState = () => saveJSON(STATE_FILE, remoteState);
 // The HTTPS address the phone reaches this server at through `tailscale serve` (iPhone installs need HTTPS).
@@ -113,10 +184,10 @@ function rememberMode(id, mode) {
 }
 // App Store Connect API key IDs look like push keys but can't push; listed here so they're never adopted.
 const ascKeyId = config.ascKeyId || null;
-const usage = new Usage({ claudeBin: () => cliBin() });
+const usage = new Usage({ claudeBin: () => cliBin(), claudeAccounts: CLAUDE_ACCOUNTS.map((a) => ({ id: a.id, custom: a.custom, dir: a.dir })) });
 const push = new Push({ dataDir: DATA_DIR, skipKeyIds: [ascKeyId], teamId: config.push?.teamId, topic: config.push?.topic });
 // Omni Connect answers the hook first; the personal server is the fallback.
-const permHook = new PermissionHook({ port: config.port, rank: EDITION === 'connect' ? 1 : 2 });
+const permHook = new PermissionHook({ port: config.port, rank: EDITION === 'connect' ? 1 : 2, settingsFiles: CLAUDE_ACCOUNTS.map((a) => path.join(a.dir, 'settings.json')) });
 permHook.start();
 
 // Child processes must use this Mac's own Claude Code login, not the desktop app's private proxy.
@@ -143,45 +214,58 @@ setInterval(() => { for (const c of clients) c.res.write(': ping\n\n'); }, 20000
 // ---------- session index ----------
 function pidAlive(pid) { try { process.kill(pid, 0); return true; } catch (e) { return e.code === 'EPERM'; } }
 
+/// Claude Code processes running on this Mac, by chat id (with its account prefix), across every account.
 function liveProcesses() {
   const out = new Map();
-  let files = [];
-  try { files = fs.readdirSync(LIVE_DIR).filter(f => /^\d+\.json$/.test(f)); } catch {}
-  for (const f of files) {
-    const rec = loadJSON(path.join(LIVE_DIR, f), null);
-    if (!rec?.sessionId || !rec.pid || !pidAlive(rec.pid)) continue;
-    if (String(rec.entrypoint || '').startsWith('sdk')) continue;
-    const prev = out.get(rec.sessionId);
-    if (prev && prev.updatedAt > (rec.updatedAt || 0)) continue;
-    out.set(rec.sessionId, { pid: rec.pid, status: rec.status || 'idle', waitingFor: rec.waitingFor || null, since: rec.statusUpdatedAt || 0, entrypoint: rec.entrypoint || '', updatedAt: rec.updatedAt || 0, name: rec.name });
+  for (const acct of CLAUDE_ACCOUNTS) {
+    let files = [];
+    try { files = fs.readdirSync(acct.liveDir).filter(f => /^\d+\.json$/.test(f)); } catch {}
+    for (const f of files) {
+      const rec = loadJSON(path.join(acct.liveDir, f), null);
+      if (!rec?.sessionId || !rec.pid || !pidAlive(rec.pid)) continue;
+      if (String(rec.entrypoint || '').startsWith('sdk')) continue;
+      const id = acct.prefix + rec.sessionId;
+      const prev = out.get(id);
+      if (prev && prev.updatedAt > (rec.updatedAt || 0)) continue;
+      out.set(id, { pid: rec.pid, status: rec.status || 'idle', waitingFor: rec.waitingFor || null, since: rec.statusUpdatedAt || 0, entrypoint: rec.entrypoint || '', updatedAt: rec.updatedAt || 0, name: rec.name });
+    }
   }
   return out;
 }
 
-function desktopRecords() {
-  const out = new Map();
-  let accounts = [];
-  try { accounts = fs.readdirSync(DESKTOP_DIR); } catch { return out; }
-  for (const a of accounts) {
-    let orgs = [];
-    try { orgs = fs.readdirSync(path.join(DESKTOP_DIR, a)); } catch { continue; }
-    for (const o of orgs) {
-      const dir = path.join(DESKTOP_DIR, a, o);
-      let files = [];
-      try { files = fs.readdirSync(dir).filter(f => f.startsWith('local_') && f.endsWith('.json')); } catch { continue; }
-      for (const f of files) {
-        const r = loadJSON(path.join(dir, f), null);
-        if (!r?.cliSessionId) continue;
-        out.set(r.cliSessionId, {
-          title: r.title, cwd: r.cwd, archived: !!r.isArchived, model: r.model, effort: r.effort,
-          permissionMode: r.permissionMode, lastActivity: r.lastActivityAt || r.createdAt, createdAt: r.createdAt,
-          desktopId: r.sessionId, spawnedFrom: r.spawnedFrom?.sessionId || null,
-          // What the desktop app's sidebar shows: a one-line summary of the last turn, and when the chat was last looked at.
-          preview: r.postTurnSummary?.status_detail || null, outcome: r.postTurnSummary?.status_category || null,
-          needsAction: r.postTurnSummary?.needs_action || null, seenAt: r.lastFocusedAt || null, turnEndAt: r.lastTurnEdgeAt || null,
-        });
+/// Every Claude desktop app chat record file, with the account it belongs to.
+function* desktopFiles() {
+  for (const acct of CLAUDE_ACCOUNTS) {
+    if (!acct.desktopDir) continue;
+    let users = [];
+    try { users = fs.readdirSync(acct.desktopDir); } catch { continue; }
+    for (const u of users) {
+      let orgs = [];
+      try { orgs = fs.readdirSync(path.join(acct.desktopDir, u)); } catch { continue; }
+      for (const o of orgs) {
+        const dir = path.join(acct.desktopDir, u, o);
+        let files = [];
+        try { files = fs.readdirSync(dir).filter(f => f.startsWith('local_') && f.endsWith('.json')); } catch { continue; }
+        for (const f of files) yield { acct, file: path.join(dir, f) };
       }
     }
+  }
+}
+
+/// The desktop app's chats, by chat id (with its account prefix).
+function desktopRecords() {
+  const out = new Map();
+  for (const { acct, file } of desktopFiles()) {
+    const r = loadJSON(file, null);
+    if (!r?.cliSessionId) continue;
+    out.set(acct.prefix + r.cliSessionId, {
+      title: r.title, cwd: r.cwd, archived: !!r.isArchived, model: r.model, effort: r.effort,
+      permissionMode: r.permissionMode, lastActivity: r.lastActivityAt || r.createdAt, createdAt: r.createdAt,
+      desktopId: acct.prefix + r.sessionId, spawnedFrom: r.spawnedFrom?.sessionId ? acct.prefix + r.spawnedFrom.sessionId : null,
+      // What the desktop app's sidebar shows: a one-line summary of the last turn, and when the chat was last looked at.
+      preview: r.postTurnSummary?.status_detail || null, outcome: r.postTurnSummary?.status_category || null,
+      needsAction: r.postTurnSummary?.needs_action || null, seenAt: r.lastFocusedAt || null, turnEndAt: r.lastTurnEdgeAt || null,
+    });
   }
   return out;
 }
@@ -209,11 +293,13 @@ async function sessionIndex(force = false) {
   try { return await indexBuilding; } finally { indexBuilding = null; }
 }
 async function claudeIndex() {
-  const [sdkList, desk, live] = [await listSessions({ includeProgrammatic: true }).catch(() => []), desktopRecords(), liveProcesses()];
+  const lists = await Promise.all(CLAUDE_ACCOUNTS.map((a) => listClaudeSessions(a, { includeProgrammatic: true })
+    .then((l) => (Array.isArray(l) ? l : []).map((s) => ({ ...s, id: a.prefix + s.sessionId })))));
+  const [desk, live] = [desktopRecords(), liveProcesses()];
   const byId = new Map();
-  for (const s of sdkList) {
-    byId.set(s.sessionId, {
-      id: s.sessionId, title: s.customTitle || s.summary || s.firstPrompt || 'Untitled', cwd: s.cwd,
+  for (const s of lists.flat()) {
+    byId.set(s.id, {
+      id: s.id, title: s.customTitle || s.summary || s.firstPrompt || 'Untitled', cwd: s.cwd,
       lastActivity: s.lastModified, createdAt: s.createdAt, archived: !!s.archived, source: 'cli', branch: s.gitBranch,
     });
   }
@@ -231,6 +317,7 @@ async function claudeIndex() {
     if (parent && parent !== id && byId.has(id)) byId.get(id).parentId = parent;
   }
   for (const [id, r] of Object.entries(remoteState.sessions)) {
+    if (!accountOf(id)) continue;   // an account no longer in config.json
     const base = byId.get(id) || { id, cwd: r.cwd, lastActivity: r.createdAt, createdAt: r.createdAt };
     byId.set(id, { ...base, title: r.title || base.title, source: base.source === 'desktop' ? 'desktop' : 'remote', model: base.model || r.model });
   }
@@ -246,7 +333,9 @@ async function claudeIndex() {
     if ((runner?.pending.size || pendingApprovals(s.id)) && s.live) s.live.status = 'needs_you';
     s.permissionMode = (runner && !runner.closed && runner.permissionMode) || chatModes()[s.id] || s.permissionMode || null;
     if (s.title) s.title = String(s.title).replace(/\s+/g, ' ').slice(0, 140);
-    s.provider = 'claude';
+    const acct = accountOf(s.id) || CLAUDE_ACCOUNTS[0];
+    s.provider = acct.id;
+    if (CLAUDE_ACCOUNTS.length > 1) s.providerName = acct.name;
     s.project = s.cwd ? path.basename(s.cwd) || s.cwd : null;
     list.push(s);
   }
@@ -374,10 +463,12 @@ async function readTranscript(id) { return readTranscriptSync(id); }
 // Watch a session's JSONL for changes while someone is viewing it.
 const watchers = new Map(); // id -> {count, timer, mtime, len}
 function transcriptFile(id) {
-  const proj = path.join(CLAUDE_DIR, 'projects');
+  const acct = accountOf(id);
+  if (!acct) return null;
+  const proj = acct.projectsDir, raw = rawId(id);
   try {
     for (const d of fs.readdirSync(proj)) {
-      const f = path.join(proj, d, id + '.jsonl');
+      const f = path.join(proj, d, raw + '.jsonl');
       if (fs.existsSync(f)) return f;
     }
   } catch {}
@@ -435,11 +526,11 @@ function addApproval(payload, answer) {
 async function pushApproval(a) {
   if (!push.canReach) return;
   const chat = (await sessionIndex().catch(() => [])).find((x) => x.id === a.sessionId);
-  const app = a.provider === 'codex' ? 'Codex' : a.provider === 'forge' ? 'Forge' : 'Claude';
+  const app = appLabel(a.provider);
   const question = a.tool === 'AskUserQuestion', plan = a.tool === 'ExitPlanMode';
   if (!approvals.has(a.id)) return;   // answered while we looked the chat up
   await push.notify({
-    title: chat?.title || (a.fromMac ? 'Claude on your Mac' : 'A chat'),
+    title: chat?.title || (a.fromMac ? `${app} on your Mac` : 'A chat'),
     subtitle: question ? `${app} has a question` : plan ? `${app} has a plan for your OK` : a.title || `${app} wants to use ${a.tool}`,
     body: question ? String(a.input?.questions?.[0]?.question || 'Tap to answer.') : plan ? 'Tap to read it.' : clip(String(a.summary || ''), 300) || 'Long-press to approve or deny.',
     chatId: a.sessionId, kind: 'needs', approval: { id: a.id, buttons: !question && !plan },
@@ -476,10 +567,10 @@ const PROVIDERS = {
   forge: config.forge === false ? null : new CodexProvider(providerCtx, FLAVORS.forge),
 };
 const PROVIDER_LIST = Object.values(PROVIDERS).filter(Boolean);
-/** 'codex:<id>' -> { p: provider, raw: '<id>' }; Claude chats have no prefix. */
+/** 'codex:<id>' -> { p: provider, raw: '<id>' }; null for Claude chats (no prefix, or a Claude account's). */
 function route(id) {
   const i = id.indexOf(':');
-  if (i < 0) return null;
+  if (i < 0 || isClaudeApp(id.slice(0, i))) return null;
   const p = PROVIDERS[id.slice(0, i)];
   return p ? { p, raw: id.slice(i + 1) } : undefined;
 }
@@ -491,8 +582,11 @@ function scheduleSessionsEvent() {
 setInterval(pruneUploads, 6 * 3600e3);
 
 class Runner {
+  /// `id` and `resume` are Omni chat ids (with the account prefix); Claude Code gets the plain ones.
   constructor({ id, cwd, model, permissionMode, effort, resume, fork }) {
     this.id = id;
+    this.acct = accountOf(id) || CLAUDE_ACCOUNTS[0];
+    this.raw = rawId(id);
     this.cwd = cwd;
     this.state = 'starting';
     this.queue = [];
@@ -513,12 +607,12 @@ class Runner {
       systemPrompt: { type: 'preset', preset: 'claude_code' },
       settingSources: ['user', 'project', 'local'],
       pathToClaudeCodeExecutable: cliBin(),
-      env: childEnv(),
+      env: claudeEnv(this.acct),
       canUseTool: (tool, input, o) => this.askPermission(tool, input, o),
       stderr: (d) => { this.stderrTail = (this.stderrTail || '') .slice(-4000) + d; },
     };
-    if (resume) { opts.resume = resume; if (fork) { opts.forkSession = true; opts.sessionId = id; } }
-    else opts.sessionId = id;
+    if (resume) { opts.resume = rawId(resume); if (fork) { opts.forkSession = true; opts.sessionId = this.raw; } }
+    else opts.sessionId = this.raw;
     this.q = query({ prompt: this.input(), options: opts });
     this.loop();
     this.idleTimer = setInterval(() => {
@@ -536,7 +630,7 @@ class Runner {
     const content = [];
     for (const img of images) content.push({ type: 'image', source: { type: 'base64', media_type: img.type, data: img.data } });
     if (text) content.push({ type: 'text', text });
-    this.queue.push({ type: 'user', message: { role: 'user', content }, parent_tool_use_id: null, session_id: this.id });
+    this.queue.push({ type: 'user', message: { role: 'user', content }, parent_tool_use_id: null, session_id: this.raw });
     this.lastActive = Date.now();
     this.setState('running');
     this.wake?.();
@@ -590,7 +684,7 @@ class Runner {
   askPermission(tool, input, o) {
     return new Promise((resolve) => {
       const payload = {
-        sessionId: this.id, provider: 'claude', tool, input, title: o.title || null, blockedPath: o.blockedPath || null,
+        sessionId: this.id, provider: this.acct.id, tool, input, title: o.title || null, blockedPath: o.blockedPath || null,
         canAlways: !!(o.suggestions && o.suggestions.length), summary: clip(approvalSummary(tool, input), 4000),
       };
       let id = null;
@@ -680,7 +774,10 @@ const AWAY_AFTER = 45;   // seconds without keyboard or mouse before prompts go 
 /// A permission prompt from a Claude app or Terminal chat (the hook). Held for the phone while nobody is at the
 /// Mac; 204 = let the Mac show its own dialog, 202 = not this server (no phone to send it to).
 async function holdPermission(req, res, b) {
-  const sid = String(b.session_id || ''), tool = String(b.tool_name || '');
+  // The hook names the chat by Claude Code's own id; its transcript's folder says which account it's in.
+  const tp = String(b.transcript_path || '');
+  const acct = CLAUDE_ACCOUNTS.find((a) => tp.startsWith(a.projectsDir + path.sep)) || CLAUDE_ACCOUNTS[0];
+  const sid = b.session_id ? acct.prefix + String(b.session_id) : '', tool = String(b.tool_name || '');
   if (!push.canReach) { res.writeHead(202); return res.end(); }
   const mine = runners.get(sid);
   const pass = () => { if (!res.writableEnded) { res.writeHead(204); res.end(); } };
@@ -695,7 +792,7 @@ async function holdPermission(req, res, b) {
     if (!out) return pass();
     send(res, 200, { hookSpecificOutput: { hookEventName: 'PermissionRequest', decision: out } });
   };
-  id = addApproval({ sessionId: sid, provider: 'claude', tool, input, title: null, fromMac: true, canAlways: suggestions.length > 0,
+  id = addApproval({ sessionId: sid, provider: acct.id, tool, input, title: null, fromMac: true, canAlways: suggestions.length > 0,
     summary: clip(approvalSummary(tool, input), 4000) }, async (a) => {
     if (a.decision === 'deny') return end({ behavior: 'deny', message: a.message || 'The user denied this from their phone.' });
     end({ behavior: 'allow', ...(a.decision === 'always' && suggestions.length ? { updatedPermissions: suggestions } : {}),
@@ -722,33 +819,27 @@ function applyTitlesToDesktop() {
   const want = Object.entries(remoteState.sessions || {}).filter(([, v]) => v.renamedAt && v.title && !(v.macTitleAt >= v.renamedAt));
   if (!want.length) return 0;
   const byId = new Map(want);
-  let accounts = [];
-  try { accounts = fs.readdirSync(DESKTOP_DIR); } catch { return 0; }
-  for (const a of accounts) {
-    let orgs = []; try { orgs = fs.readdirSync(path.join(DESKTOP_DIR, a)); } catch { continue; }
-    for (const o of orgs) {
-      const dir = path.join(DESKTOP_DIR, a, o);
-      let files = []; try { files = fs.readdirSync(dir).filter(f => f.startsWith('local_') && f.endsWith('.json')); } catch { continue; }
-      for (const f of files) {
-        const file = path.join(dir, f);
-        const r = loadJSON(file, null);
-        const v = r?.cliSessionId && byId.get(r.cliSessionId);
-        if (!v) continue;
-        if (r.title !== v.title) {
-          r.title = v.title; r.titleSource = 'user';
-          const tmp = file + '.omni-tmp';
-          fs.writeFileSync(tmp, JSON.stringify(r), { mode: 0o600 }); fs.renameSync(tmp, file);
-          n++;
-        }
-        v.macTitleAt = Date.now();
-      }
+  for (const { acct, file } of desktopFiles()) {
+    const r = loadJSON(file, null);
+    const v = r?.cliSessionId && byId.get(acct.prefix + r.cliSessionId);
+    if (!v) continue;
+    if (r.title !== v.title) {
+      r.title = v.title; r.titleSource = 'user';
+      const tmp = file + '.omni-tmp';
+      fs.writeFileSync(tmp, JSON.stringify(r), { mode: 0o600 }); fs.renameSync(tmp, file);
+      n++;
     }
+    v.macTitleAt = Date.now();
   }
   saveState();
   return n;
 }
 
+// With per-account desktop app folders (a profile switcher launches each account's Claude app with its own
+// data), quitting "Claude" and opening it again would open the wrong account, so Omni doesn't.
+const canSyncClaudeApp = !CLAUDE_ACCOUNTS.some((a) => a.ownApp);
 async function syncClaudeApp({ background = false } = {}) {
+  if (!canSyncClaudeApp) return { ok: false, error: 'This Mac runs a Claude app for each account, so Omni leaves reopening it to you.' };
   if (macSync.running) return { ok: false, error: 'Already updating the Claude app.' };
   const busy = desktopBusy();
   if (busy.length) return { ok: false, error: `${busy.length === 1 ? 'A chat is' : `${busy.length} chats are`} working in the Claude app on the Mac. Try again when ${busy.length === 1 ? 'it finishes' : 'they finish'}.` };
@@ -775,7 +866,7 @@ async function syncClaudeApp({ background = false } = {}) {
 /// Automatic sync: a minute after the last phone turn on a chat the Claude app has, once nobody has
 /// touched the Mac for 2 minutes (so it never closes the app under someone using it) and nothing is running.
 setInterval(() => {
-  if (!remoteState.autoMacSync || !macSync.behind || macSync.running) return;
+  if (!canSyncClaudeApp || !remoteState.autoMacSync || !macSync.behind || macSync.running) return;
   if (Date.now() - macSync.behindAt < 60_000) return;
   if ([...runners.values()].some(r => r.state === 'running' || r.pending.size)) return;
   if (macIdleSeconds() < 120 || desktopBusy().length) return;
@@ -783,15 +874,15 @@ setInterval(() => {
 }, 15_000);
 
 function macSyncStatus() {
-  return { auto: !!remoteState.autoMacSync, behind: !!macSync.behind, lastAt: macSync.at || null, running: macSync.running, error: macSync.error };
+  return { available: canSyncClaudeApp, auto: canSyncClaudeApp && !!remoteState.autoMacSync, behind: canSyncClaudeApp && !!macSync.behind, lastAt: macSync.at || null, running: macSync.running, error: macSync.error };
 }
 
 // ---------- auth (Claude Code login for this Mac) ----------
 let loginProc = null;
 let loginState = { running: false, url: null, output: '' };
-function authStatus() {
+function authStatus(acct = CLAUDE_ACCOUNTS[0]) {
   try {
-    const out = execFileSync(cliBin(), ['auth', 'status'], { env: childEnv(), timeout: 15000 }).toString();
+    const out = execFileSync(cliBin(), ['auth', 'status'], { env: claudeEnv(acct), timeout: 15000 }).toString();
     const j = JSON.parse(out);
     return { loggedIn: !!j.loggedIn, method: j.authMethod, expiresAt: j.loginExpiresAt };
   } catch (e) {
@@ -806,7 +897,7 @@ function startLogin() {
   const browserScript = path.join(DATA_DIR, 'capture-browser.sh');
   fs.writeFileSync(browserScript, `#!/bin/sh\nprintf '%s' "$1" > '${urlFile}'\n`, { mode: 0o700 });
   loginState = { running: true, url: null, output: '' };
-  loginProc = spawn(cliBin(), ['auth', 'login', '--claudeai'], { env: { ...childEnv(), BROWSER: browserScript }, stdio: ['pipe', 'pipe', 'pipe'] });
+  loginProc = spawn(cliBin(), ['auth', 'login', '--claudeai'], { env: { ...claudeEnv(CLAUDE_ACCOUNTS[0]), BROWSER: browserScript }, stdio: ['pipe', 'pipe', 'pipe'] });
   const onData = (d) => {
     loginState.output = (loginState.output + d.toString()).slice(-6000);
     // Prefer the printed manual-code link: it works from a phone (the browser link redirects to localhost on this Mac).
@@ -931,13 +1022,16 @@ code{word-break:break-all;font-size:12px;color:#a29f94;display:block;max-width:3
     if (!isLocal(req) || a.length !== m.length || !crypto.timingSafeEqual(a, m)) return send(res, 403, { error: 'Mac only' });
     if (p === '/api/admin/status' && req.method === 'GET') {
       const ip = tailscaleIP(), dns = tailscaleDNS();
-      let claude = null;
-      try { const bin = cliBin(); claude = bin.startsWith('/') ? { path: bin, found: true, ...authStatus() } : { path: null, found: false, loggedIn: false }; } catch {}
+      let bin = null;
+      try { bin = cliBin(); } catch {}
+      const found = !!bin?.startsWith('/');
+      const claudes = CLAUDE_ACCOUNTS.map((a) => ({ a, st: found ? authStatus(a) : { loggedIn: false } }));
+      const claude = found ? { path: bin, found: true, ...claudes[0].st } : { path: null, found: false, loggedIn: false };
       // What the window shows under "AI tools": exactly what the server will run.
       const tools = [
-        { id: 'claude', name: 'Claude Code', found: !!claude?.found, path: claude?.path || null, ready: !!claude?.loggedIn,
-          note: !claude?.found ? 'Not installed. Get it at claude.com/claude-code, then run claude in Terminal and type /login.'
-            : claude.loggedIn ? `Signed in${claude.method ? ' (' + claude.method + ')' : ''}` : 'Installed but not signed in. In Terminal, run claude and type /login.' },
+        ...claudes.map(({ a, st }) => ({ id: a.id, name: CLAUDE_ACCOUNTS.length > 1 ? a.name : 'Claude Code', found, path: found ? bin : null, ready: !!st.loggedIn,
+          note: !found ? 'Not installed. Get it at claude.com/claude-code, then run claude in Terminal and type /login.'
+            : st.loggedIn ? `Signed in${st.method ? ' (' + st.method + ')' : ''}` : `Installed but not signed in. In Terminal, run ${a.custom ? `CLAUDE_CONFIG_DIR="${a.dir}" claude` : 'claude'} and type /login.` })),
         ...PROVIDER_LIST.map((x) => {
           const bin = x.bin || x.cli || null;
           return { id: x.id, name: x.name || x.id, found: !!bin, path: bin, ready: !!bin,
@@ -948,7 +1042,7 @@ code{word-break:break-all;font-size:12px;color:#a29f94;display:block;max-width:3
         name: macName(), edition: EDITION, port: config.port, tailscale: { ip, dns }, hasPassword: accounts.hasPassword, password: accounts.shownPassword,
         address: dns ? `${dns.split('.')[0]}` : ip, url: ip ? `http://${ip}:${config.port}` : null, dnsUrl: dns ? `http://${dns}:${config.port}` : null,
         devices: accounts.list(), push: push.status(), claude, tools,
-        providers: ['claude', ...PROVIDER_LIST.map((x) => x.id)], localModels: (await assistants.summary().catch(() => [])).filter?.(a => a.kind === 'chat') ?? [],
+        providers: [...CLAUDE_ACCOUNTS.map((a) => a.id), ...PROVIDER_LIST.map((x) => x.id)], localModels: (await assistants.summary().catch(() => [])).filter?.(a => a.kind === 'chat') ?? [],
       });
     }
     if (p === '/api/admin/password' && req.method === 'POST') { const r = accounts.setPassword((await body(req)).password); return send(res, r.ok ? 200 : 400, r); }
@@ -1133,7 +1227,9 @@ code{word-break:break-all;font-size:12px;color:#a29f94;display:block;max-width:3
   if (p === '/api/providers' && req.method === 'GET') {
     const others = await Promise.all(PROVIDER_LIST.map((pv) => withTimeout(pv.info().catch((e) => ({ id: pv.id, name: pv.name, available: false, error: e.message, models: [], modes: [] })), 8000,
       { id: pv.id, name: pv.name, available: false, error: 'Not responding', models: [], modes: [] })));
-    return send(res, 200, { providers: [CLAUDE_INFO, ...others] });
+    // Each Claude account is its own app. `kind` says which apps are Claude, and `short` is a tab's name.
+    const claudes = CLAUDE_ACCOUNTS.map((a) => ({ ...CLAUDE_INFO, id: a.id, name: a.name, short: a.short || undefined, kind: 'claude' }));
+    return send(res, 200, { providers: [...claudes, ...others] });
   }
 
   if (p === '/api/folders' && req.method === 'GET') {
@@ -1169,14 +1265,14 @@ code{word-break:break-all;font-size:12px;color:#a29f94;display:block;max-width:3
     const b = await body(req);
     const cwd = b.cwd || HOME;
     if (!fs.existsSync(cwd)) return send(res, 400, { error: `Folder not found: ${cwd}` });
-    if (b.provider && b.provider !== 'claude') {
+    if (b.provider && !isClaudeApp(b.provider)) {
       const pv = PROVIDERS[b.provider];
       if (!pv) return send(res, 400, { error: `Unknown app: ${b.provider}` });
       const r = await pv.create({ ...b, cwd });
       indexCache.at = 0; emit('sessions', {});
       return send(res, 200, r);
     }
-    const id = crypto.randomUUID();
+    const id = (CLAUDE_BY_ID.get(b.provider) || CLAUDE_ACCOUNTS[0]).prefix + crypto.randomUUID();
     const title = (b.title || b.text || 'New chat').replace(/\s+/g, ' ').slice(0, 80);
     remoteState.sessions[id] = { title, cwd, createdAt: Date.now(), model: b.model || null };
     saveState();
@@ -1221,9 +1317,9 @@ code{word-break:break-all;font-size:12px;color:#a29f94;display:block;max-width:3
     return send(res, 404, { error: 'not found' });
   }
 
-  m = p.match(/^\/api\/sessions\/([0-9a-f-]{36})(?:\/(\w+))?$/);
-  if (m) {
-    const [, id, action] = m;
+  m = p.match(/^\/api\/sessions\/((?:claude-[\w-]+(?::|%3A))?[0-9a-f-]{36})(?:\/(\w+))?$/i);
+  if (m && accountOf(decodeURIComponent(m[1]))) {
+    const id = decodeURIComponent(m[1]), action = m[2];
     const list = await sessionIndex();
     const s = list.find(x => x.id === id);
     if (!action && req.method === 'GET') {
@@ -1264,7 +1360,7 @@ code{word-break:break-all;font-size:12px;color:#a29f94;display:block;max-width:3
         }
         let newId = id;
         if (b.fork) {
-          newId = crypto.randomUUID();
+          newId = accountOf(id).prefix + crypto.randomUUID();
           remoteState.sessions[newId] = { title: `${cur.title} (copy)`.slice(0, 120), cwd: cur.cwd, createdAt: Date.now(), forkedFrom: id };
           saveState();
         }
@@ -1314,7 +1410,7 @@ code{word-break:break-all;font-size:12px;color:#a29f94;display:block;max-width:3
   }
 
   if (p === '/api/forget' && req.method === 'POST') { res.setHeader('set-cookie', 'cr_token=; Path=/; Max-Age=0; HttpOnly; SameSite=Lax'); return send(res, 200, { ok: true }); }
-  if (p === '/api/info' && req.method === 'GET') return send(res, 200, { host: macName(), version: '2.0', edition: EDITION, owner: OWNER, providers: ['claude', ...PROVIDER_LIST.map((x) => x.id)] });
+  if (p === '/api/info' && req.method === 'GET') return send(res, 200, { host: macName(), version: '2.0', edition: EDITION, owner: OWNER, providers: [...CLAUDE_ACCOUNTS.map((a) => a.id), ...PROVIDER_LIST.map((x) => x.id)] });
   return send(res, 404, { error: 'not found' });
 }
 

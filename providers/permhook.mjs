@@ -4,7 +4,8 @@
 // aside and Claude shows its usual dialog. If Omni isn't running, the hook does nothing.
 //
 // Files: ~/.claude/omni-hook/permission.sh (the hook) and ~/.claude/omni-hook/<rank>-<port>.secret (one per
-// Omni server, so the hook can prove it's local). The hook entry lives in ~/.claude/settings.json.
+// Omni server, so the hook can prove it's local). The hook entry lives in each Claude account's settings.json
+// (~/.claude/settings.json, or <CLAUDE_CONFIG_DIR>/settings.json for each account in config.claudeAccounts).
 import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
@@ -31,7 +32,8 @@ exit 0
 `;
 
 export class PermissionHook {
-  constructor({ port, rank }) {
+  constructor({ port, rank, settingsFiles }) {
+    this.settingsFiles = settingsFiles?.length ? settingsFiles : [SETTINGS];
     this.secretFile = path.join(DIR, `${rank}-${port}.secret`);
     this.secret = null;
   }
@@ -57,22 +59,30 @@ export class PermissionHook {
     fs.writeFileSync(SCRIPT, SCRIPT_TEXT, { mode: 0o755 });
   }
 
-  readSettings() {
-    try { return JSON.parse(fs.readFileSync(SETTINGS, 'utf8')); } catch (e) { if (e.code === 'ENOENT') return {}; throw e; }
+  readSettings(file) {
+    try { return JSON.parse(fs.readFileSync(file, 'utf8')); } catch (e) { if (e.code === 'ENOENT') return {}; throw e; }
   }
 
   installed() {
-    try {
-      const s = this.readSettings();
-      return (s.hooks?.PermissionRequest || []).some((m) => (m.hooks || []).some((h) => String(h.command || '').includes('omni-hook/permission.sh')));
-    } catch { return false; }
+    return this.settingsFiles.some((file) => {
+      try {
+        const s = this.readSettings(file);
+        return (s.hooks?.PermissionRequest || []).some((m) => (m.hooks || []).some((h) => String(h.command || '').includes('omni-hook/permission.sh')));
+      } catch { return false; }
+    });
   }
 
+  /// Turns the hook on or off in every Claude account. Reads them all first, so one unreadable file changes none.
   setEnabled(on) {
-    const s = this.readSettings();   // throws on a settings file we can't read, so we never overwrite it
+    const all = this.settingsFiles.map((file) => [file, this.readSettings(file)]);   // throws on a file we can't read
+    if (on) this.writeScript();
+    for (const [file, s] of all) this.apply(file, s, on);
+    return this.installed();
+  }
+
+  apply(SETTINGS, s, on) {
     const keep = (s.hooks?.PermissionRequest || []).filter((m) => !(m.hooks || []).some((h) => String(h.command || '').includes('omni-hook/permission.sh')));
     if (on) {
-      this.writeScript();
       keep.push({ matcher: '*', hooks: [{ type: 'command', command: SCRIPT, timeout: 600 }] });
     }
     s.hooks = s.hooks || {};
@@ -82,6 +92,5 @@ export class PermissionHook {
     fs.mkdirSync(path.dirname(SETTINGS), { recursive: true });
     fs.writeFileSync(SETTINGS + '.tmp', JSON.stringify(s, null, 2) + '\n');
     fs.renameSync(SETTINGS + '.tmp', SETTINGS);
-    return this.installed();
   }
 }

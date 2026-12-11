@@ -398,11 +398,19 @@ final class AppModel {
     /// Models and modes for Claude, Codex and Forge, as this Mac has them set up.
     func loadProviders() async {
         guard let api else { return }
-        if let r: ProvidersResponse = try? await api.get("/api/providers") { providers = r.providers }
+        if let r: ProvidersResponse = try? await api.get("/api/providers") {
+            AppCatalog.update(r.providers)
+            providers = r.providers
+            // A tab for an app this Mac no longer has (a removed Claude account) falls back to all chats.
+            if appFilter != "all" && !appIds.contains(appFilter) { appFilter = "all" }
+        }
     }
 
+    /// The apps' tabs, in the Mac's order. Reading `providers` keeps views up to date when the list arrives.
+    var appIds: [String] { providers.isEmpty ? AppCatalog.ids : providers.map(\.id) }
+
     func provider(_ id: String) -> ProviderInfo? {
-        providers.first { $0.id == id } ?? (id == "claude" ? claudeFallback : nil)
+        providers.first { $0.id == id } ?? (isClaudeApp(id) ? claudeFallback : nil)
     }
 
     func checkAuth() async {

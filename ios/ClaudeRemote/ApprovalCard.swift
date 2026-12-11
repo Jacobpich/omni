@@ -52,7 +52,7 @@ struct ApprovalCard: View {
             }
             .frame(maxWidth: .infinity, alignment: .trailing)
             // Tired of tapping Allow: approve this one and let the chat run in Auto from now on.
-            if approval.app == "claude" {
+            if isClaudeApp(approval.app) {
                 Button { answer("auto") } label: { Label("Allow, then switch this chat to Auto", systemImage: "bolt.fill") }
                     .font(.footnote.weight(.semibold))
                     .frame(maxWidth: .infinity, alignment: .trailing)
@@ -79,7 +79,7 @@ struct ApprovalCard: View {
 
     private var questions: some View {
         Group {
-            Label(approval.app != "claude" && approval.title != nil ? approval.title! : "\(appName(approval.app)) has a question", systemImage: "questionmark.bubble.fill").font(.subheadline.bold())
+            Label(!isClaudeApp(approval.app) && approval.title != nil ? approval.title! : "\(appName(approval.app)) has a question", systemImage: "questionmark.bubble.fill").font(.subheadline.bold())
             ScrollView {
                 VStack(alignment: .leading, spacing: 14) {
                     ForEach(Array(qs.enumerated()), id: \.offset) { qi, q in

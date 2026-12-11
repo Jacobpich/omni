@@ -82,7 +82,7 @@ struct MacSidebarHeader: View {
     private var appRows: some View {
         VStack(alignment: .leading, spacing: 2) {
             Text("APPS").font(.caption2.weight(.semibold)).foregroundStyle(.secondary).padding(.leading, 10).padding(.bottom, 2)
-            ForEach(["all"] + appIds, id: \.self) { id in
+            ForEach(["all"] + app.appIds, id: \.self) { id in
                 let on = app.appFilter == id
                 let (n, color) = badge(id)
                 let week = app.usage[id]?.week?.used

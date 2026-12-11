@@ -96,7 +96,7 @@ struct AssistantIcon: View {
 
     var body: some View {
         if let i = a.icon, ["claude", "codex", "forge"].contains(i) {
-            AppIcon(app: i, size: size)
+            AppIcon(app: i, size: size, showsAccount: false)
         } else if a.opensInside, let host = a.url.flatMap(URL.init(string:))?.host {
             SiteIcon(domain: host, name: a.name, size: size)
         } else {

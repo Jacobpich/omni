@@ -332,7 +332,7 @@ struct SessionListView: View {
                                 } else {
                                     Section([a.title ?? "\(appName(a.app)) wants to use \(a.tool)", a.summary?.split(separator: "\n").last.map { String($0.prefix(120)) }].compactMap { $0 }.joined(separator: "\n")) {
                                         Button("Approve", systemImage: "checkmark.circle") { Task { await app.answer(a, decision: "allow") } }
-                                        if a.app == "claude" {
+                                        if isClaudeApp(a.app) {
                                             Button("Approve + Auto from now on", systemImage: "bolt.fill") { Task { await app.answer(a, decision: "auto") } }
                                         }
                                         if a.canAlways == true {
@@ -425,7 +425,7 @@ struct SessionListView: View {
                     .buttonStyle(.plain)
                     .accessibilityLabel("Close search")
                 } else {
-                    AppTabBar(selection: Binding(get: { app.appFilter }, set: { app.appFilter = $0 }), badge: badge, usage: app.usage)
+                    AppTabBar(selection: Binding(get: { app.appFilter }, set: { app.appFilter = $0 }), badge: badge, usage: app.usage, ids: app.appIds)
                         .padding(2)
                         .glassCapsule()
                         .transition(.opacity)

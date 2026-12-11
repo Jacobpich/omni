@@ -89,7 +89,8 @@ enum WidgetLoader {
         var out: [WidgetChat] = []
         for c in list where c.archived != true {
             let live = c.live ?? RawLive()
-            let app = c.provider ?? (c.id.hasPrefix("codex:") ? "codex" : c.id.hasPrefix("forge:") ? "forge" : "claude")
+            var app = c.provider ?? (c.id.hasPrefix("codex:") ? "codex" : c.id.hasPrefix("forge:") ? "forge" : "claude")
+            if app.hasPrefix("claude-") { app = "claude" }   // every Claude account shows Claude's icon
             let kind: WidgetChat.Kind
             var detail: String
             switch live.status {
