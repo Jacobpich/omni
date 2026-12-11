@@ -80,14 +80,9 @@ struct MacSidebarHeader: View {
         .padding(.vertical, 2)
     }
 
-    /// How the chat list is laid out (by project or most recent) and which chats it shows; also in Settings.
+    /// Which chats the list shows; also in Settings.
     private var listMenu: some View {
         Menu {
-            Picker("Arrange", selection: Binding(get: { app.listArrange }, set: { app.listArrange = $0 })) {
-                Text("By project").tag("project")
-                Text("Recent").tag("recent")
-            }
-            .pickerStyle(.inline)
             Picker("Show", selection: Binding(get: { app.listFilter }, set: { app.listFilter = $0 })) {
                 Text("Recent chats").tag("all")
                 Text("Running or needs you").tag("active")
@@ -103,8 +98,8 @@ struct MacSidebarHeader: View {
         .menuIndicator(.hidden)
         .buttonStyle(.plain)
         .fixedSize()
-        .help("Arrange and filter chats")
-        .accessibilityLabel("Arrange and filter chats")
+        .help("Filter chats")
+        .accessibilityLabel("Filter chats")
     }
 
     /// Which app's chats to show, one roomy row each: icon, name, this week's plan usage, and a count of

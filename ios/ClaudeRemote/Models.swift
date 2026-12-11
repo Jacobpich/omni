@@ -53,6 +53,7 @@ struct ChatSummary: Codable, Identifiable, Hashable {
     var archived: Bool?
     var source: String?
     var model: String?
+    var chosenModel: String?  // the model picked for this chat under the message box (kept on the Mac)
     var permissionMode: String?
     var live: LiveState?
     var provider: String?
@@ -125,13 +126,15 @@ struct Item: Codable, Hashable, Identifiable {
     var summary: String?
     var toolUseId: String?
     var isError: Bool?
+    /// Pictures: what a tool step returned (on its result), what you attached, or what a model made (kind "image").
+    var imageRefs: [ImageRef]?
     var pending = false       // our own message, still on its way to the Mac
     var echo = false          // our own message, shown until the Mac's copy of it arrives
 
     var id: UUID { localId }
 
     enum CodingKeys: String, CodingKey {
-        case kind, uuid, text, images, name, summary, toolUseId, isError
+        case kind, uuid, text, images, name, summary, toolUseId, isError, imageRefs
         case toolId = "id"
     }
 }
@@ -421,6 +424,8 @@ struct AssistantInfo: Codable, Identifiable, Hashable {
     var status: String?       // chat assistants: "ready" / "offline"
     var models: [String]?     // chat assistants: the models its endpoint offers
     var error: String?
+    /// Aster only: her voice line answers, so she can be called (the same call as from a Forge chat).
+    var voice: Bool?
 
     var isChat: Bool { kind == "chat" || kind == "aster" }
     /// Forge's Aster: one ongoing conversation kept on the Mac (texts, calls and jobs).

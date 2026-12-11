@@ -220,10 +220,10 @@ private struct ChatContent: View {
                         .pickerStyle(.menu)
                     }
                     // Which model answers in this chat; applies from the next message.
-                    let models = (app.provider(chat.appId)?.models ?? []).filter { !$0.id.isEmpty && !$0.id.hasPrefix("profile:") }
+                    let models = switchableModels(app.provider(chat.appId))
                     if !models.isEmpty {
                         Picker("Model", systemImage: "cpu", selection: Binding(
-                            get: { chat.chosenModel ?? chat.model ?? chat.summary?.model ?? "" },
+                            get: { chat.currentModel.flatMap { modelChoice($0, in: models)?.id } ?? chat.currentModel ?? "" },
                             set: { chat.chooseModel($0) })) {
                             ForEach(models) { Text($0.label).tag($0.id) }
                         }
@@ -273,6 +273,8 @@ private struct ChatContent: View {
             if let i = args.firstIndex(of: "-demoVideo"), i + 1 < args.count, images.isEmpty {
                 await addVideo(URL(fileURLWithPath: args[i + 1]))
             }
+            // Testing: `-call` calls Aster from a Forge chat, as its phone button does.
+            if args.contains("-call"), chat.appId == "forge" { calling = true }
         }
         .onChange(of: app.showTools) { _, _ in chat.rebuild() }
         .photosPicker(isPresented: $showLibrary, selection: $picks, maxSelectionCount: 6, matching: .any(of: [.images, .videos]))
@@ -384,6 +386,7 @@ private struct ChatContent: View {
                     }
                     .accessibilityLabel("Add photos")
                     modeChip
+                    ModelMenu(chat: chat)
                     Spacer()
                     sendButton
                 }
@@ -636,13 +639,10 @@ struct MessageRow: View {
                 Spacer(minLength: 56)
                 VStack(alignment: .trailing, spacing: 6) {
                     if !photos.isEmpty {
-                        HStack(spacing: 6) {
-                            ForEach(Array(photos.enumerated()), id: \.offset) { _, img in
-                                Image(uiImage: img).resizable().scaledToFill()
-                                    .frame(width: photos.count == 1 ? 180 : 96, height: photos.count == 1 ? 180 : 96)
-                                    .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
-                            }
-                        }
+                        SentPictures(pictures: photos.map { .local($0) })
+                    } else if let refs = item.imageRefs, !refs.isEmpty {
+                        // Pictures you attached, as the Mac has them (after the app restarts, or from another device).
+                        SentPictures(pictures: refs.map { .remote($0) })
                     } else if let n = item.images, n > 0 {
                         Label("\(n) photo\(n > 1 ? "s" : "")", systemImage: "photo").font(.caption).foregroundStyle(.secondary)
                             .padding(.horizontal, 12).padding(.vertical, 6)
@@ -664,6 +664,8 @@ struct MessageRow: View {
             .padding(.top, 10)          // a little air above each of your messages, so turns read apart
         case "assistant":
             MarkdownView(text: item.text ?? "")
+        case "image":
+            MadePictures(refs: item.imageRefs ?? [])
         case "tool":
             ToolRow(item: item, result: result)
         case "system":
@@ -683,6 +685,10 @@ struct ToolGroupRow: View {
     @State private var open = false
 
     private var failed: Bool { steps.contains { $0.toolId.flatMap { results[$0] }?.isError == true } }
+    /// The last few pictures the steps returned, shown under the folded line (each step shows its own when open).
+    private var latestPictures: [ImageRef] {
+        Array(steps.flatMap { $0.toolId.flatMap { results[$0] }?.imageRefs ?? [] }.suffix(3))
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
@@ -703,6 +709,8 @@ struct ToolGroupRow: View {
                     ForEach(steps) { t in ToolRow(item: t, result: t.toolId.flatMap { results[$0] }) }
                 }
                 .background(Color(.secondarySystemBackground), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+            } else if !latestPictures.isEmpty {
+                ChatImageStrip(refs: latestPictures)
             }
         }
     }
@@ -738,6 +746,10 @@ struct ToolRow: View {
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
+            if let refs = result?.imageRefs, !refs.isEmpty {
+                ChatImageStrip(refs: refs)
+                    .padding(.horizontal, 10).padding(.bottom, 10)
+            }
             if open {
                 Divider()
                 ScrollView {

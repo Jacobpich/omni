@@ -52,6 +52,7 @@ final class VoiceCall {
     private(set) var problem: VoiceProblem?
 
     private let audio = CallAudio()
+    private let log = Logger(subsystem: "app.clauderemote", category: "call")
     private var request: URLRequest?
     private var line: CallSocket?
     private var receiving: Task<Void, Never>?
@@ -88,6 +89,7 @@ final class VoiceCall {
             phase = .ended("Not connected to the Mac.")
             return
         }
+        log.info("Calling Aster at \(url.absoluteString, privacy: .public)")
         var request = URLRequest(url: url)
         request.setValue(api.token, forHTTPHeaderField: "x-token")
         request.timeoutInterval = 15
@@ -106,6 +108,7 @@ final class VoiceCall {
         phase = .connecting
         Task {
             guard await AVAudioApplication.requestRecordPermission() else {
+                log.error("Call not started: no microphone permission")
                 phase = .ended("Omni needs the microphone. Turn it on in Settings › Omni.")
                 return
             }
@@ -178,6 +181,7 @@ final class VoiceCall {
     /// Ends the call here: hangs up on the Mac, stops the audio and lets the audio session go.
     private func finish(_ reason: String?) {
         guard phase.isActive else { return }
+        if let reason { log.error("Call ended: \(reason, privacy: .public)") } else { log.info("Call ended") }
         for task in [receiving, ticking, reconnection] { task?.cancel() }
         receiving = nil
         ticking = nil
@@ -280,7 +284,7 @@ final class VoiceCall {
                 do {
                     message = try await task.receive()
                 } catch {
-                    self?.dropped(line)
+                    self?.dropped(line, error)
                     return
                 }
                 self?.handle(message, on: line)
@@ -304,7 +308,15 @@ final class VoiceCall {
         if phase == .connecting {
             // Loading the models takes a while the first time, longer from cold.
             let limit: Double = progress?.step == .loadingModels ? 120 : 30
-            if now - started > limit { finish(reached ? "Aster didn't pick up in time." : "Couldn't reach your Mac.") }
+            if now - started > limit {
+                if reached {
+                    finish("Aster didn't pick up in time.")
+                } else if line?.task.response != nil {
+                    finish("Your Mac took the call, but Aster's voice line never answered.")
+                } else {
+                    finish("Couldn't reach your Mac at \(Self.address(request)): no answer in \(Int(limit)) s.")
+                }
+            }
             return
         }
         guard case .live = phase, let line, !reconnecting else { return }
@@ -357,28 +369,39 @@ final class VoiceCall {
         }
     }
 
-    private func dropped(_ line: CallSocket) {
+    private func dropped(_ line: CallSocket, _ error: Error) {
         guard line === self.line else { return }
         line.failed = true
+        log.error("Call line dropped: \(error.localizedDescription, privacy: .public), HTTP \((line.task.response as? HTTPURLResponse)?.statusCode ?? 0)")
         if reconnecting { return }
         if let problem {
             finish(problem.title)
         } else if phase == .connecting {
-            finish(Self.refusal(line.task))
+            finish(Self.refusal(line.task, error, address: Self.address(request)))
         } else if case .live = phase {
             // The Mac hung up, or the line broke.
             if line.task.closeCode == .normalClosure { finish(nil) } else { lineLost() }
         }
     }
 
-    /// Why a call never got through, from what the Mac's Omni answered.
-    private static func refusal(_ task: URLSessionWebSocketTask) -> String {
-        switch (task.response as? HTTPURLResponse)?.statusCode {
-        case 401: "The Mac didn't accept Omni's key."
-        case 404: "This Mac's Omni doesn't offer calls to Aster. Update Omni on the Mac."
-        case 502, 503: "Forge's voice line isn't answering on your Mac."
-        default: "Couldn't reach your Mac."
+    /// Why a call never got through: what the Mac's Omni answered (its reason comes in `x-omni-error`),
+    /// or the network's own error when nothing answered.
+    static func refusal(_ task: URLSessionWebSocketTask, _ error: Error, address: String) -> String {
+        let response = task.response as? HTTPURLResponse
+        let reason = response?.value(forHTTPHeaderField: "x-omni-error").flatMap { $0.isEmpty ? nil : $0 }
+        switch response?.statusCode {
+        case 401?: return "The Mac didn't accept Omni's key."
+        case 404?: return "This Mac's Omni doesn't offer calls to Aster. Update Omni on the Mac."
+        case 502?, 503?: return reason ?? "Forge's voice line isn't answering on your Mac."
+        case let status?: return reason ?? "Your Mac answered \(status) instead of putting the call through."
+        case nil: return "Couldn't reach your Mac at \(address): \(error.localizedDescription)"
         }
+    }
+
+    /// "mac-studio:8798", for messages.
+    private static func address(_ request: URLRequest?) -> String {
+        guard let url = request?.url, let host = url.host() else { return "its address" }
+        return url.port.map { "\(host):\($0)" } ?? host
     }
 
     // MARK: From the Mac
@@ -494,7 +517,9 @@ extension VoiceCall {
         case .live(.hearing): "Hearing you"
         case .live(.thinking): "Thinking"
         case .live(.speaking): "Speaking"
-        case .ended: problem == nil ? "Call ended" : "Can't connect"
+        // The Mac said why it can't take the call; or the call never got through; or it just ended.
+        // The reason, if any, is the line below.
+        case .ended(let reason): problem != nil ? "Can't connect" : reason != nil && connectedAt == nil ? "Call failed" : "Call ended"
         }
     }
 

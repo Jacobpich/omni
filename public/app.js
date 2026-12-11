@@ -31,8 +31,8 @@ async function api(path, opts = {}) {
 // ---------- state ----------
 const S = {
   sessions: [], filter: 'all', app: localStorage.getItem('cr_app') || 'all', search: '', current: null, items: [], showFrom: 0,
-  // "project": a section per project with sub-chats folded under the chat that started them; "recent": by time.
-  view: localStorage.getItem('cr_view') || 'project', expanded: new Set(),
+  // Chats whose sub-chats are shown (they're folded away until you click "3 sub-chats").
+  expanded: new Set(),
   runner: null, partial: '', approvals: new Map(), es: null, globalEs: null, attachments: [], auth: null,
   providers: null,
 };
@@ -195,7 +195,7 @@ function filtered() {
     if (S.filter === 'active' && !s.live) return false;
     if (q && !(`${s.title} ${s.cwd} ${s.model || ''}`.toLowerCase().includes(q))) return false;
     return true;
-  }).sort((a, b) => (S.app === 'all' ? (!!b.live - !!a.live) : 0) || ((b.lastActivity || 0) - (a.lastActivity || 0)));
+  }).sort((a, b) => (b.lastActivity || 0) - (a.lastActivity || 0));
 }
 function renderTabs() {
   const counts = { all: 0, claude: 0, codex: 0, forge: 0 };
@@ -218,66 +218,71 @@ function renderTabs() {
   });
 }
 /**
- * Sections for the list. By project (the default), each project is a section, the one with the newest activity
- * first: the chat's git repo or folder, or for Codex and Forge their sidebar project. A chat another chat
- * started or forked sits under it, folded behind a "3 sub-chats" row. Recent groups by time instead.
+ * Sections for the list, the same on every tab: Needs you, then Running, then every other chat under Chats, newest
+ * first. A chat another chat started or forked sits under it, folded behind a "3 sub-chats" row, and a chat's place
+ * counts its sub-chats' activity, so a busy sub-chat brings the chat that started it up. A sub-chat that needs you
+ * or is running shows on its own at the top, saying which chat started it.
  */
 function listGroups(list) {
-  const now = Date.now();
-  const byTime = (items, live) => {
-    const out = new Map();
-    const day0 = new Date(); day0.setHours(0, 0, 0, 0);
-    for (const s of items) {
-      const t = s.lastActivity || 0;
-      const g = live && s.live ? 'Active now' : t >= day0.getTime() ? 'Today' : t >= day0.getTime() - 86400e3 ? 'Yesterday' : now - t < 7 * 86400e3 ? 'This week' : 'Earlier';
-      if (!out.has(g)) out.set(g, []);
-      out.get(g).push(s);
-    }
-    return [...out].map(([name, items]) => ({ name, items: items.map((x) => ({ ...x, from: parentTitle(x) })) }));
-  };
-  if (S.view === 'recent') return byTime(list, true);
-
-  const ids = new Set(list.map((x) => x.id));
+  const byId = new Map(list.map((x) => [x.id, x]));
+  // The chat that started this one, when it's in the list too.
+  const parentOf = (x) => (x.parentId && x.parentId !== x.id && byId.get(x.parentId)) || null;
   const kids = new Map();
-  for (const x of list) if (x.parentId && x.parentId !== x.id && ids.has(x.parentId)) { if (!kids.has(x.parentId)) kids.set(x.parentId, []); kids.get(x.parentId).push(x); }
-  const roots = list.filter((x) => !(x.parentId && x.parentId !== x.id && ids.has(x.parentId)));
-  // Chats whose parents loop back to each other (never expected) would vanish; list them on their own.
+  for (const x of list) { const p = parentOf(x); if (p) { if (!kids.has(p.id)) kids.set(p.id, []); kids.get(p.id).push(x); } }
+  // Newest activity anywhere in a chat's family, the sub-chats up top included.
+  const cache = new Map(), visiting = new Set();
+  const latest = (x) => {
+    if (cache.has(x.id)) return cache.get(x.id);
+    if (visiting.has(x.id)) return x.lastActivity || 0;
+    visiting.add(x.id);
+    const v = Math.max(x.lastActivity || 0, ...(kids.get(x.id) || []).map(latest));
+    cache.set(x.id, v);
+    return v;
+  };
+  const newestFirst = (a) => a.slice().sort((p, q) => latest(q) - latest(p));
+
+  // Chats that need you or are running go to the top, each on its own line.
+  const asking = new Set([...S.approvals.values()].map((a) => a.sessionId));
+  const needs = [], running = [];
+  if (S.filter !== 'archived') {
+    for (const x of list) {
+      if (asking.has(x.id) || x.live?.status === 'needs_you') needs.push(x);
+      else if (['running', 'starting', 'background'].includes(x.live?.status)) running.push(x);
+    }
+  }
+  const pulled = new Set([...needs, ...running].map((x) => x.id));
+  // Every other chat sits under the chat that started it, wherever that one is listed.
+  const below = (x) => (kids.get(x.id) || []).filter((k) => !pulled.has(k.id));
+  const roots = list.filter((x) => !pulled.has(x.id) && !parentOf(x));
   const reached = new Set();
-  const reach = (x) => { if (reached.has(x.id)) return; reached.add(x.id); for (const k of kids.get(x.id) || []) reach(k); };
-  roots.forEach(reach);
+  const reach = (x) => { if (reached.has(x.id)) return; reached.add(x.id); below(x).forEach(reach); };
+  [...needs, ...running, ...roots].forEach(reach);
+  // Chats whose parents loop back to each other (never expected) would vanish; list them on their own.
   for (const x of list) if (!reached.has(x.id)) { roots.push(x); reach(x); }
-  // Newest activity anywhere in a family, so a chat whose sub-chats are busy stays near the top.
-  const latest = (x, seen = new Set()) => Math.max(x.lastActivity || 0, ...(kids.get(x.id) || []).filter((k) => !seen.has(k.id)).map((k) => latest(k, new Set([...seen, x.id]))));
   // The open chat's parents stay unfolded.
   const openPath = new Set();
-  for (let c = S.current && list.find((x) => x.id === S.current.id); c?.parentId && !openPath.has(c.parentId); c = list.find((x) => x.id === c.parentId)) openPath.add(c.parentId);
+  for (let c = S.current && byId.get(S.current.id); c && !pulled.has(c.id) && parentOf(c) && !openPath.has(parentOf(c).id); c = parentOf(c)) openPath.add(parentOf(c).id);
 
-  const key = (s) => s.projectPath || s.project || '';
-  const groups = new Map();
-  for (const root of roots.map((x) => [x, latest(x)]).sort((a, b) => b[1] - a[1])) {
-    const [r, at] = root, k = key(r);
-    if (!groups.has(k)) groups.set(k, { name: k ? r.project || k : 'Other chats', items: [], at, key: k });
-    const g = groups.get(k);
-    const add = (x, depth, seen) => {
-      g.items.push({ ...x, depth, from: depth ? null : parentTitle(x), otherProject: key(x) !== k });
-      const children = (kids.get(x.id) || []).filter((c) => !seen.has(c.id)).sort((a, b) => latest(b) - latest(a));
+  const rows = (top) => {
+    const out = [];
+    const add = (x, depth, seen, parentDir) => {
+      // On its own, a sub-chat says which chat started it; nested, it names its folder only if it differs.
+      out.push({ ...x, depth, from: depth ? null : parentTitle(x), showDir: !depth || shortPath(x.cwd) !== parentDir });
+      seen = new Set([...seen, x.id]);
+      const children = newestFirst(below(x).filter((c) => !seen.has(c.id)));
       if (!children.length) return;
       const open = !!S.search || S.expanded.has(x.id) || openPath.has(x.id);
-      // A folded row says when a sub-chat (or one of its own) needs you or is running.
-      const below = (y, sn) => (kids.get(y.id) || []).filter((c) => !sn.has(c.id)).flatMap((c) => [c, ...below(c, new Set([...sn, y.id]))]);
-      const busy = below(x, seen).filter((c) => c.live && c.live.status !== 'idle');
-      const needs = busy.filter((c) => c.live.status === 'needs_you').length;
-      g.items.push({ fold: true, id: x.id, depth, count: children.length, open, needs, running: busy.length - needs });
-      if (open) for (const c of children) add(c, depth + 1, new Set([...seen, x.id]));
+      out.push({ fold: true, id: x.id, depth, count: children.length, open });
+      if (open) for (const c of children) add(c, depth + 1, seen, shortPath(x.cwd));
     };
-    add(r, 0, new Set());
-  }
-  const out = [...groups.values()].sort((a, b) => (!a.key - !b.key) || b.at - a.at);
-  if ((S.app === 'codex' || S.app === 'forge') && S.filter === 'all' && !S.search) {
-    // Projects with no chats still show, like the Codex app's sidebar.
-    for (const p of providerInfo(S.app)?.projects || []) if (!out.some((g) => g.name === p.label || g.key === p.path)) out.splice(out.findIndex((g) => !g.key) >>> 0, 0, { name: p.label, items: [] });
-  }
-  return out;
+    for (const x of newestFirst(top)) add(x, 0, new Set(), null);
+    return out;
+  };
+  return [
+    needs.length && { name: 'Needs you', items: rows(needs) },
+    running.length && { name: 'Running', items: rows(running) },
+    roots.length && { name: S.filter === 'archived' ? 'Archived' : 'Chats', items: rows(roots) },
+  ].filter(Boolean);
 }
 /** The title of the chat that started this one, if it's known. */
 function parentTitle(s) {
@@ -286,18 +291,17 @@ function parentTitle(s) {
 }
 function foldHTML(f) {
   const n = f.count === 1 ? '1 sub-chat' : `${f.count} sub-chats`;
-  const busy = f.open ? [] : [f.needs && `<span class="fold-n needs">· ${f.needs} need${f.needs === 1 ? 's' : ''} you</span>`, f.running && `<span class="fold-n">· ${f.running} running</span>`].filter(Boolean);
   return `<li class="fold${f.open ? ' open' : ''}" data-fold="${esc(f.id)}" style="padding-left:${28 + 18 * f.depth}px"${S.search ? ' aria-disabled="true"' : ''}>
-      <span class="chev">›</span><span>${n}</span>${busy.join('')}
+      <span class="chev">›</span><span>${n}</span>
     </li>`;
 }
 function rowHTML(s) {
   if (s.fold) return foldHTML(s);
   const st = s.live ? s.live.status : 'none';
   const a = appOf(s), src = sourceTag(s), own = s.live ? ownerLabel(s.live.owner) : '';
-  // By project the section names the project; a sub-chat says which chat started it when that's elsewhere.
-  const proj = S.view === 'recent' ? shortPath(s.cwd) : s.otherProject ? s.project || '' : '';
-  const where = [s.from && `↳ ${esc(s.from)}`, proj && esc(proj)].filter(Boolean).join(' · ');
+  // A sub-chat on its own line says which chat started it.
+  const dir = s.showDir ? shortPath(s.cwd) : '';
+  const where = [s.from && `↳ ${esc(s.from)}`, dir && esc(dir)].filter(Boolean).join(' · ');
   return `<li data-id="${esc(s.id)}" class="${S.current?.id === s.id ? 'sel' : ''}"${s.depth ? ` style="padding-left:${10 + 18 * s.depth}px"` : ''}>
       <div class="s-title">${s.depth ? '<span class="nest">↳</span>' : ''}<span class="dot ${st}"></span><span>${esc(s.title)}</span></div>
       <div class="s-time">${ago(s.lastActivity)}</div>
@@ -312,10 +316,9 @@ function renderList() {
   let html = '';
   for (const g of listGroups(list)) {
     html += `<li class="group-h">${esc(g.name)}</li>`;
-    if (!g.items.length) html += `<li class="empty-row">No chats</li>`;
     for (const s of g.items) html += rowHTML(s);
   }
-  if (!list.length && !html.includes('empty-row')) {
+  if (!list.length) {
     const p = S.app !== 'all' ? providerInfo(S.app) : null;
     html = `<li class="group-h">${p && p.available === false ? `${APP_NAMES[S.app]} isn't reachable: ${esc(p.error || 'not running')}` : `No ${S.app !== 'all' ? APP_NAMES[S.app] + ' ' : ''}chats${S.search ? ' match' : ''}`}</li>`;
   }
@@ -332,8 +335,6 @@ $('#sessionList').onclick = (e) => {
   const li = e.target.closest('li[data-id]');
   if (li) openSession(li.dataset.id);
 };
-$('#arrange').value = S.view;
-$('#arrange').onchange = (e) => { S.view = e.target.value; localStorage.setItem('cr_view', S.view); renderList(); };
 $('#search').oninput = (e) => { S.search = e.target.value; renderList(); };
 $('#filters').onclick = (e) => {
   const b = e.target.closest('.chip'); if (!b) return;
@@ -446,6 +447,54 @@ function renderChatHeader() {
   $('#releaseBtn').textContent = a === 'codex' ? 'Let go (so the Codex app can write)' : a === 'forge' ? 'Let go (so the Forge app can write)' : 'Release to Mac app';
   const want = S.runner?.permissionMode || s.permissionMode || providerInfo(a)?.defaultMode || 'default';
   if ([...$('#modeSel').options].some((o) => o.value === want)) $('#modeSel').value = want;
+  // The model menu shows the chat's model; one that isn't in the list (or none known yet) shows as itself.
+  const models = switchableModels(a), cur = currentModel(s), pick = modelChoice(cur, models);
+  const sel = $('#modelSel');
+  sel.querySelector('option[data-other]')?.remove();
+  if (!pick && models.length) sel.insertAdjacentHTML('afterbegin', `<option data-other value="" disabled>${esc(cur ? cur.replace(/^claude-/, '') : 'Default')}</option>`);
+  sel.value = pick ? pick.id : '';
+}
+
+// ---------- the chat's model (beside Permissions in the ⋯ menu) ----------
+/** The models a chat can switch to: the app's list without "Default" and Codex profiles (picked only when a chat starts). */
+const switchableModels = (a) => (providerInfo(a)?.models || []).filter((m) => m.id && !m.id.startsWith('profile:'));
+/** The list entry for a model the Mac named: the same id, a dated one, one with a context suffix ("[1m]"), or an alias ("haiku"). */
+function modelChoice(id, models) {
+  const m = String(id || '').toLowerCase().replace(/\[.*\]$/, '');
+  if (!m) return null;
+  return models.find((x) => x.id.toLowerCase() === m) || models.find((x) => m.startsWith(x.id.toLowerCase() + '-'))
+    || models.find((x) => x.id.toLowerCase().split('-').includes(m)) || null;
+}
+/** The model the next reply uses: the one picked for the chat, else the one it runs on, else the app's default. */
+const currentModel = (s) => s.chosenModel || S.runner?.model || s.model || providerInfo(appOf(s))?.defaultModel || '';
+
+// ---------- pictures ----------
+// Items carry picture references ({ url, width, height }); the bytes come from the Mac when they scroll into view.
+// The key goes along in the address, as <img> can't send it as a header.
+const picSrc = (ref) => ref.url + (TOKEN ? `${ref.url.includes('?') ? '&' : '?'}token=${encodeURIComponent(TOKEN)}` : '');
+/** A picture's size in the chat: its own shape, no taller than `h` or wider than `w`, and never blown up. */
+function picSize(ref, h, w) {
+  const a = ref.width > 0 && ref.height > 0 ? ref.width / ref.height : 0;
+  if (!a) return `height:${h}px;width:auto;max-width:${w}px`;
+  h = Math.min(h, ref.height); w = Math.min(w, ref.width);
+  const width = Math.min(w, Math.max(h * 0.35, h * a));
+  return `width:${Math.round(width)}px;height:${Math.round(Math.min(h, width / a))}px`;
+}
+/** A row of thumbnails (what a tool returned); click one to see it large. */
+function picsHTML(refs, cls = '') {
+  return `<div class="pics ${cls}">${refs.map((r) => `<img class="pic" src="${esc(picSrc(r))}" alt="Picture" loading="lazy" decoding="async" style="${picSize(r, 150, 300)}">`).join('')}</div>`;
+}
+/** Pictures you attached: square, one large or several smaller. */
+function sentPicsHTML(refs) {
+  const side = refs.length === 1 ? 180 : 96;
+  return `<div class="pics sent">${refs.map((r) => `<img class="pic" src="${esc(picSrc(r))}" alt="Photo" loading="lazy" decoding="async" style="width:${side}px;height:${side}px">`).join('')}</div>`;
+}
+/** Pictures a model made: as wide as the reply, no taller than 560 px. */
+function madePicsHTML(refs) {
+  return `<div class="msg made">${refs.map((r) => {
+    const a = r.width > 0 && r.height > 0 ? r.width / r.height : 1;
+    return `<img class="pic" src="${esc(picSrc(r))}" alt="Picture" loading="lazy" decoding="async" style="aspect-ratio:${a};max-width:min(100%, ${Math.round(560 * a)}px)">`;
+  }).join('')}</div>`;
 }
 
 function toolResultsMap(items) {
@@ -455,8 +504,15 @@ function toolResultsMap(items) {
 }
 function itemHTML(it, results) {
   switch (it.kind) {
-    case 'user':
-      return `<div class="msg user"><div class="bubble">${esc(it.text)}${it.images ? `${it.text ? '\n' : ''}🖼 ${it.images} image${it.images > 1 ? 's' : ''}` : ''}</div></div>`;
+    case 'user': {
+      // Pictures you attached show above the message; until the Mac has them, a count stands in.
+      const pics = it.imageRefs?.length ? sentPicsHTML(it.imageRefs) : '';
+      const count = !pics && it.images ? `${it.text ? '\n' : ''}🖼 ${it.images} image${it.images > 1 ? 's' : ''}` : '';
+      const bubble = it.text || count ? `<div class="bubble">${esc(it.text)}${count}</div>` : '';
+      return `<div class="msg user">${pics}${bubble}</div>`;
+    }
+    case 'image':
+      return it.imageRefs?.length ? madePicsHTML(it.imageRefs) : '';
     case 'assistant':
       return `<div class="msg assistant"><div class="md">${md(it.text)}</div></div>`;
     case 'system':
@@ -467,8 +523,9 @@ function itemHTML(it, results) {
       const r = results.get(it.id);
       const first = (it.summary || '').split('\n')[0];
       const stat = r ? (r.isError ? '<span class="tstat err">failed</span>' : '<span class="tstat">✓</span>') : '<span class="tstat">…</span>';
+      // What the step returned as pictures stays in view under it, open or not.
       return `<details class="tool"><summary><span class="tname">${esc(it.name.replace(/^mcp__[^_]+(?:_[^_]+)*?__/, ''))}</span><span class="tsum">${esc(first)}</span>${stat}</summary>
-        <pre>${esc(it.summary)}</pre>${r && r.text ? `<pre class="res">${esc(r.text)}</pre>` : ''}</details>`;
+        <pre>${esc(it.summary)}</pre>${r && r.text ? `<pre class="res">${esc(r.text)}</pre>` : ''}</details>${r?.imageRefs?.length ? picsHTML(r.imageRefs, 'step') : ''}`;
     }
     default: return '';
   }
@@ -503,8 +560,10 @@ function toolGroupLabel(names) {
 function toolGroupHTML(tools, results) {
   const failed = tools.some((t) => results.get(t.id)?.isError);
   const label = toolGroupLabel(tools.map((t) => t.name));
+  // Folded, the latest pictures the steps returned show under it (open, each step shows its own).
+  const latest = tools.flatMap((t) => results.get(t.id)?.imageRefs || []).slice(-3);
   return `<details class="toolgroup"><summary>${esc(label)}${failed ? ' <span class="warn">⚠</span>' : ''} <span class="chev">›</span></summary>
-    <div class="steps">${tools.map((t) => itemHTML(t, results)).join('')}</div></details>`;
+    <div class="steps">${tools.map((t) => itemHTML(t, results)).join('')}</div></details>${latest.length ? picsHTML(latest, 'latest') : ''}`;
 }
 function renderTranscript(scrollBottom) {
   const el = $('#transcript');
@@ -534,6 +593,48 @@ function renderTranscript(scrollBottom) {
   if (scrollBottom || nearBottom) el.scrollTop = el.scrollHeight;
   renderApprovals();
 }
+
+// A picture clicked in the chat opens large; arrows move through its row, Escape or a click outside closes it.
+function openLightbox(img) {
+  const row = [...(img.closest('.pics, .made')?.querySelectorAll('img.pic') || [img])];
+  let i = Math.max(0, row.indexOf(img));
+  let lb = $('#lightbox');
+  if (!lb) {
+    lb = document.createElement('div');
+    lb.id = 'lightbox';
+    lb.className = 'lightbox';
+    lb.innerHTML = '<img alt="Picture"><div class="lb-bar"><span class="lb-n"></span><a class="lb-open" target="_blank" rel="noopener">Open original</a><button class="lb-close" aria-label="Close">✕</button></div>';
+    document.body.appendChild(lb);
+    lb.addEventListener('click', (e) => { if (e.target === lb || e.target.closest('.lb-close')) closeLightbox(); });
+  }
+  const show = () => {
+    const src = row[i].getAttribute('src');
+    lb.querySelector('img').src = src;
+    lb.querySelector('.lb-open').href = src;
+    lb.querySelector('.lb-n').textContent = row.length > 1 ? `${i + 1} of ${row.length}` : '';
+  };
+  if (lb.onkey) document.removeEventListener('keydown', lb.onkey);
+  lb.onkey = (e) => {
+    if (e.key === 'Escape') closeLightbox();
+    else if (e.key === 'ArrowRight' && i < row.length - 1) { i++; show(); }
+    else if (e.key === 'ArrowLeft' && i > 0) { i--; show(); }
+  };
+  document.addEventListener('keydown', lb.onkey);
+  show();
+  lb.classList.add('open');
+}
+function closeLightbox() {
+  const lb = $('#lightbox');
+  if (!lb) return;
+  lb.classList.remove('open');
+  document.removeEventListener('keydown', lb.onkey);
+  lb.onkey = null;
+  lb.querySelector('img').removeAttribute('src');
+}
+$('#transcript').addEventListener('click', (e) => {
+  const img = e.target.closest('img.pic');
+  if (img) { e.preventDefault(); openLightbox(img); }
+});
 
 // ---------- live events ----------
 function connectSession(id) {
@@ -856,6 +957,9 @@ function renderModeOptions() {
   $('#modeLabel').firstChild.textContent = 'Permissions\n';
   $('#modeSel').innerHTML = (p.modes || []).map((m) => `<option value="${esc(m.id)}">${esc(m.label)}</option>`).join('');
   $('#modeLabel').classList.toggle('hidden', !(p.modes || []).length);
+  const models = switchableModels(a);
+  $('#modelSel').innerHTML = models.map((m) => `<option value="${esc(m.id)}">${esc(m.label)}</option>`).join('');
+  $('#modelLabel').classList.toggle('hidden', !models.length);
 }
 $('#modeSel').onchange = async (e) => {
   const mode = e.target.value;
@@ -864,6 +968,14 @@ $('#modeSel').onchange = async (e) => {
   // Claude, Codex and Forge change a running session.
   if ((S.runner && S.runner.state !== 'closed' && !S.runner.shared))
     await api(`/api/sessions/${enc(S.current.id)}/mode`, { body: { permissionMode: mode } }).catch(() => {});
+};
+// The Mac keeps the pick for the chat: the next message (from here, the phone or the Mac) uses it.
+$('#modelSel').onchange = async (e) => {
+  const model = e.target.value;
+  if (!model || !S.current) return;
+  S.current.chosenModel = model;
+  renderChatHeader();
+  await api(`/api/sessions/${enc(S.current.id)}/model`, { body: { model } }).catch((err) => showNotice(esc(err.message), true));
 };
 $('#renameBtn').onclick = async () => {
   const t = prompt(isClaude(appOf(S.current)) ? 'Rename chat (shown in Omni):' : `Rename chat (also renames it in ${appName(S.current)}):`, S.current.title);

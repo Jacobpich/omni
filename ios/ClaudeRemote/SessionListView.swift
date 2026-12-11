@@ -63,85 +63,80 @@ struct SessionListView: View {
     struct Fold { let count: Int; let unread: Int; let open: Bool }
     struct ChatGroup: Identifiable { let id: String; let title: String; var rows: [Row] }
 
-    /// Needs you, then Running, then everything else: a section per project (newest activity first, sub-chats
-    /// under the chat that started them), or with Recent one "Chats" list, newest first. Same on every tab.
+    /// Needs you, then Running, then one "Chats" list of everything else, newest first, on every tab. A chat that
+    /// another chat started or forked sits under it, behind a "3 sub-chats" line (tap it to show them), and a chat's
+    /// place counts its sub-chats' activity, so a busy sub-chat brings the chat that started it up. A sub-chat that
+    /// needs you or is running shows on its own at the top, saying which chat started it.
     private var groups: [ChatGroup] {
-        var list = filtered.sorted { ($0.lastActivity ?? 0) > ($1.lastActivity ?? 0) }
-        var head: [ChatGroup] = []
-        if filter != "archived" {
-            let needs = list.filter(isNeeds)
-            let working = list.filter { app.state($0) == .working }
-            if !needs.isEmpty { head.append(ChatGroup(id: Self.needsTitle, title: Self.needsTitle, rows: needs.map { flatRow($0) })) }
-            if !working.isEmpty { head.append(ChatGroup(id: Self.workingTitle, title: Self.workingTitle, rows: working.map { flatRow($0) })) }
-            let pulled = Set((needs + working).map(\.id))
-            list.removeAll { pulled.contains($0.id) }
-        }
-        if list.isEmpty { return head.map { withDividers($0) } }
-        if app.listArrange != "recent" { return (head + projectGroups(list)).map { withDividers($0) } }
-        let title = filter == "archived" ? "Archived" : Self.chatsTitle
-        return (head + [ChatGroup(id: title, title: title, rows: list.map { flatRow($0) })]).map { withDividers($0) }
-    }
-
-    /// A chat in a plain list; a sub-chat says which chat started it.
-    private func flatRow(_ s: ChatSummary) -> Row {
-        Row(s: s, parentTitle: s.parentId.flatMap { app.session($0)?.displayTitle })
-    }
-
-    private static func projectKey(_ s: ChatSummary) -> String { s.projectPath ?? s.project ?? "" }
-
-    /// A section per project, the one with the newest activity first and chats with no project last. Each chat
-    /// that started others is followed by a "3 sub-chats" line; tap it to show them, nested under it.
-    private func projectGroups(_ list: [ChatSummary]) -> [ChatGroup] {
-        let ids = Set(list.map(\.id))
+        let list = filtered
+        let byId = Dictionary(list.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
+        // The chat that started this one, when it's in the list too.
+        func parent(_ s: ChatSummary) -> ChatSummary? { s.parentId.flatMap { $0 == s.id ? nil : byId[$0] } }
         var kids: [String: [ChatSummary]] = [:]
-        for s in list { if let p = s.parentId, p != s.id, ids.contains(p) { kids[p, default: []].append(s) } }
-        // A chat sits under its parent when the parent is listed too; otherwise it's a top-level chat.
-        var roots = list.filter { s in !(s.parentId.map { $0 != s.id && ids.contains($0) } ?? false) }
-        var reached = Set<String>()
-        func reach(_ id: String) { guard reached.insert(id).inserted else { return }; for k in kids[id] ?? [] { reach(k.id) } }
-        roots.forEach { reach($0.id) }
-        // Chats whose parents loop back to each other (never expected) would vanish; list them on their own.
-        for s in list where !reached.contains(s.id) { roots.append(s); reach(s.id) }
+        for s in list { if let p = parent(s) { kids[p.id, default: []].append(s) } }
 
-        // Newest activity anywhere in a chat's family, so a chat whose sub-chats are busy stays near the top.
+        // Newest activity anywhere in a chat's family, the sub-chats up top included.
         var latestCache: [String: Double] = [:]
-        func latest(_ s: ChatSummary, _ seen: Set<String>) -> Double {
+        var visiting = Set<String>()
+        func latest(_ s: ChatSummary) -> Double {
             if let v = latestCache[s.id] { return v }
-            var v = s.lastActivity ?? 0
-            for k in kids[s.id] ?? [] where !seen.contains(k.id) { v = max(v, latest(k, seen.union([s.id]))) }
+            guard visiting.insert(s.id).inserted else { return s.lastActivity ?? 0 }
+            let v = (kids[s.id] ?? []).reduce(s.lastActivity ?? 0) { max($0, latest($1)) }
             latestCache[s.id] = v
             return v
         }
+        func newestFirst(_ a: [ChatSummary]) -> [ChatSummary] { a.sorted { latest($0) > latest($1) } }
+
+        // Chats that need you or are running go to the top, each on its own line.
+        var needs: [ChatSummary] = [], working: [ChatSummary] = []
+        if filter != "archived" {
+            needs = list.filter(isNeeds)
+            working = list.filter { app.state($0) == .working }
+        }
+        let pulled = Set((needs + working).map(\.id))
+        // Every other chat sits under the chat that started it, wherever that one is listed.
+        func below(_ s: ChatSummary) -> [ChatSummary] { (kids[s.id] ?? []).filter { !pulled.contains($0.id) } }
+        var roots = list.filter { !pulled.contains($0.id) && parent($0) == nil }
+        var reached = Set<String>()
+        func reach(_ s: ChatSummary) { guard reached.insert(s.id).inserted else { return }; below(s).forEach(reach) }
+        (needs + working + roots).forEach(reach)
+        // Chats whose parents loop back to each other (never expected) would vanish; list them on their own.
+        for s in list where !reached.contains(s.id) { roots.append(s); reach(s) }
+
         func unreadBelow(_ s: ChatSummary, _ seen: Set<String>) -> Int {
-            (kids[s.id] ?? []).filter { !seen.contains($0.id) }
-                .reduce(0) { $0 + (app.isUnread($1) ? 1 : 0) + unreadBelow($1, seen.union([s.id])) }
+            below(s).filter { !seen.contains($0.id) }
+                .reduce(0) { $0 + (app.isUnread($1) ? 1 : 0) + unreadBelow($1, seen.union([$1.id])) }
         }
         // The open chat's parents stay unfolded, so it's never hidden (the Mac outlines it in the sidebar).
         var openPath = Set<String>()
-        var cur = app.path.last.flatMap { id in list.first { $0.id == id } }
-        while let c = cur, let p = c.parentId, openPath.insert(p).inserted { cur = list.first { $0.id == p } }
+        var cur = app.path.last.flatMap { byId[$0] }
+        while let c = cur, !pulled.contains(c.id), let p = parent(c), openPath.insert(p.id).inserted { cur = p }
 
-        var sections: [String: ChatGroup] = [:]
-        var at: [String: Double] = [:]
-        for root in roots.sorted(by: { latest($0, []) > latest($1, []) }) {
-            let key = Self.projectKey(root)
-            var g = sections[key] ?? ChatGroup(id: "project:" + key, title: key.isEmpty ? Self.otherTitle : (root.project ?? root.folderName ?? key), rows: [])
-            func add(_ s: ChatSummary, _ depth: Int, _ seen: Set<String>) {
-                let parent = depth == 0 ? s.parentId.flatMap { app.session($0)?.displayTitle } : nil
-                g.rows.append(Row(s: s, depth: depth, parentTitle: parent, showFolder: Self.projectKey(s) != key))
-                let children = (kids[s.id] ?? []).filter { !seen.contains($0.id) }.sorted { latest($0, []) > latest($1, []) }
+        func rows(_ top: [ChatSummary]) -> [Row] {
+            var out: [Row] = []
+            func add(_ s: ChatSummary, _ depth: Int, _ seen: Set<String>, parentFolder: String?) {
+                // On its own, a sub-chat says which chat started it; nested, it names its folder only if it differs.
+                let from = depth == 0 ? s.parentId.flatMap { $0 == s.id ? nil : app.session($0)?.displayTitle } : nil
+                out.append(Row(s: s, depth: depth, parentTitle: from, showFolder: depth == 0 || s.folderName != parentFolder))
+                let seen = seen.union([s.id])
+                let children = newestFirst(below(s).filter { !seen.contains($0.id) })
                 guard !children.isEmpty else { return }
                 let open = !search.isEmpty || app.expandedChats.contains(s.id) || openPath.contains(s.id)
-                g.rows.append(Row(s: s, depth: depth, fold: Fold(count: children.count, unread: unreadBelow(s, seen), open: open)))
-                if open { for c in children { add(c, depth + 1, seen.union([s.id])) } }
+                out.append(Row(s: s, depth: depth, fold: Fold(count: children.count, unread: unreadBelow(s, seen), open: open)))
+                if open { for c in children { add(c, depth + 1, seen, parentFolder: s.folderName) } }
             }
-            add(root, 0, [])
-            sections[key] = g
-            at[key] = max(at[key] ?? 0, latest(root, []))
+            for s in newestFirst(top) { add(s, 0, [], parentFolder: nil) }
+            return out
         }
-        return sections.keys
-            .sorted { a, b in a.isEmpty != b.isEmpty ? !a.isEmpty : (at[a] ?? 0) > (at[b] ?? 0) }
-            .compactMap { sections[$0] }
+
+        var out: [ChatGroup] = []
+        if !needs.isEmpty { out.append(ChatGroup(id: Self.needsTitle, title: Self.needsTitle, rows: rows(needs))) }
+        if !working.isEmpty { out.append(ChatGroup(id: Self.workingTitle, title: Self.workingTitle, rows: rows(working))) }
+        if !roots.isEmpty {
+            let title = filter == "archived" ? "Archived" : Self.chatsTitle
+            out.append(ChatGroup(id: title, title: title, rows: rows(roots)))
+        }
+        return out.map { withDividers($0) }
     }
 
     /// The dotted line goes under every row but a group's last, and not between a chat and its "sub-chats" line.
@@ -158,7 +153,6 @@ struct SessionListView: View {
     static let needsTitle = "Needs you"
     static let workingTitle = "Running"
     static let chatsTitle = "Chats"
-    static let otherTitle = "Other chats"
 
     /// A centered label with a hairline on each side, so each group stands apart.
     @ViewBuilder private func sectionHeader(_ name: String, count: Int) -> some View {
@@ -480,7 +474,7 @@ struct SessionListView: View {
             ForEach(groups) { g in
                 Section {
                     #if targetEnvironment(macCatalyst)
-                    sectionHeader(g.title, count: g.rows.filter { $0.fold == nil }.count)
+                    sectionHeader(g.title, count: g.rows.filter { $0.fold == nil && $0.depth == 0 }.count)
                     #endif
                     if g.rows.isEmpty {
                         Text("No chats").font(.subheadline).foregroundStyle(.secondary)
@@ -493,7 +487,7 @@ struct SessionListView: View {
                     }
                 } header: {
                     #if !targetEnvironment(macCatalyst)
-                    sectionHeader(g.title, count: g.rows.filter { $0.fold == nil }.count)
+                    sectionHeader(g.title, count: g.rows.filter { $0.fold == nil && $0.depth == 0 }.count)
                     #endif
                 }
             }

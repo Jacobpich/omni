@@ -26,7 +26,8 @@ import { setClaudeProjectDirs } from './providers/links.mjs';
 import { findClaudeFolders } from './providers/claude-folders.mjs';
 import { Suggestions, textKey } from './providers/suggest.mjs';
 import { kindOf, claudeDecision, claudeForm, formResult } from './providers/decisions.mjs';
-import { ForgeVoice, refuseUpgrade } from './providers/voice.mjs';
+import { ForgeVoice, ForgeVoiceLine, refuseUpgrade } from './providers/voice.mjs';
+import { claudeImages, imageRefs, readImage } from './providers/images.mjs';
 import { AgentTracker, AGENT_TOOLS, honestStatus } from './providers/subagents.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
@@ -231,7 +232,12 @@ const publicURL = () => config.publicURL || publicURLCache || (publicURLCache = 
   return null;
 })());
 const hub = new AppHub({ dataDir: DATA_DIR, publicBase: publicURL });
-const assistants = new Assistants({ dataDir: DATA_DIR });
+// Forge's voice line (Aster), if this Mac runs one: its conversation (Assistants › Aster) and calls to her
+// both go through here. It listens on one address (the Tailscale one, 127.0.0.1 or FORGE_BIND_HOST);
+// `forgeVoiceHost` in config.json points elsewhere.
+const voiceLine = new ForgeVoiceLine({ configHost: () => config.forgeVoiceHost, tailscaleIP: () => tailscaleIP() });
+const forgeVoice = new ForgeVoice({ line: voiceLine });
+const assistants = new Assistants({ dataDir: DATA_DIR, voiceLine });
 // Warm the app hub (scan, phone check, posted links) so the first Apps open doesn't wait for it.
 setTimeout(() => hub.list({ fresh: true }).catch(() => {}), 3000);
 // Chats removed from Omni's list (their files stay on the Mac).
@@ -241,6 +247,14 @@ const chatModes = () => (remoteState.modes ||= {});
 function rememberMode(id, mode) {
   if (!id || !mode || chatModes()[id] === mode) return;
   chatModes()[id] = mode; saveState();
+}
+// The model picked for each chat (the model button under the message box): every later message uses it,
+// whichever phone, Mac or browser sends it. Codex profiles are only picked when a chat starts, so they're not kept.
+const chatModels = () => (remoteState.models ||= {});
+function rememberModel(id, model) {
+  model = typeof model === 'string' ? model.trim() : '';
+  if (!id || !model || model.startsWith('profile:') || chatModels()[id] === model) return;
+  chatModels()[id] = model; saveState();
 }
 // App Store Connect API key IDs look like push keys but can't push; listed here so they're never adopted.
 const ascKeyId = config.ascKeyId || null;
@@ -478,7 +492,9 @@ function resultText(content) {
   if (Array.isArray(content)) return content.map(c => c.type === 'text' ? c.text : c.type === 'image' ? '[image]' : '').join('\n');
   return '';
 }
-function normalize(messages) {
+/// Transcript messages as chat items. Pictures become references (providers/images.mjs): a tool's result
+/// carries `imageRefs` for the images it returned, and your message for the ones you attached.
+function normalize(messages, chatId) {
   const items = [];
   for (const m of messages) {
     const msg = m.message || {};
@@ -492,14 +508,18 @@ function normalize(messages) {
     if (m.type === 'user') {
       const texts = [];
       let images = 0;
+      const pics = chatId && m.uuid ? claudeImages(m) : [];
+      const refs = (owner) => (pics.length ? imageRefs(pics, chatId, m.uuid, (p) => p.owner === owner) : []);
       for (const c of content) {
         if (c.type === 'text') { const t = cleanUserText(c.text); if (t) texts.push(t); }
         else if (c.type === 'image') images++;
         else if (c.type === 'tool_result') {
-          items.push({ kind: 'tool_result', uuid: m.uuid, toolUseId: c.tool_use_id, isError: !!c.is_error, text: clip(resultText(c.content), 3000) });
+          const r = refs(c.tool_use_id);
+          items.push({ kind: 'tool_result', uuid: m.uuid, toolUseId: c.tool_use_id, isError: !!c.is_error, text: clip(resultText(c.content), 3000), ...(r.length ? { imageRefs: r } : {}) });
         }
       }
-      if (texts.length || images) items.push({ kind: 'user', uuid: m.uuid, text: texts.join('\n\n'), images });
+      const mine = images ? refs('user') : [];
+      if (texts.length || images) items.push({ kind: 'user', uuid: m.uuid, text: texts.join('\n\n'), images, ...(mine.length ? { imageRefs: mine } : {}) });
     } else if (m.type === 'assistant') {
       for (const c of content) {
         if (c.type === 'text' && c.text?.trim()) items.push({ kind: 'assistant', uuid: m.uuid, text: c.text });
@@ -510,8 +530,13 @@ function normalize(messages) {
   return items;
 }
 
-// Incremental JSONL reader: only new bytes are parsed after the first read.
-const tcache = new Map(); // id -> { file, offset, rest: Buffer, items, toolIdx }
+// Incremental JSONL reader: only new bytes are parsed after the first read. Lines are picked out of the raw
+// bytes, so lines no chat item comes from are never decoded; lines holding pictures are remembered by where they
+// sit in the file, so a picture is read back from there instead of being kept in memory.
+const tcache = new Map(); // id -> { file, offset, rest: Buffer, items, pictures: Map(message uuid -> [position, length]), agents: AgentTracker }
+const LINE_KEYS = ['"type":"user"', '"type":"assistant"', 'compact_boundary', '"queued_command"'].map((k) => Buffer.from(k));
+const IMAGE_KEY = Buffer.from('"type":"image"');
+const QUEUE_KEY = Buffer.from('{"type":"queue-operation"');   // notifications and hand-backs, for the sub-agent rows
 function entryToMessage(d, sidechain = false) {
   if (!d || (d.isSidechain && !sidechain) || d.isMeta || d.isCompactSummary) return null;
   // Slash commands run on the chat (e.g. a model switch from the phone) show as a small note, not as your message.
@@ -538,30 +563,57 @@ function readTranscriptSync(id) {
   if (!c || !c.file) {
     const file = transcriptFile(id);
     if (!file) return [];
-    c = { file, offset: 0, rest: Buffer.alloc(0), items: [], agents: new AgentTracker() };
+    c = { file, offset: 0, rest: Buffer.alloc(0), items: [], pictures: new Map(), agents: new AgentTracker() };
     tcache.set(id, c);
     if (tcache.size > 40) tcache.delete(tcache.keys().next().value);
   }
   let st; try { st = fs.statSync(c.file); } catch { return c.items; }
-  if (st.size < c.offset) { c.offset = 0; c.rest = Buffer.alloc(0); c.items = []; c.agents = new AgentTracker(); }
+  if (st.size < c.offset) { c.offset = 0; c.rest = Buffer.alloc(0); c.items = []; c.pictures = new Map(); c.agents = new AgentTracker(); }
   if (st.size > c.offset) {
     const buf = Buffer.alloc(st.size - c.offset);
     const fd = fs.openSync(c.file, 'r');
     try { fs.readSync(fd, buf, 0, buf.length, c.offset); } finally { fs.closeSync(fd); }
+    const base = c.offset - c.rest.length;   // where `all` starts in the file
     c.offset = st.size;
     const all = c.rest.length ? Buffer.concat([c.rest, buf]) : buf;
     const lastNL = all.lastIndexOf(10);
     if (lastNL === -1) { c.rest = all; return c.items; }
     c.rest = all.subarray(lastNL + 1);
     const msgs = [];
-    for (const line of all.subarray(0, lastNL).toString('utf8').split('\n')) {
-      if (line.startsWith('{"type":"queue-operation"')) { try { c.agents.add(JSON.parse(line)); } catch {} continue; }   // notifications, hand-backs
-      if (!line || (!line.includes('"type":"user"') && !line.includes('"type":"assistant"') && !line.includes('compact_boundary') && !line.includes('"queued_command"'))) continue;
-      try { const d = JSON.parse(line); c.agents.add(d); const m = entryToMessage(d); if (m) msgs.push(m); } catch {}
+    for (let start = 0; start < lastNL;) {
+      let nl = all.indexOf(10, start);
+      if (nl === -1 || nl > lastNL) nl = lastNL;
+      const line = all.subarray(start, nl);
+      const queued = line.subarray(0, QUEUE_KEY.length).equals(QUEUE_KEY);
+      if (line.length && (queued || LINE_KEYS.some((k) => line.includes(k)))) {
+        try {
+          const d = JSON.parse(line.toString('utf8'));
+          c.agents.add(d);
+          const m = queued ? null : entryToMessage(d);
+          if (m) {
+            msgs.push(m);
+            if (m.uuid && line.includes(IMAGE_KEY)) c.pictures.set(m.uuid, [base + start, nl - start]);
+          }
+        } catch {}
+      }
+      start = nl + 1;
     }
-    if (msgs.length) c.items.push(...normalize(msgs));
+    if (msgs.length) c.items.push(...normalize(msgs, id));
   }
   return c.items;
+}
+/// Picture `n` of a transcript message (its place in claudeImages), read back from the transcript.
+async function claudeImage(id, uuid, n) {
+  readTranscriptSync(id);
+  const c = tcache.get(id);
+  const at = c?.pictures?.get(uuid);
+  if (!at) return null;
+  const buf = Buffer.alloc(at[1]);
+  const fh = await fsp.open(c.file, 'r');
+  try { await fh.read(buf, 0, at[1], at[0]); } finally { await fh.close(); }
+  let m = null;
+  try { m = entryToMessage(JSON.parse(buf.toString('utf8'))); } catch { return null; }
+  return m?.uuid === uuid ? claudeImages(m)[n] || null : null;
 }
 async function readTranscript(id) { return readTranscriptSync(id); }
 
@@ -890,9 +942,6 @@ const PROVIDERS = {
   forge: config.forge === false ? null : new CodexProvider(providerCtx, FLAVORS.forge),
 };
 const PROVIDER_LIST = Object.values(PROVIDERS).filter(Boolean);
-// Forge's voice line (Aster), if this Mac runs one: calls from Forge chats on the phone come through here.
-// It listens on the Tailscale address; `forgeVoiceHost` in config.json points elsewhere.
-const forgeVoice = PROVIDERS.forge ? new ForgeVoice({ hosts: () => [config.forgeVoiceHost, tailscaleIP(), '127.0.0.1'].filter((h, i, a) => h && a.indexOf(h) === i) }) : null;
 /** 'codex:<id>' -> { p: provider, raw: '<id>' }; null for Claude chats (no prefix, or a Claude account's). */
 function route(id) {
   const i = id.indexOf(':');
@@ -1108,7 +1157,7 @@ class Runner {
   }
   async interrupt() { try { await this.q.interrupt(); } catch {} }
   async setMode(mode) { this.permissionMode = mode; rememberMode(this.id, mode); try { await this.q.setPermissionMode(mode); } catch {} emit('state', { id: this.id, state: this.state, permissionMode: mode }, this.id); }
-  /// Switch this chat's model (picked in the phone's ⋯ menu); takes effect from the next reply.
+  /// Switch this chat's model (the model button under the message box); takes effect from the next reply.
   async setModel(model) { if (!model || model === this.model) return; this.model = model; try { await this.q.setModel(model); } catch {} emit('state', { id: this.id, state: this.state, model, permissionMode: this.permissionMode }, this.id); }
   close() {
     if (this.closed) return;
@@ -1196,7 +1245,10 @@ async function startClaudeRunner(id, cur, b) {
   }
   const mode = b.permissionMode || chatModes()[id] || cur.permissionMode || 'default';
   rememberMode(newId, mode);
-  const r = new Runner({ id: newId, cwd: cur.cwd || HOME, model: b.model || cur.model, effort: cur.effort, permissionMode: mode, resume: id, fork: !!b.fork });
+  // The model picked for this chat (with this message, or earlier); else the one the Mac app has for it.
+  const picked = b.model || chatModels()[id];
+  rememberModel(newId, picked);
+  const r = new Runner({ id: newId, cwd: cur.cwd || HOME, model: picked || cur.model, effort: cur.effort, permissionMode: mode, resume: id, fork: !!b.fork });
   runners.set(newId, r);
   r.send(b.text || '', b.images || []);
   indexCache.at = 0; emit('sessions', {});
@@ -1401,6 +1453,18 @@ function startLogin() {
 function send(res, code, body, type = 'application/json') {
   res.writeHead(code, { 'content-type': type, 'cache-control': 'no-store' });
   res.end(type === 'application/json' ? JSON.stringify(body) : body);
+}
+/// A picture's bytes. One kept in a chat's history never changes, so it's cached for good; one read from a file
+/// (an image Codex looked at, which may be written again) is kept a few minutes, then checked by its size and date.
+function sendImage(req, res, img) {
+  const headers = { 'content-type': img.type, 'content-length': img.buf.length, 'x-content-type-options': 'nosniff' };
+  if (img.file) {
+    const etag = `"${img.file.size.toString(36)}-${Math.floor(img.file.mtimeMs).toString(36)}"`;
+    Object.assign(headers, { etag, 'cache-control': 'private, max-age=300' });
+    if (req.headers['if-none-match'] === etag) { res.writeHead(304, { etag, 'cache-control': headers['cache-control'] }); return res.end(); }
+  } else headers['cache-control'] = 'private, max-age=31536000, immutable';
+  res.writeHead(200, headers);
+  res.end(img.buf);
 }
 async function body(req, limit = 40 * 1024 * 1024) {
   const chunks = []; let n = 0;
@@ -1679,6 +1743,21 @@ code{word-break:break-all;font-size:12px;color:#a29f94;display:block;max-width:3
     }
   }
 
+  // A picture in a chat (providers/images.mjs): /api/sessions/<chat>/image/<item>/<n>.
+  const pm = p.match(/^\/api\/sessions\/([^/]+)\/image\/([^/]+)\/(\d{1,4})$/);
+  if (pm && req.method === 'GET') {
+    let id, item;
+    try { id = decodeURIComponent(pm[1]); item = decodeURIComponent(pm[2]); } catch { return send(res, 400, { error: 'bad address' }); }
+    // Chat ids as the other routes take them: a Claude chat's uuid (with its account), or a Codex or Forge thread.
+    if (!/^(?:(?:claude-[\w-]+:)?[0-9a-f-]{36}|(?:codex|forge):[\w.-]+)$/i.test(id) || !/^[\w.:-]{1,200}$/.test(item)) return send(res, 404, { error: 'not found' });
+    const rt = route(id);
+    if (rt === undefined || (rt === null && !accountOf(id))) return send(res, 404, { error: 'not found' });
+    const src = rt ? await rt.p.image(rt.raw, item, Number(pm[3])) : await claudeImage(id, item, Number(pm[3]));
+    const img = await readImage(src);
+    if (!img) return send(res, 404, { error: 'No such picture' });
+    return sendImage(req, res, img);
+  }
+
   if (p === '/api/sessions' && req.method === 'GET') {
     // Chats deleted from Omni stay on the Mac; ?deleted=1 lists them so they can be restored.
     const all = await sessionIndex(url.searchParams.has('fresh'));
@@ -1731,7 +1810,7 @@ code{word-break:break-all;font-size:12px;color:#a29f94;display:block;max-width:3
     const [others, voice] = await Promise.all([
       Promise.all(PROVIDER_LIST.map((pv) => withTimeout(pv.info().catch((e) => ({ id: pv.id, name: pv.name, available: false, error: e.message, models: [], modes: [] })), 8000,
         { id: pv.id, name: pv.name, available: false, error: 'Not responding', models: [], modes: [] }))),
-      forgeVoice ? forgeVoice.available() : false,
+      PROVIDERS.forge ? forgeVoice.available() : false,
     ]);
     // `voice`: Forge's voice line answers, so Forge chats offer a call to Aster.
     if (voice) for (const x of others) if (x.id === 'forge' && x.available) x.voice = true;
@@ -1777,6 +1856,7 @@ code{word-break:break-all;font-size:12px;color:#a29f94;display:block;max-width:3
       const pv = PROVIDERS[b.provider];
       if (!pv) return send(res, 400, { error: `Unknown app: ${b.provider}` });
       const r = await pv.create({ ...b, cwd });
+      rememberModel(r.id, b.model);
       indexCache.at = 0; emit('sessions', {});
       return send(res, 200, r);
     }
@@ -1785,6 +1865,7 @@ code{word-break:break-all;font-size:12px;color:#a29f94;display:block;max-width:3
     remoteState.sessions[id] = { title, cwd, createdAt: Date.now(), model: b.model || null };
     saveState();
     rememberMode(id, b.permissionMode);
+    rememberModel(id, b.model);
     const r = new Runner({ id, cwd, model: b.model, permissionMode: b.permissionMode, effort: b.effort });
     runners.set(id, r);
     r.send(b.text || '', b.images || []);
@@ -1814,12 +1895,17 @@ code{word-break:break-all;font-size:12px;color:#a29f94;display:block;max-width:3
     const rt = route(id);
     if (!rt) return send(res, 404, { error: 'That app isn\'t connected' });
     const { p: pv, raw } = rt;
-    if (!action && req.method === 'GET') return send(res, 200, await pv.read(raw, Number(url.searchParams.get('limit')) || 0));
+    if (!action && req.method === 'GET') {
+      const out = await pv.read(raw, Number(url.searchParams.get('limit')) || 0);
+      return send(res, 200, { ...out, session: out.session && { ...out.session, chosenModel: chatModels()[id] || null } });
+    }
     if (action === 'send' && req.method === 'POST') {
       const b = await body(req);
       if (b.clientId && seenClientIds.has(b.clientId)) return send(res, 200, { id: seenClientIds.get(b.clientId), duplicate: true });
       while (starting.has(id)) await starting.get(id);
       if (b.clientId && seenClientIds.has(b.clientId)) return send(res, 200, { id: seenClientIds.get(b.clientId), duplicate: true });
+      // The model picked for this chat goes with every message (Codex sets it on each turn).
+      if (!b.fork) { rememberModel(id, b.model); b.model ||= chatModels()[id]; }
       let release; starting.set(id, new Promise((r) => { release = r; }));
       try {
         const r = await pv.send(raw, b);
@@ -1830,6 +1916,15 @@ code{word-break:break-all;font-size:12px;color:#a29f94;display:block;max-width:3
     }
     if (action === 'interrupt' && req.method === 'POST') { await pv.interrupt(raw); return send(res, 200, { ok: true }); }
     if (action === 'mode' && req.method === 'POST') { const b = await body(req); await pv.setMode(raw, b.permissionMode); return send(res, 200, { ok: true }); }
+    if (action === 'model' && req.method === 'POST') {
+      // Picked under the message box: the next turn uses it, and so does every one after.
+      const b = await body(req);
+      const model = String(b.model || '').trim();
+      if (!model || model.startsWith('profile:')) return send(res, 400, { error: 'Pick a model' });
+      rememberModel(id, model);
+      await pv.setModel(raw, model);
+      return send(res, 200, { ok: true, model });
+    }
     if (action === 'release' && req.method === 'POST') { await pv.release(raw); return send(res, 200, { ok: true }); }
     if (action === 'rename' && req.method === 'POST') {
       const b = await body(req);
@@ -1851,7 +1946,7 @@ code{word-break:break-all;font-size:12px;color:#a29f94;display:block;max-width:3
       const offset = limit && all.length > limit ? all.length - limit : 0;
       const items = offset ? all.slice(offset) : all;
       const r = runners.get(id);
-      return send(res, 200, { session: s || { id }, items, total: all.length, offset, runner: r ? { state: r.state, permissionMode: r.permissionMode, model: r.model, partial: r.partial, ...r.bgInfo() } : null, waiting: waitingList(id), ...chatAgents(id) });
+      return send(res, 200, { session: { ...(s || { id }), chosenModel: chatModels()[id] || null }, items, total: all.length, offset, runner: r ? { state: r.state, permissionMode: r.permissionMode, model: r.model, partial: r.partial, ...r.bgInfo() } : null, waiting: waitingList(id), ...chatAgents(id) });
     }
     if (action === 'waiting' && req.method === 'POST') {
       // { qid, do: 'cancel' } drops a waiting message; { do: 'now' } stops the Mac's turn and sends them all.
@@ -1887,6 +1982,7 @@ code{word-break:break-all;font-size:12px;color:#a29f94;display:block;max-width:3
         seenClientIds.set(b.clientId, sid);
         if (seenClientIds.size > 500) seenClientIds.delete(seenClientIds.keys().next().value);
       };
+      if (!b.fork) rememberModel(id, b.model);
       // A second tap while the first is still starting the chat waits for it instead of starting a twin.
       while (starting.has(id)) await starting.get(id);
       yieldToMac();
@@ -1913,12 +2009,25 @@ code{word-break:break-all;font-size:12px;color:#a29f94;display:block;max-width:3
         } finally { starting.delete(id); release(); }
       }
       if (b.clientId && seenClientIds.has(b.clientId)) return send(res, 200, { id: seenClientIds.get(b.clientId), duplicate: true });
-      if (b.model) await r.setModel(b.model);
+      // The model picked for this chat, from this message or an earlier pick, answers from here on.
+      const picked = b.model || chatModels()[id];
+      if (picked) await r.setModel(picked);
       r.send(b.text || '', b.images || []);
       remember(id);
       return send(res, 200, { id });
     }
     if (action === 'interrupt' && req.method === 'POST') { await runners.get(id)?.interrupt(); return send(res, 200, { ok: true }); }
+    if (action === 'model' && req.method === 'POST') {
+      // Picked under the message box. It's kept for the chat and goes with the next message; a chat sitting
+      // ready here switches now, and one mid-reply switches when the next message goes (not part-way through).
+      const b = await body(req);
+      const model = String(b.model || '').trim();
+      if (!model) return send(res, 400, { error: 'Pick a model' });
+      rememberModel(id, model);
+      const r = runners.get(id);
+      if (r && !r.closed && r.state === 'idle') await r.setModel(model);
+      return send(res, 200, { ok: true, model });
+    }
     if (action === 'mode' && req.method === 'POST') {
       const b = await body(req);
       rememberMode(id, String(b.permissionMode || ''));
@@ -1969,8 +2078,10 @@ server.headersTimeout = 30000;
 function upgrade(req, socket, head) {
   socket.on('error', () => {});
   const url = new URL(req.url, 'http://x');
-  if (url.pathname !== '/api/voice/forge' || !forgeVoice) return refuseUpgrade(socket, 404, 'not found');
-  if (!authed(req, url)) return refuseUpgrade(socket, 401, 'bad token');
+  // Every refusal is logged, so a call that never got through can be looked up here.
+  const from = req.socket.remoteAddress || 'a phone';
+  if (url.pathname !== '/api/voice/forge') { console.log(`voice: no WebSocket at ${url.pathname} for ${from}`); return refuseUpgrade(socket, 404, 'not found'); }
+  if (!authed(req, url)) { console.log(`voice: refused a call from ${from}: its key wasn't accepted`); return refuseUpgrade(socket, 401, 'bad token'); }
   forgeVoice.relay(req, socket, head).catch(() => refuseUpgrade(socket, 502, "Couldn't reach Forge's voice line on this Mac."));
 }
 

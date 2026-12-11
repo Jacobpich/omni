@@ -4,29 +4,12 @@
 //  - "chat" assistants have an OpenAI-compatible endpoint (the Mac's local Qwen, a friend's local-AI harness…):
 //    Omni chats with them through the Mac, so endpoints that only listen on the Mac or the tailnet work too.
 //  - "aster" is Forge's assistant (Forge's voice line, forge-voice): one ongoing conversation kept on the Mac,
-//    reached on its settings port (8795) with Forge's pairing token. It's added by itself on a Mac with Forge.
+//    reached on its settings port (8795) with Forge's pairing token, wherever the voice line listens (see
+//    ForgeVoiceLine in voice.mjs). It's added by itself on a Mac with Forge, and can be called from the phone.
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
 import crypto from 'node:crypto';
-
-const FORGE_HOME = process.env.FORGE_HOME || path.join(os.homedir(), '.forge');
-
-/// Where Aster listens and the token she wants, read fresh each time (Forge may be installed or moved later).
-export function asterEndpoint() {
-  let token = '';
-  try { token = fs.readFileSync(path.join(FORGE_HOME, 'ws-token'), 'utf8').trim(); } catch { return null; }
-  if (!token) return null;
-  const env = {};
-  try {
-    for (const line of fs.readFileSync(path.join(FORGE_HOME, 'services', 'service.env'), 'utf8').split('\n')) {
-      const m = line.match(/^\s*([A-Z_]+)=(.*)$/); if (m) env[m[1]] = m[2].trim().replace(/^["']|["']$/g, '');
-    }
-  } catch {}
-  const host = process.env.FORGE_BIND_HOST || env.FORGE_BIND_HOST || env.FORGE_HOST || '127.0.0.1';
-  const port = Number(process.env.FORGE_VOICE_SETTINGS_PORT || env.FORGE_VOICE_SETTINGS_PORT) || (Number(env.FORGE_VOICE_PORT) || 8794) + 1;
-  return { base: `http://${host.includes(':') ? `[${host}]` : host}:${port}`, token };
-}
+import { ForgeVoiceLine } from './voice.mjs';
 const ASTER = { id: 'aster', name: 'Aster', by: 'Forge · on your Mac', kind: 'aster', icon: 'aster' };
 
 const DEFAULTS = [
@@ -39,7 +22,9 @@ const DEFAULTS = [
 ];
 
 export class Assistants {
-  constructor({ dataDir }) {
+  /// `voiceLine`: finds Forge's voice line, shared with calls (server.mjs makes one for both).
+  constructor({ dataDir, voiceLine }) {
+    this.voice = voiceLine || new ForgeVoiceLine();
     this.file = path.join(dataDir, 'assistants.json');
     this.histDir = path.join(dataDir, 'assistants');
     fs.mkdirSync(this.histDir, { recursive: true });
@@ -47,7 +32,7 @@ export class Assistants {
     this.list = saved?.list || DEFAULTS.map(a => ({ ...a }));
     this.dropped = saved?.dropped || [];   // built-in assistants the user removed, so they aren't added back
     // Aster joins the list by herself on a Mac with Forge (unless she was removed).
-    if (!this.list.some(a => a.kind === 'aster') && !this.dropped.includes('aster') && asterEndpoint()) this.list.unshift({ ...ASTER });
+    if (!this.list.some(a => a.kind === 'aster') && !this.dropped.includes('aster') && this.voice.token()) this.list.unshift({ ...ASTER });
     if (!saved || !saved.list?.some(a => a.kind === 'aster')) this.save();
     this.health = new Map();   // id -> { ok, at, error }
   }
@@ -62,25 +47,25 @@ export class Assistants {
     return this.list.map(a => {
       const { key, ...rest } = a;
       const h = this.health.get(a.id);
-      return { ...rest, hasKey: !!key, status: live(a) ? (h?.ok ? 'ready' : 'offline') : null, error: h?.ok ? null : h?.error || null, models: h?.models || undefined };
+      return {
+        ...rest, hasKey: !!key, status: live(a) ? (h?.ok ? 'ready' : 'offline') : null, error: h?.ok ? null : h?.error || null, models: h?.models || undefined,
+        // Aster can be called (through /api/voice/forge) while her voice line answers.
+        voice: a.kind === 'aster' && h?.ok ? true : undefined,
+      };
     });
   }
 
-  /// Is a chat endpoint answering? Cached for 30 s.
+  /// Is a chat endpoint answering? Cached for 30 s (Aster's voice line keeps its own, shorter when it's down).
   async check(a) {
-    const h = this.health.get(a.id);
-    if (h && Date.now() - h.at < 30_000) return h;
     let r;
     if (a.kind === 'aster') {
-      const e = asterEndpoint();
-      if (!e) r = { ok: false, at: Date.now(), error: "Forge isn't set up on this Mac" };
-      else try {
-        const res = await fetch(e.base + '/conversation?limit=1', { headers: { authorization: `Bearer ${e.token}` }, signal: AbortSignal.timeout(2500) });
-        r = { ok: res.ok, at: Date.now(), error: res.ok ? null : res.status === 401 ? "Forge's token didn't work" : `Answered ${res.status}` };
-      } catch { r = { ok: false, at: Date.now(), error: "Aster's voice line isn't running on the Mac" }; }
+      const e = await this.voice.find();
+      r = { ok: !!e, at: Date.now(), error: e ? null : this.voice.problemText() };
       this.health.set(a.id, r);
       return r;
     }
+    const h = this.health.get(a.id);
+    if (h && Date.now() - h.at < 30_000) return h;
     try {
       const res = await fetch(trim(a.base) + '/models', { headers: auth(a), signal: AbortSignal.timeout(2500) });
       let models = [];
@@ -151,21 +136,26 @@ export class Assistants {
   /// the Mac's Forge app and Forge's iPhone app all agree. "New conversation" doesn't apply to her.
   reset(id) { if (this.get(id)?.kind !== 'aster') writeJSON(this.histPath(id), { messages: [] }); }
 
+  /// Aster's voice line, or an error saying why she can't be reached.
+  async aster() {
+    const e = await this.voice.find();
+    if (!e) throw new Error(this.voice.problemText());
+    return e;
+  }
+
   async asterHistory() {
-    const e = asterEndpoint();
-    if (!e) throw new Error("Forge isn't set up on this Mac");
+    const e = await this.aster();
     let r;
     try { r = await fetch(e.base + '/conversation?limit=80', { headers: { authorization: `Bearer ${e.token}` }, signal: AbortSignal.timeout(8000) }); }
-    catch { throw new Error("Aster's voice line isn't running on the Mac"); }
-    if (!r.ok) throw new Error(`Aster answered ${r.status}`);
+    catch { this.voice.lost(); throw new Error("Aster's voice line isn't running on the Mac"); }
+    if (!r.ok) { if (r.status === 401) this.voice.lost(); throw new Error(`Aster answered ${r.status}`); }
     const page = await r.json();
     return (page.messages || []).map(asterToMessage).filter(m => m.content);
   }
 
   /// Sends a text to Aster and streams her answer in the same shape as chat() below.
   async asterChat(text, res) {
-    const e = asterEndpoint();
-    if (!e) throw new Error("Forge isn't set up on this Mac");
+    const e = await this.aster();
     res.writeHead(200, { 'content-type': 'application/x-ndjson', 'cache-control': 'no-store', 'x-accel-buffering': 'no' });
     const send = (o) => { if (!res.writableEnded) res.write(JSON.stringify(o) + '\n'); };
     let reply = '';
@@ -196,6 +186,7 @@ export class Assistants {
         }
       }
     } catch (err) {
+      if (err.message === 'fetch failed') this.voice.lost();
       send({ error: err.message === 'fetch failed' ? "Aster's voice line isn't running on the Mac" : (err.message || "Couldn't reach Aster") });
     }
     send({ done: true });
@@ -203,7 +194,7 @@ export class Assistants {
   }
 
   async asterStop() {
-    const e = asterEndpoint();
+    const e = await this.voice.find();
     if (!e) return false;
     try {
       const r = await fetch(e.base + '/conversation/stop', { method: 'POST', headers: { authorization: `Bearer ${e.token}` }, signal: AbortSignal.timeout(5000) });
@@ -216,7 +207,7 @@ export class Assistants {
     const a = this.get(id);
     if (a?.kind === 'aster') return this.asterChat(text, res);
     if (!a || a.kind !== 'chat') throw new Error('Not a chat assistant');
-    const messages = this.history(id);
+    const messages = await this.history(id);
     messages.push({ role: 'user', content: String(text), at: Date.now() });
     writeJSON(this.histPath(id), { messages });
     res.writeHead(200, { 'content-type': 'application/x-ndjson', 'cache-control': 'no-store', 'x-accel-buffering': 'no' });
@@ -264,12 +255,14 @@ export class Assistants {
 }
 
 /// One of Aster's messages as a chat line: texts as they are, a call as its transcript, a job as what it did.
-function asterToMessage(m) {
+export function asterToMessage(m) {
   const role = m.from === 'owner' ? 'user' : 'assistant';
   const at = Date.parse(m.date) || undefined;
   let content = String(m.text || '');
-  if (m.kind === 'call' && m.call?.lines?.length) {
-    content = '📞 **Call**\n' + m.call.lines.map(l => `${l.from === 'owner' ? 'You' : 'Aster'}: ${l.text}`).join('\n');
+  if (m.kind === 'call' && m.call) {
+    // As Forge's own apps title it: "Call · 4 min", or "Call · now" while it's going.
+    const lines = (m.call.lines || []).map(l => `**${l.from === 'owner' ? 'You' : 'Aster'}:** ${l.text}`);
+    content = [`📞 **${callTitle(m)}**`, ...lines].join('\n');
     return { role: 'assistant', content, at };
   }
   if (m.kind === 'job' && m.job) {
@@ -278,6 +271,16 @@ function asterToMessage(m) {
     return { role: 'assistant', content, at };
   }
   return { role, content, at };
+}
+
+function callTitle(m) {
+  const ended = Date.parse(m.call?.ended);
+  if (!ended) return 'Call · now';
+  const seconds = Math.max(0, (ended - (Date.parse(m.date) || ended)) / 1000);
+  if (seconds < 60) return `Call · ${Math.max(1, Math.round(seconds))} sec`;
+  const minutes = Math.round(seconds / 60);
+  if (minutes < 60) return `Call · ${minutes} min`;
+  return `Call · ${Math.floor(minutes / 60)} hr` + (minutes % 60 ? ` ${minutes % 60} min` : '');
 }
 
 const trim = (u) => String(u || '').replace(/\/+$/, '');

@@ -49,10 +49,6 @@
       <button data-f="all" class="chip on">Recent</button>
       <button data-f="active" class="chip">Active</button>
       <button data-f="archived" class="chip">Archived</button>
-      <select id="arrange" class="arrange" title="Arrange chats" aria-label="Arrange chats">
-        <option value="project">By project</option>
-        <option value="recent">Recent</option>
-      </select>
     </div>
     <div id="approvalBanner" class="banner attn hidden"></div>
     <ul id="sessionList" class="session-list"></ul>
@@ -76,6 +72,9 @@
       <div id="chatMenu" class="menu hidden">
         <label id="modeLabel">Permissions
           <select id="modeSel"></select>
+        </label>
+        <label id="modelLabel">Model
+          <select id="modelSel"></select>
         </label>
         <button id="renameBtn">Rename</button>
         <button id="copyIdBtn">Copy session ID</button>
