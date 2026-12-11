@@ -136,16 +136,63 @@ struct SubagentRow: View {
 }
 
 /// The chat's quiet status line while only its background work runs: no spinner, since it isn't thinking.
+/// With agents among that work, tapping it lists them (what each is doing, and for how long); picking one
+/// opens its transcript, as its row in the chat does.
 struct BackgroundStatusRow: View {
     let text: String
+    var agents: [SubAgent] = []
+    var open: (SubAgent) -> Void = { _ in }
 
     var body: some View {
+        if agents.isEmpty {
+            line(menu: false)
+        } else {
+            Menu {
+                Section("Still working") {
+                    ForEach(agents) { a in
+                        Button { open(a) } label: {
+                            Text(a.title)
+                            Text(a.menuDetail())
+                        }
+                        .disabled(a.agentId == nil)
+                    }
+                }
+            } label: {
+                line(menu: true)
+            }
+            .menuStyle(.button)
+            .buttonStyle(.plain)
+            .menuIndicator(.hidden)
+            .accessibilityHint("Lists the agents still working")
+        }
+    }
+
+    /// One line, the same height either way (a menu's label is laid out like the plain line).
+    private func line(menu: Bool) -> some View {
         HStack(spacing: 8) {
             Image(systemName: "hourglass").font(.footnote).foregroundStyle(.secondary)
-            Text(text).font(.footnote).foregroundStyle(.secondary)
+            Text(text).font(.footnote).foregroundStyle(.secondary).lineLimit(1)
+            if menu {
+                Image(systemName: "chevron.up.chevron.down").font(.caption2.weight(.semibold)).foregroundStyle(.tertiary)
+            }
         }
         .padding(.top, 2)
+        .contentShape(Rectangle())
         .accessibilityElement(children: .combine)
+    }
+}
+
+extension SubAgent {
+    /// Its line in the status menu: what it's doing now, and how long it has been at it.
+    func menuDetail(now: Date = Date()) -> String {
+        [last.map(activityText) ?? "Working", elapsed(now: now)].compactMap { $0 }.joined(separator: " · ")
+    }
+}
+
+extension ChatModel {
+    /// The chat's sub-agents still at work, in the order they started.
+    var runningAgents: [SubAgent] {
+        agents.values.filter(\.running).sorted { ($0.startedAt ?? 0, $0.id) < ($1.startedAt ?? 0, $1.id) }
     }
 }
 

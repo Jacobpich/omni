@@ -39,6 +39,8 @@ private struct ChatContent: View {
     @State private var newTitle = ""
     @State private var clientId = UUID().uuidString
     @State private var calling = false
+    /// A sub-agent picked from the "Waiting on 3 agents" line: its transcript, open over the chat.
+    @State private var agentSheet: SubAgent?
     /// How many of the latest rows are laid out. They're laid out in full (not lazily), so the chat's height is
     /// exact and it opens on the real bottom instead of blank space; earlier rows are one tap away.
     @State private var window = 80
@@ -91,7 +93,7 @@ private struct ChatContent: View {
                         }
                         .padding(.top, 2)
                     } else if let w = chat.waitingOn {
-                        BackgroundStatusRow(text: w)
+                        BackgroundStatusRow(text: w, agents: chat.runningAgents) { agentSheet = $0 }
                     }
                     ForEach(chat.waiting) { w in
                         WaitingRow(message: w, appTitle: chat.appTitle) {
@@ -150,6 +152,10 @@ private struct ChatContent: View {
             }
             .onChange(of: chat.loading) { _, loading in
                 if !loading { pinToBottom() }
+            }
+            // Here rather than on the status line, so the transcript stays open when that agent finishes.
+            .sheet(item: $agentSheet) { a in
+                if let aid = a.agentId { SubagentSheet(chatId: chat.id, agentId: aid, initial: a) }
             }
             .safeAreaInset(edge: .bottom, spacing: 0) {
                 VStack(spacing: 8) {

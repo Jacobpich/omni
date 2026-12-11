@@ -590,7 +590,12 @@ function renderTranscript(scrollBottom) {
   flush();
   if (S.partial) html += `<div class="msg assistant"><div class="md">${md(S.partial)}</div></div>`;
   const st = currentState();
-  if (st && st.status === 'background') html += `<div class="typing">⧗ ${esc(bgLabel(st.background))}</div>`;
+  if (st && st.status === 'background') {
+    // With agents among the background work, the line lists them (click one to read its transcript).
+    const n = runningAgents().length;
+    html += n ? `<button type="button" class="typing bg-agents" aria-haspopup="menu">⧗ ${esc(bgLabel(st.background))} <span class="chev">⌄</span></button>`
+      : `<div class="typing">⧗ ${esc(bgLabel(st.background))}</div>`;
+  }
   if (st && (st.status === 'running' || st.status === 'starting')) html += `<div class="typing"><span class="dots"><span></span><span></span><span></span></span>${st.owner === 'remote' || st.owner === 'shared' ? `${appName(S.current)} is working` : 'Working on the Mac'}</div>`;
   if (!S.items.length && !S.partial && !st) html = '<div class="msg system">No messages yet.</div>';
   const open = new Set([...el.querySelectorAll('details[open]')].map((d) => d.dataset.k));
@@ -1275,6 +1280,34 @@ function renderAgentPanel(scrollBottom) {
   el.querySelectorAll('details').forEach((d, n) => { d.dataset.k = n; if (open.has(String(n))) d.open = true; });
   if (scrollBottom || near) el.scrollTop = el.scrollHeight;
 }
+// "Waiting on 2 agents" lists the agents still working: what each is doing and for how long. Click one to open it.
+function runningAgents() {
+  return [...(S.agents?.values() || [])].filter((a) => a.state === 'running').sort((a, b) => (a.startedAt || 0) - (b.startedAt || 0));
+}
+function closeAgentMenu() { $('#agentMenu')?.remove(); }
+function openAgentMenu(btn) {
+  closeAgentMenu();
+  const list = runningAgents();
+  if (!list.length || !S.current) return;
+  const m = document.createElement('div');
+  m.id = 'agentMenu';
+  m.className = 'agent-menu';
+  m.setAttribute('role', 'menu');
+  m.innerHTML = `<div class="label">Still working</div>` + list.map((a) => `<button type="button" role="menuitem" data-agent="${esc(a.agentId || '')}"${a.agentId ? '' : ' disabled'}>
+      <span class="aname">${esc(a.description || 'Agent')}</span><span class="adetail">${esc([a.last ? activityText(a.last) : 'Working', agentElapsed(a)].filter(Boolean).join(' · '))}</span></button>`).join('');
+  document.body.appendChild(m);
+  const r = btn.getBoundingClientRect();
+  m.style.left = `${Math.max(8, Math.min(r.left, window.innerWidth - m.offsetWidth - 8))}px`;
+  m.style.bottom = `${Math.max(8, window.innerHeight - r.top + 6)}px`;
+  const chatId = S.current.id;
+  m.onclick = (e) => { const b = e.target.closest('button[data-agent]'); if (b?.dataset.agent) { closeAgentMenu(); openAgent(chatId, b.dataset.agent); } };
+}
+document.addEventListener('click', (e) => {
+  const btn = e.target.closest?.('.bg-agents');
+  if (btn) { if ($('#agentMenu')) closeAgentMenu(); else openAgentMenu(btn); return; }
+  if (!e.target.closest?.('#agentMenu')) closeAgentMenu();
+});
+document.addEventListener('keydown', (e) => { if (e.key === 'Escape') closeAgentMenu(); });
 $('#agentClose').onclick = closeAgent;
 document.addEventListener('keydown', (e) => { if (e.key === 'Escape' && P.agentId) closeAgent(); });
 document.addEventListener('click', (e) => {
