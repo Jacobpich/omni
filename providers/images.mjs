@@ -94,9 +94,9 @@ export function sourceInfo(src) {
   if (!src) return null;
   if (src.b64 != null) {
     if (src.key && infoOfBlock.has(src.key)) return infoOfBlock.get(src.key);
-    let info = imageInfo(headOfBase64(src.b64, 48 * 1024));
+    let info = imageInfo(headOfBase64(src.b64, 16 * 1024));
     // A JPEG with a big EXIF block can keep its size further in.
-    if (info?.type === 'image/jpeg' && !info.width && src.b64.length > 64 * 1024) info = imageInfo(headOfBase64(src.b64, 512 * 1024)) || info;
+    if (info?.type === 'image/jpeg' && !info.width && src.b64.length > 22 * 1024) info = imageInfo(headOfBase64(src.b64, 512 * 1024)) || info;
     if (src.key) infoOfBlock.set(src.key, info);
     return info;
   }
@@ -112,8 +112,8 @@ export function sourceInfo(src) {
       const fd = fs.openSync(src.path, 'r');
       const head = (bytes) => { const b = Buffer.alloc(Math.min(st.size, bytes)); return b.subarray(0, fs.readSync(fd, b, 0, b.length, 0)); };
       try {
-        info = imageInfo(head(64 * 1024));
-        if (info?.type === 'image/jpeg' && !info.width && st.size > 64 * 1024) info = imageInfo(head(512 * 1024)) || info;
+        info = imageInfo(head(16 * 1024));
+        if (info?.type === 'image/jpeg' && !info.width && st.size > 16 * 1024) info = imageInfo(head(512 * 1024)) || info;
       } finally { fs.closeSync(fd); }
     } catch {}
     infoOfFile.set(src.path, { stamp, info });

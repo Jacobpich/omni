@@ -43,8 +43,8 @@ final class ChatImageStore: @unchecked Sendable {
     private let downloads = Downloads()
 
     private init() {
-        bytes.totalCostLimit = 64 << 20
-        decoded.totalCostLimit = 160 << 20
+        bytes.totalCostLimit = 48 << 20
+        decoded.totalCostLimit = 100 << 20
     }
 
     private func key(_ ref: String, _ px: Int) -> NSString { "\(ref)#\(px)" as NSString }

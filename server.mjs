@@ -1467,6 +1467,8 @@ code{word-break:break-all;font-size:12px;color:#a29f94;display:block;max-width:3
   if (pm && req.method === 'GET') {
     let id, item;
     try { id = decodeURIComponent(pm[1]); item = decodeURIComponent(pm[2]); } catch { return send(res, 400, { error: 'bad address' }); }
+    // Chat ids as the other routes take them: a Claude chat's uuid (with its account), or a Codex or Forge thread.
+    if (!/^(?:(?:claude-[\w-]+:)?[0-9a-f-]{36}|(?:codex|forge):[\w.-]+)$/i.test(id) || !/^[\w.:-]{1,200}$/.test(item)) return send(res, 404, { error: 'not found' });
     const rt = route(id);
     if (rt === undefined || (rt === null && !accountOf(id))) return send(res, 404, { error: 'not found' });
     const src = rt ? await rt.p.image(rt.raw, item, Number(pm[3])) : await claudeImage(id, item, Number(pm[3]));

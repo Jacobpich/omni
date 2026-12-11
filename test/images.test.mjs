@@ -38,6 +38,14 @@ test('image types and sizes come from the first bytes', () => {
   assert.equal(imageInfo(Buffer.alloc(0)), null);
 });
 
+test('a JPEG whose size sits past a big metadata block still gets its size', () => {
+  const head = jpegHead(1200, 900);
+  // A 40 KB APP2 block (a colour profile, say) before the frame header.
+  const app2 = Buffer.concat([Buffer.from([0xff, 0xe2]), u16(40 * 1024 + 2), Buffer.alloc(40 * 1024)]);
+  const jpeg = Buffer.concat([head.subarray(0, 2), app2, head.subarray(2), Buffer.alloc(1024)]);
+  assert.deepEqual(imageRefs([{ b64: jpeg.toString('base64') }], 'c', 'i'), [{ url: imageUrl('c', 'i', 0), width: 1200, height: 900 }]);
+});
+
 test('data URLs are split into type and base64', () => {
   assert.deepEqual(splitDataUrl(`data:image/png;base64,${PNG}`), { type: 'image/png', b64: PNG });
   assert.deepEqual(splitDataUrl(PNG), { type: null, b64: PNG });
