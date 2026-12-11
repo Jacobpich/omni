@@ -411,6 +411,7 @@ struct ToolsPage: View {
                 if checking { ProgressView().controlSize(.small) }
                 Spacer()
             }
+            ClaudeAccountsGroup(model: model)
             ModelsGroup(model: model)
         }
     }
@@ -418,6 +419,190 @@ struct ToolsPage: View {
     private func recheck() {
         checking = true
         Task { await model.refresh(); checking = false }
+    }
+}
+
+/// "~/…" for a path in the home folder.
+func tildePath(_ p: String) -> String {
+    let home = Paths.home.path
+    return p == home ? "~" : p.hasPrefix(home + "/") ? "~" + p.dropFirst(home.count) : p
+}
+
+func samePath(_ a: String, _ b: String) -> Bool {
+    URL(fileURLWithPath: a).standardizedFileURL.path == URL(fileURLWithPath: b).standardizedFileURL.path
+}
+
+/// Asks for a folder, showing hidden ones (Claude Code keeps its folders in them). Nil when cancelled.
+@MainActor func chooseFolder(_ title: String, from start: String?) -> String? {
+    let panel = NSOpenPanel()
+    panel.title = title
+    panel.message = title
+    panel.prompt = "Choose"
+    panel.canChooseDirectories = true
+    panel.canChooseFiles = false
+    panel.allowsMultipleSelection = false
+    panel.showsHiddenFiles = true
+    if let start, !start.isEmpty { panel.directoryURL = URL(fileURLWithPath: start).deletingLastPathComponent() } else { panel.directoryURL = Paths.home }
+    NSApp.activate(ignoringOtherApps: true)
+    return panel.runModal() == .OK ? panel.url?.path : nil
+}
+
+/// Each Claude Code sign-in on this Mac (say Personal and Work, each with its own CLAUDE_CONFIG_DIR) as its own
+/// app with its own tab on the phone. Saved in the server's config.json; Apply restarts the server to use it.
+struct ClaudeAccountsGroup: View {
+    @ObservedObject var model: AppModel
+
+    /// An account being edited. Its id stays put while the fields change.
+    struct Draft: Identifiable { let id = UUID(); var account: ClaudeAccount }
+
+    @State private var on = false
+    @State private var drafts: [Draft] = []
+    @State private var found: [FoundClaude] = []
+    @State private var savedOn = false
+    @State private var saved: [ClaudeAccount] = []
+    @State private var loaded = false
+    @State private var busy = false
+    @State private var message: String?
+
+    private var changed: Bool { on != savedOn || drafts.map(\.account) != saved }
+    private var complete: Bool {
+        !on || (!drafts.isEmpty && drafts.allSatisfy { !$0.account.name.trimmingCharacters(in: .whitespaces).isEmpty && !$0.account.dir.isEmpty })
+    }
+
+    var body: some View {
+        Box(title: "Claude accounts", footer: message ?? "Apply restarts Omni's server on this Mac, which stops any reply in progress.") {
+            Row(title: "Separate Claude accounts", detail: "Each Claude Code sign-in on this Mac gets its own tab on the phone", last: !on && !changed) {
+                Toggle("", isOn: $on).toggleStyle(.switch).labelsHidden().disabled(!loaded || busy)
+            }
+            if on {
+                ForEach($drafts) { $d in
+                    ClaudeAccountEditor(account: $d.account) { drafts.removeAll { $0.id == d.id } }
+                    Divider().padding(.leading, 14)
+                }
+                HStack {
+                    Menu {
+                        let unused = found.filter { f in !drafts.contains { samePath($0.account.dir, f.dir) } }
+                        ForEach(unused, id: \.dir) { f in
+                            Button("\(f.name ?? "Claude") – \(tildePath(f.dir))") { add(f) }
+                        }
+                        if !unused.isEmpty { Divider() }
+                        Button("Choose a folder…") { addChosen() }
+                    } label: {
+                        Label("Add an account", systemImage: "plus")
+                    }
+                    .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
+                    Spacer()
+                }
+                .padding(.horizontal, 14).padding(.vertical, 10)
+            }
+            if changed {
+                if on { Divider() }
+                HStack {
+                    if busy { ProgressView().controlSize(.small) }
+                    Spacer()
+                    Button("Revert") { revert() }.disabled(busy)
+                    Button("Apply") { apply() }.disabled(busy || !complete)
+                }
+                .padding(.horizontal, 14).padding(.vertical, 10)
+            }
+        }
+        .task(id: model.answering) { if model.answering && !loaded { await load() } }
+    }
+
+    private func load() async {
+        do { fill(try await model.api.claudeAccounts()); loaded = true; message = nil }
+        catch { message = error.localizedDescription }
+    }
+
+    private func fill(_ s: ClaudeAccountsSetting) {
+        on = s.on; savedOn = s.on
+        saved = s.accounts; drafts = s.accounts.map { Draft(account: $0) }
+        found = s.found ?? []
+    }
+
+    private func revert() {
+        on = savedOn; drafts = saved.map { Draft(account: $0) }; message = nil
+    }
+
+    private func add(_ f: FoundClaude) {
+        drafts.append(Draft(account: ClaudeAccount(name: f.name ?? "Claude", short: f.short, dir: f.dir, appDir: f.appDir)))
+    }
+
+    private func addChosen() {
+        guard let dir = chooseFolder("Choose the account's Claude Code folder", from: nil) else { return }
+        if drafts.contains(where: { samePath($0.account.dir, dir) }) { message = "\(tildePath(dir)) is already in the list."; return }
+        if let f = found.first(where: { samePath($0.dir, dir) }) { return add(f) }
+        let word = URL(fileURLWithPath: dir).lastPathComponent.trimmingCharacters(in: CharacterSet(charactersIn: "."))
+        drafts.append(Draft(account: ClaudeAccount(name: "Claude \(word)", short: word, dir: dir, appDir: nil)))
+    }
+
+    private func apply() {
+        busy = true; message = nil
+        let list = drafts.map { d -> ClaudeAccount in
+            var a = d.account
+            a.name = a.name.trimmingCharacters(in: .whitespaces)
+            a.short = a.short?.trimmingCharacters(in: .whitespaces)
+            return a
+        }
+        Task {
+            defer { busy = false }
+            do {
+                fill(try await model.api.setClaudeAccounts(on: on, accounts: list))
+                // The server reads the setting when it starts.
+                model.server.restart()
+                if await model.waitForServer() {
+                    message = "Applied."
+                    await model.refresh()
+                } else {
+                    message = "Saved. The server uses it once it's running again."
+                }
+            } catch { message = error.localizedDescription }
+        }
+    }
+}
+
+/// One account: its name and short label, its Claude Code folder, and its Claude app folder if it has its own.
+struct ClaudeAccountEditor: View {
+    @Binding var account: ClaudeAccount
+    let remove: () -> Void
+
+    var body: some View {
+        Grid(alignment: .leading, horizontalSpacing: 10, verticalSpacing: 8) {
+            GridRow {
+                Text("Name").foregroundStyle(.secondary)
+                HStack {
+                    TextField("Claude Work", text: $account.name).textFieldStyle(.roundedBorder)
+                    TextField("Short label", text: Binding(get: { account.short ?? "" }, set: { account.short = $0.isEmpty ? nil : $0 }))
+                        .textFieldStyle(.roundedBorder).frame(width: 110)
+                        .help("The tab's name on the phone, e.g. Work")
+                    Button("Remove", action: remove)
+                }
+            }
+            GridRow {
+                Text("Folder").foregroundStyle(.secondary)
+                    .help("The account's Claude Code folder, as its CLAUDE_CONFIG_DIR")
+                HStack {
+                    path(account.dir)
+                    Spacer(minLength: 8)
+                    Button("Choose…") { if let d = chooseFolder("Choose the account's Claude Code folder", from: account.dir) { account.dir = d } }
+                }
+            }
+            GridRow {
+                Text("Claude app").foregroundStyle(.secondary)
+                    .help("Optional: the Claude desktop app's own data folder for this account, if it has one")
+                HStack {
+                    if let a = account.appDir { path(a) } else { Text("None").foregroundStyle(.secondary) }
+                    Spacer(minLength: 8)
+                    if account.appDir != nil { Button("Clear") { account.appDir = nil } }
+                    Button("Choose…") { if let d = chooseFolder("Choose the Claude app's folder for this account", from: account.appDir ?? account.dir) { account.appDir = d } }
+                }
+            }
+        }
+        .padding(14)
+    }
+
+    private func path(_ p: String) -> some View {
+        Text(tildePath(p)).font(.callout.monospaced()).lineLimit(1).truncationMode(.middle).textSelection(.enabled)
     }
 }
 

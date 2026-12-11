@@ -54,7 +54,8 @@ async function codex() {
 }
 
 export class Usage {
-  /// claudeAccounts: [{ id, custom, dir }]; each one's numbers are under its id ("claude", "claude-work"…).
+  /// claudeAccounts: [{ id, custom, dir }] with separate Claude accounts on; each one's numbers are under its id
+  /// ("claude", "claude-work"…). Without it, there's one Claude, run with the server's own environment.
   constructor({ claudeBin, claudeAccounts } = {}) {
     this.claudeBin = claudeBin; this.accounts = claudeAccounts?.length ? claudeAccounts : [{ id: 'claude' }];
     this.last = {}; this.at = 0; this.busy = null;
