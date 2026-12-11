@@ -24,6 +24,7 @@ import { Usage } from './providers/usage.mjs';
 import { Accounts } from './providers/accounts.mjs';
 import { setClaudeProjectDirs } from './providers/links.mjs';
 import { Suggestions, textKey } from './providers/suggest.mjs';
+import { ForgeVoice, refuseUpgrade } from './providers/voice.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const HOME = os.homedir();
@@ -577,6 +578,9 @@ const PROVIDERS = {
   forge: config.forge === false ? null : new CodexProvider(providerCtx, FLAVORS.forge),
 };
 const PROVIDER_LIST = Object.values(PROVIDERS).filter(Boolean);
+// Forge's voice line (Aster), if this Mac runs one: calls from Forge chats on the phone come through here.
+// It listens on the Tailscale address; `forgeVoiceHost` in config.json points elsewhere.
+const forgeVoice = PROVIDERS.forge ? new ForgeVoice({ hosts: () => [config.forgeVoiceHost, tailscaleIP(), '127.0.0.1'].filter((h, i, a) => h && a.indexOf(h) === i) }) : null;
 /** 'codex:<id>' -> { p: provider, raw: '<id>' }; null for Claude chats (no prefix, or a Claude account's). */
 function route(id) {
   const i = id.indexOf(':');
@@ -1328,8 +1332,13 @@ code{word-break:break-all;font-size:12px;color:#a29f94;display:block;max-width:3
 
 
   if (p === '/api/providers' && req.method === 'GET') {
-    const others = await Promise.all(PROVIDER_LIST.map((pv) => withTimeout(pv.info().catch((e) => ({ id: pv.id, name: pv.name, available: false, error: e.message, models: [], modes: [] })), 8000,
-      { id: pv.id, name: pv.name, available: false, error: 'Not responding', models: [], modes: [] })));
+    const [others, voice] = await Promise.all([
+      Promise.all(PROVIDER_LIST.map((pv) => withTimeout(pv.info().catch((e) => ({ id: pv.id, name: pv.name, available: false, error: e.message, models: [], modes: [] })), 8000,
+        { id: pv.id, name: pv.name, available: false, error: 'Not responding', models: [], modes: [] }))),
+      forgeVoice ? forgeVoice.available() : false,
+    ]);
+    // `voice`: Forge's voice line answers, so Forge chats offer a call to Aster.
+    if (voice) for (const x of others) if (x.id === 'forge' && x.available) x.voice = true;
     // Each Claude account is its own app. `kind` says which apps are Claude, and `short` is a tab's name.
     const claudes = CLAUDE_ACCOUNTS.map((a) => ({ ...CLAUDE_INFO, id: a.id, name: a.name, short: a.short || undefined, kind: 'claude' }));
     return send(res, 200, { providers: [...claudes, ...others] });
@@ -1543,6 +1552,15 @@ const server = http.createServer((req, res) => {
 server.requestTimeout = 0;
 server.headersTimeout = 30000;
 
+// WebSockets. Only one so far: a call to Forge's voice line, with the same key as every other route.
+function upgrade(req, socket, head) {
+  socket.on('error', () => {});
+  const url = new URL(req.url, 'http://x');
+  if (url.pathname !== '/api/voice/forge' || !forgeVoice) return refuseUpgrade(socket, 404, 'not found');
+  if (!authed(req, url)) return refuseUpgrade(socket, 401, 'bad token');
+  forgeVoice.relay(req, socket, head).catch(() => refuseUpgrade(socket, 502, "Couldn't reach Forge's voice line on this Mac."));
+}
+
 function tailscaleIP() {
   // Tailscale hands out 100.64.0.0/10 addresses on a utun interface.
   for (const [name, addrs] of Object.entries(os.networkInterfaces())) {
@@ -1593,6 +1611,7 @@ if (ts) hosts.push(ts);
 for (const h of hosts) {
   const srv = h === hosts[0] ? server : http.createServer(server.listeners('request')[0]);
   srv.requestTimeout = 0;
+  srv.on('upgrade', upgrade);
   // A restart can begin before the old server has let go of the port. Keep
   // retrying for a minute, then quit so the host restarts us — never sit
   // running without a port (the phone would just say it can't connect).
@@ -1612,6 +1631,7 @@ if (!BIND && !ts) {
     clearInterval(t);
     const srv = http.createServer(server.listeners('request')[0]);
     srv.requestTimeout = 0;
+    srv.on('upgrade', upgrade);
     srv.listen(config.port, ip, () => console.log(`Claude Remote listening on http://${ip}:${config.port}`));
   }, 15000);
 }

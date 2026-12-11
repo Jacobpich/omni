@@ -212,6 +212,8 @@ struct ProviderInfo: Codable, Identifiable, Hashable {
     var kind: String?
     /// A short name for tight spots, e.g. "Work".
     var short: String?
+    /// Forge only: the Mac's Forge voice line answers, so Forge chats can call Aster.
+    var voice: Bool?
 }
 struct ProjectInfo: Codable, Hashable { var label: String; var path: String? }
 struct ProvidersResponse: Codable { var providers: [ProviderInfo] }
