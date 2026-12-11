@@ -18,6 +18,7 @@ final class ChatModel {
     private var items: [Item] = []        // loaded part of the transcript, from `offset` on
     var rows: [Item] = []                 // what's shown (tool results are folded into their tool row)
     var toolResults: [String: Item] = [:]
+    var toolItems: [String: Item] = [:]   // every tool step by its id, for the "Ran 3 commands ›" rows
     var offset = 0                        // index of the first loaded item in the full transcript
     var count: Int { items.count }
     var partial = ""
@@ -106,18 +107,35 @@ final class ChatModel {
     /// Rows and tool results come from `items`; unchanged items keep their identity, so only changed rows redraw.
     /// Tool steps are left out unless Settings says to show them.
     func rebuild() {
-        var r: [Item] = [], res: [String: Item] = [:]
+        var r: [Item] = [], res: [String: Item] = [:], byId: [String: Item] = [:]
         r.reserveCapacity(items.count)
         let tools = app.showTools
+        // Like Claude: each run of tool steps between messages becomes one quiet "Ran 3 commands ›" row.
+        var run: [Item] = []
+        func closeRun() {
+            guard let first = run.first else { return }
+            var g = Item(kind: "toolgroup")
+            g.localId = first.localId                       // stable identity, so the row doesn't redraw
+            g.text = toolGroupLabel(run.map { $0.name })
+            g.summary = run.compactMap(\.toolId).joined(separator: "\n")
+            r.append(g)
+            run = []
+        }
         for it in items {
             if it.kind == "tool_result" {
                 if let t = it.toolUseId { res[t] = it }
-            } else if it.kind != "tool" || tools {
+            } else if it.kind == "tool" {
+                if let t = it.toolId { byId[t] = it }
+                if tools { r.append(it) } else { run.append(it) }
+            } else {
+                closeRun()
                 r.append(it)
             }
         }
+        closeRun()
         rows = r
         toolResults = res
+        toolItems = byId
         // The last step, if it's a tool still going, says what it's up to.
         if let last = items.last(where: { $0.kind != "tool_result" }), last.kind == "tool",
            let tid = last.toolId, res[tid] == nil {

@@ -74,7 +74,7 @@ function md(src) {
       const buf = []; i++;
       while (i < lines.length && !lines[i].trim().startsWith(fence[1])) buf.push(lines[i++]);
       i++;
-      out += `<pre><code>${esc(buf.join('\n'))}</code></pre>`;
+      out += `<div class="codebox"><pre><code>${esc(buf.join('\n'))}</code></pre><button class="copy" title="Copy" aria-label="Copy">Copy</button></div>`;
       continue;
     }
     if (/^\s*$/.test(l)) { i++; continue; }
@@ -385,18 +385,61 @@ function itemHTML(it, results) {
     default: return '';
   }
 }
+// Same wording as the iPhone/Mac app: "Ran 3 commands, read 2 files".
+function toolGroupLabel(names) {
+  const counts = [];
+  const add = (k, noun) => { const c = counts.find((x) => x[0] === k); if (c) c[2]++; else counts.push([k, noun, 1]); };
+  for (const raw of names) {
+    const n = String(raw || '').toLowerCase();
+    const has = (...w) => w.some((x) => n.includes(x));
+    if (has('bash', 'shell', 'exec', 'command', 'terminal')) add('ran', 'command');
+    else if (has('edit', 'write', 'patch', 'notebook')) add('edited', 'file');
+    else if (has('read', 'view', 'cat')) add('read', 'file');
+    else if (has('grep', 'glob', 'search', 'find', 'list', 'ls') && !has('web')) add('searched', 'search');
+    else if (has('web', 'fetch', 'browser', 'navigate')) add('web', 'page');
+    else if (has('agent', 'task')) add('agent', 'helper');
+    else add('used', 'tool');
+  }
+  const phrase = ([k, noun, c]) => {
+    const pl = c === 1 ? noun : noun + 's';
+    if (k === 'ran') return `ran ${c} ${pl}`;
+    if (k === 'edited') return `edited ${c} ${pl}`;
+    if (k === 'read') return `read ${c} ${pl}`;
+    if (k === 'searched') return c === 1 ? 'searched' : `searched ${c} times`;
+    if (k === 'web') return `looked at ${c} web ${pl}`;
+    return `used ${c} ${pl}`;
+  };
+  const t = counts.slice(0, 3).map(phrase).join(', ');
+  return t.charAt(0).toUpperCase() + t.slice(1);
+}
+function toolGroupHTML(tools, results) {
+  const failed = tools.some((t) => results.get(t.id)?.isError);
+  const label = toolGroupLabel(tools.map((t) => t.name));
+  return `<details class="toolgroup"><summary>${esc(label)}${failed ? ' <span class="warn">⚠</span>' : ''} <span class="chev">›</span></summary>
+    <div class="steps">${tools.map((t) => itemHTML(t, results)).join('')}</div></details>`;
+}
 function renderTranscript(scrollBottom) {
   const el = $('#transcript');
   const nearBottom = el.scrollHeight - el.scrollTop - el.clientHeight < 120;
   const results = toolResultsMap(S.items);
   let html = '';
   if (S.showFrom > 0) html += `<button class="load-more" id="loadMore">Show ${Math.min(250, S.showFrom)} earlier</button>`;
-  for (let i = S.showFrom; i < S.items.length; i++) html += itemHTML(S.items[i], results);
+  let run = [];
+  const flush = () => { if (run.length) html += toolGroupHTML(run, results); run = []; };
+  for (let i = S.showFrom; i < S.items.length; i++) {
+    const it = S.items[i];
+    if (it.kind === 'tool') { run.push(it); continue; }
+    if (it.kind === 'tool_result') continue;
+    flush(); html += itemHTML(it, results);
+  }
+  flush();
   if (S.partial) html += `<div class="msg assistant"><div class="md">${md(S.partial)}</div></div>`;
   const st = currentState();
   if (st && (st.status === 'running' || st.status === 'starting')) html += `<div class="typing"><span class="dots"><span></span><span></span><span></span></span>${st.owner === 'remote' || st.owner === 'shared' ? `${appName(S.current)} is working` : 'Working on the Mac'}</div>`;
   if (!S.items.length && !S.partial && !st) html = '<div class="msg system">No messages yet.</div>';
+  const open = new Set([...el.querySelectorAll('details[open]')].map((d) => d.dataset.k));
   el.innerHTML = html;
+  el.querySelectorAll('details').forEach((d, n) => { d.dataset.k = n; if (open.has(String(n))) d.open = true; });
   const lm = $('#loadMore');
   if (lm) lm.onclick = () => { const h = el.scrollHeight; S.showFrom = Math.max(0, S.showFrom - 250); renderTranscript(false); el.scrollTop = el.scrollHeight - h; };
   if (scrollBottom || nearBottom) el.scrollTop = el.scrollHeight;
@@ -585,6 +628,14 @@ function hideNotice() { $('#notice').classList.add('hidden'); }
 
 $('#stopBtn').onclick = () => S.current && api(`/api/sessions/${enc(S.current.id)}/interrupt`, { body: {} }).catch(() => {});
 $('#menuBtn').onclick = (e) => { e.stopPropagation(); $('#chatMenu').classList.toggle('hidden'); };
+document.addEventListener('click', (e) => {
+  const b = e.target.closest('.codebox .copy');
+  if (!b) return;
+  const text = b.parentElement.querySelector('code').textContent;
+  const done = () => { b.textContent = 'Copied'; b.classList.add('ok'); setTimeout(() => { b.textContent = 'Copy'; b.classList.remove('ok'); }, 1500); };
+  if (navigator.clipboard?.writeText) navigator.clipboard.writeText(text).then(done, () => {});
+  else { const t = document.createElement('textarea'); t.value = text; document.body.appendChild(t); t.select(); document.execCommand('copy'); t.remove(); done(); }
+});
 document.addEventListener('click', (e) => { if (!e.target.closest('#chatMenu') && !e.target.closest('#menuBtn')) $('#chatMenu').classList.add('hidden'); });
 function renderModeOptions() {
   const a = appOf(S.current);

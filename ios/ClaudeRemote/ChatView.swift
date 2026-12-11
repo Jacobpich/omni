@@ -49,7 +49,7 @@ private struct ChatContent: View {
 
     var body: some View {
             ScrollView {
-                VStack(alignment: .leading, spacing: 12) {
+                VStack(alignment: .leading, spacing: 14) {
                     if chat.rows.count > window || chat.offset > 0 {
                         Button("Show earlier messages") {
                             if chat.rows.count > window { window += 80 } else { Task { await chat.loadEarlier(); window += 80 } }
@@ -60,8 +60,14 @@ private struct ChatContent: View {
                         ProgressView().frame(maxWidth: .infinity).padding(.top, 40)
                     }
                     ForEach(chat.rows.suffix(window)) { item in
-                        MessageRow(item: item, result: item.toolId.flatMap { chat.toolResults[$0] },
-                                   photos: item.kind == "user" ? chat.sentImages[(item.text ?? "").trimmingCharacters(in: .whitespacesAndNewlines)] ?? [] : [])
+                        if item.kind == "toolgroup" {
+                            ToolGroupRow(label: item.text ?? "",
+                                         steps: (item.summary ?? "").split(separator: "\n").compactMap { chat.toolItems[String($0)] },
+                                         results: chat.toolResults)
+                        } else {
+                            MessageRow(item: item, result: item.toolId.flatMap { chat.toolResults[$0] },
+                                       photos: item.kind == "user" ? chat.sentImages[(item.text ?? "").trimmingCharacters(in: .whitespacesAndNewlines)] ?? [] : [])
+                        }
                     }
                     if !chat.partial.isEmpty {
                         MarkdownView(text: chat.partial)
@@ -477,7 +483,7 @@ struct MessageRow: View {
         switch item.kind {
         case "user":
             HStack {
-                Spacer(minLength: 48)
+                Spacer(minLength: 56)
                 VStack(alignment: .trailing, spacing: 6) {
                     if !photos.isEmpty {
                         HStack(spacing: 6) {
@@ -494,8 +500,9 @@ struct MessageRow: View {
                     }
                     if let t = item.text, !t.isEmpty {
                         Text(t).textSelection(.enabled)
-                            .padding(.horizontal, 14).padding(.vertical, 9)
-                            .background(Color(.tertiarySystemFill), in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+                            .lineSpacing(3)
+                            .padding(.horizontal, 16).padding(.vertical, 11)
+                            .background(Color(.secondarySystemFill), in: RoundedRectangle(cornerRadius: 20, style: .continuous))
                     }
                     if item.pending {
                         Text("Sending…").font(.caption2).foregroundStyle(.secondary)
@@ -504,6 +511,7 @@ struct MessageRow: View {
                 .opacity(item.pending ? 0.6 : 1)
                 .animation(.easeOut(duration: 0.2), value: item.pending)
             }
+            .padding(.top, 10)          // a little air above each of your messages, so turns read apart
         case "assistant":
             MarkdownView(text: item.text ?? "")
         case "tool":
@@ -512,6 +520,40 @@ struct MessageRow: View {
             Text(item.text ?? "").font(.caption).foregroundStyle(.secondary).frame(maxWidth: .infinity)
         default:
             EmptyView()
+        }
+    }
+}
+
+/// A run of tool steps as one quiet grey line ("Ran 3 commands, read 2 files ›"), like Claude.
+/// Click it to see each step.
+struct ToolGroupRow: View {
+    let label: String
+    let steps: [Item]
+    let results: [String: Item]
+    @State private var open = false
+
+    private var failed: Bool { steps.contains { $0.toolId.flatMap { results[$0] }?.isError == true } }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Button { withAnimation(.snappy(duration: 0.2)) { open.toggle() } } label: {
+                HStack(spacing: 5) {
+                    Text(label)
+                    if failed { Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.orange).font(.caption2) }
+                    Image(systemName: "chevron.right").font(.caption2.weight(.semibold))
+                        .rotationEffect(.degrees(open ? 90 : 0))
+                }
+                .font(.subheadline)
+                .foregroundStyle(.secondary)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            if open {
+                VStack(alignment: .leading, spacing: 4) {
+                    ForEach(steps) { t in ToolRow(item: t, result: t.toolId.flatMap { results[$0] }) }
+                }
+                .background(Color(.secondarySystemBackground), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+            }
         }
     }
 }

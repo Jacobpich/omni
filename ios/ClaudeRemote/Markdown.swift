@@ -6,19 +6,18 @@ struct MarkdownView: View {
     private var blocks: [MDBlock] { MDBlock.parse(text) }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
+        VStack(alignment: .leading, spacing: 10) {
             ForEach(Array(blocks.enumerated()), id: \.offset) { _, b in
                 switch b {
-                case .code:
-                    // Commands and code in a reply aren't shown at all, like tool steps.
-                    EmptyView()
+                case .code(let code):
+                    CodeBox(code: code)
                 case .heading(let level, let t):
                     Text(inline(t)).font(level <= 1 ? .title3.bold() : level == 2 ? .headline : .subheadline.bold())
                         .padding(.top, 4)
                 case .bullet(let marker, let t, let indent):
-                    HStack(alignment: .firstTextBaseline, spacing: 6) {
+                    HStack(alignment: .firstTextBaseline, spacing: 8) {
                         Text(marker).foregroundStyle(.secondary).monospacedDigit()
-                        Text(inline(t))
+                        Text(inline(t)).lineSpacing(3)
                     }
                     .padding(.leading, CGFloat(indent) * 14)
                 case .quote(let t):
@@ -32,7 +31,7 @@ struct MarkdownView: View {
                 case .rule:
                     Divider()
                 case .paragraph(let t):
-                    Text(inline(t))
+                    Text(inline(t)).lineSpacing(3)
                 }
             }
         }
@@ -42,12 +41,108 @@ struct MarkdownView: View {
     private func inline(_ s: String) -> AttributedString {
         let opts = AttributedString.MarkdownParsingOptions(interpretedSyntax: .inlineOnlyPreservingWhitespace,
                                                            failurePolicy: .returnPartiallyParsedIfPossible)
-        var a = (try? AttributedString(markdown: s, options: opts)) ?? AttributedString(s)
-        for run in a.runs where run.inlinePresentationIntent?.contains(.code) == true {
-            a[run.range].font = .system(.callout, design: .monospaced)
-            a[run.range].backgroundColor = Color(.secondarySystemBackground)
+        var a = (try? AttributedString(markdown: Self.linkify(s), options: opts)) ?? AttributedString(s)
+        for run in a.runs {
+            if run.inlinePresentationIntent?.contains(.code) == true {
+                a[run.range].font = .system(.callout, design: .monospaced)
+                a[run.range].backgroundColor = Color(.tertiarySystemFill)
+            }
+            if run.link != nil {
+                a[run.range].foregroundColor = .accentColor
+                a[run.range].underlineStyle = .single
+            }
         }
         return a
+    }
+}
+
+private let urlPattern = try! NSRegularExpression(pattern: #"(?<![\(\[<])(https?://[^\s<>()\[\]`]+[^\s<>()\[\]`.,;:!?'"])"#)
+
+extension MarkdownView {
+    /// Bare web addresses become clickable links (ones already in [text](url) or `code` are left alone).
+    static func linkify(_ s: String) -> String {
+        guard s.contains("http") else { return s }
+        var out = ""
+        var inCode = false
+        // Split on backticks so `code` stays untouched.
+        for (i, part) in s.components(separatedBy: "`").enumerated() {
+            if i > 0 { out += "`"; inCode.toggle() }
+            if inCode { out += part; continue }
+            let ns = part as NSString
+            out += urlPattern.stringByReplacingMatches(in: part, range: NSRange(location: 0, length: ns.length),
+                                                       withTemplate: "[$1]($1)")
+        }
+        return out
+    }
+}
+
+/// A command or code from a reply, the way Claude shows it: a box you can read at a glance, with a
+/// Copy button. Shell commands get light coloring (the command itself, flags, quoted text and addresses).
+struct CodeBox: View {
+    let code: String
+    @State private var copied = false
+
+    var body: some View {
+        HStack(alignment: .top, spacing: 8) {
+            ScrollView(.horizontal, showsIndicators: false) {
+                Text(Self.highlight(code))
+                    .font(.system(.callout, design: .monospaced))
+                    .lineSpacing(2)
+                    .textSelection(.enabled)
+                    .fixedSize(horizontal: true, vertical: false)
+                    .padding(.vertical, 12).padding(.leading, 14)
+            }
+            Button {
+                UIPasteboard.general.string = code
+                withAnimation { copied = true }
+                DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { withAnimation { copied = false } }
+            } label: {
+                Image(systemName: copied ? "checkmark" : "doc.on.doc")
+                    .font(.system(size: 14, weight: .medium))
+                    .foregroundStyle(copied ? Color.green : Color.secondary)
+                    .frame(width: 32, height: 32)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .padding(.top, 6).padding(.trailing, 6)
+            .help("Copy")
+            .accessibilityLabel(copied ? "Copied" : "Copy")
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Color(.secondarySystemBackground), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(Color.primary.opacity(0.08)))
+    }
+
+    /// Light shell coloring: first word of each line, -flags, "quoted"/'quoted' text and URLs/paths.
+    static func highlight(_ code: String) -> AttributedString {
+        var out = AttributedString()
+        let blue = Color(red: 0.45, green: 0.68, blue: 1.0), green = Color(red: 0.55, green: 0.80, blue: 0.45)
+        let lines = code.components(separatedBy: "\n")
+        for (li, line) in lines.enumerated() {
+            if li > 0 { out += AttributedString("\n") }
+            if line.trimmingCharacters(in: .whitespaces).hasPrefix("#") {
+                var c = AttributedString(line); c.foregroundColor = .secondary; out += c; continue
+            }
+            var first = true
+            var afterPipe = false
+            // Keep spacing exactly: split on single spaces.
+            for (wi, word) in line.components(separatedBy: " ").enumerated() {
+                if wi > 0 { out += AttributedString(" ") }
+                var w = AttributedString(word)
+                if word.isEmpty { continue }
+                if (first || afterPipe) && word.first?.isLetter == true || (first && word.hasPrefix("./")) {
+                    w.foregroundColor = blue; first = false; afterPipe = false
+                } else if word.hasPrefix("-") {
+                    w.foregroundColor = .secondary
+                } else if word.hasPrefix("\"") || word.hasPrefix("'") || word.contains("://") || word.hasPrefix("/") || word.hasPrefix("~") {
+                    w.foregroundColor = green
+                }
+                if ["|", "&&", "||", ";"].contains(word) { afterPipe = true; first = false }
+                else if first { first = false }
+                out += w
+            }
+        }
+        return out
     }
 }
 

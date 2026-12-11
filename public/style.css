@@ -85,7 +85,9 @@ button:disabled { opacity: .5; }
 .load-more { display: block; margin: 0 auto 12px !important; font-size: 13px; color: var(--muted); }
 .msg { margin: 0 auto 14px; word-wrap: break-word; overflow-wrap: anywhere; }
 .msg.user { display: flex; justify-content: flex-end; }
-.msg.user .bubble { background: var(--user); padding: 9px 14px; border-radius: 18px 18px 4px 18px; max-width: 85%; white-space: pre-wrap; }
+.msg { margin-bottom: 16px; }
+.msg.user { margin-top: 10px; }
+.msg.user .bubble { background: var(--user); padding: 11px 16px; border-radius: 20px; max-width: 80%; white-space: pre-wrap; line-height: 1.5; }
 .msg.assistant .md { line-height: 1.6; }
 .msg.system { color: var(--dim); font-size: 12.5px; text-align: center; }
 .md p { margin: .5em 0; }
@@ -194,3 +196,19 @@ button:disabled { opacity: .5; }
 .session-list li.empty-row { display: block; color: var(--dim); font-size: 13px; padding: 2px 10px 8px 22px; cursor: default; }
 .session-list li.empty-row:hover { background: none; }
 .nest { color: var(--dim); margin-right: -2px; }
+
+/* Claude-style transcript: tool runs fold into one grey line, code boxes get a Copy button. */
+.toolgroup { margin: -6px auto 14px; font-size: 14px; color: var(--dim); }
+.toolgroup > summary { list-style: none; cursor: pointer; display: inline-flex; gap: 4px; align-items: center; }
+.toolgroup > summary::-webkit-details-marker { display: none; }
+.toolgroup > summary:hover { color: var(--muted); }
+.toolgroup .chev { display: inline-block; transition: transform .15s; }
+.toolgroup[open] .chev { transform: rotate(90deg); }
+.toolgroup .warn { color: #e0a030; }
+.toolgroup .steps { margin-top: 8px; }
+.codebox { position: relative; margin: .6em 0; }
+.codebox pre { margin: 0; padding-right: 64px; }
+.codebox .copy { position: absolute; top: 6px; right: 6px; font-size: 12px; padding: 3px 9px; border-radius: 7px; border: 1px solid var(--line); background: var(--panel); color: var(--muted); cursor: pointer; }
+.codebox .copy:hover { color: var(--text); }
+.codebox .copy.ok { color: #4caf50; }
+.md a { text-decoration: underline; text-underline-offset: 2px; }

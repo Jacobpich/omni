@@ -93,6 +93,22 @@ final class PasteTextView: UITextView {
     let placeholder = UILabel()
 
     #if targetEnvironment(macCatalyst)
+    /// Return sends (Shift-Return or Option-Return adds a line). A key command takes priority over the text
+    /// view's own newline, which a plain key-press hook doesn't always get to see first.
+    override var keyCommands: [UIKeyCommand]? {
+        guard onSubmit != nil else { return super.keyCommands }
+        let send = UIKeyCommand(input: "\r", modifierFlags: [], action: #selector(sendFromKeyboard))
+        send.wantsPriorityOverSystemBehavior = true
+        let enter = UIKeyCommand(input: "\u{3}", modifierFlags: [], action: #selector(sendFromKeyboard))   // keypad Enter
+        enter.wantsPriorityOverSystemBehavior = true
+        return [send, enter] + (super.keyCommands ?? [])
+    }
+
+    @objc private func sendFromKeyboard() {
+        if markedTextRange != nil { insertText("\n"); return }   // finishing a dictation/IME word
+        onSubmit?()
+    }
+
     override func pressesBegan(_ presses: Set<UIPress>, with event: UIPressesEvent?) {
         if let onSubmit, let key = presses.first?.key, key.keyCode == .keyboardReturnOrEnter || key.keyCode == .keypadEnter,
            !key.modifierFlags.contains(.shift), !key.modifierFlags.contains(.alternate), markedTextRange == nil {
