@@ -82,8 +82,8 @@ struct NewChatView: View {
         }
         .animation(.snappy(duration: 0.2), value: note?.text)
         #if targetEnvironment(macCatalyst)
-        .navigationTitle("New chat")
         .navigationBarTitleDisplayMode(.inline)
+        .macTitleBar()
         #endif
         .onChange(of: appId) { _, id in pickDefaults(id) }
         .onChange(of: text) { _, t in app.setDraft(Self.draftKey, t) }

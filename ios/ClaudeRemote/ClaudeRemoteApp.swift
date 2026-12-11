@@ -141,8 +141,13 @@ enum MacWindow {
     static func setup() {
         for case let scene as UIWindowScene in UIApplication.shared.connectedScenes {
             scene.sizeRestrictions?.minimumSize = CGSize(width: 720, height: 520)
-            // No "Omni" in the title bar: the chat's own name sits in the top bar instead.
+            // No "Omni" in the title bar: it's a plain strip in the chat's grey.
             scene.titlebar?.titleVisibility = .hidden
+            // Omni's own top bar fills the title bar's strip, so macOS never sees a double-click there:
+            // catch it and do what the title bar would.
+            for w in scene.windows where !(w.gestureRecognizers ?? []).contains(where: { $0 is TitleBarDoubleClick }) {
+                w.addGestureRecognizer(TitleBarDoubleClick())
+            }
             // First launch, or a window that came back filling the whole screen: give it a normal size.
             let screen = scene.screen.bounds
             let now = scene.coordinateSpace.bounds.size
@@ -152,6 +157,67 @@ enum MacWindow {
             scene.requestGeometryUpdate(.Mac(systemFrame: CGRect(x: (screen.width - size.width) / 2, y: (screen.height - size.height) / 2,
                                                                  width: size.width, height: size.height)))
         }
+    }
+}
+
+extension View {
+    /// The strip across the top of the chat side: plain, in the chat's own grey, standing in for the Mac title bar
+    /// (double-click it to zoom the window).
+    func macTitleBar() -> some View {
+        self.navigationTitle("")
+            // Something in it, or there's no bar at all and the new-chat side has nothing to double-click.
+            .toolbar { ToolbarItem(placement: .principal) { Color.clear.frame(width: 1, height: 1) } }
+            .toolbarBackground(Color(.systemBackground), for: .navigationBar)
+            .toolbarBackground(.visible, for: .navigationBar)
+    }
+}
+
+/// A double-click on the empty top bar (where the title bar is on other Mac apps) zooms the window,
+/// or minimizes it, as System Settings › Desktop & Dock › "Double-click a window's title bar to" says.
+final class TitleBarDoubleClick: UITapGestureRecognizer, UIGestureRecognizerDelegate {
+    /// The top strip of the window: the traffic lights' row and the bar under it (sheets' bars sit lower).
+    static let height: CGFloat = 110
+    /// The traffic lights' row.
+    static let lights: CGFloat = 40
+
+    init() {
+        super.init(target: nil, action: nil)
+        addTarget(self, action: #selector(fire))
+        numberOfTapsRequired = 2
+        cancelsTouchesInView = false
+        delaysTouchesBegan = false
+        delaysTouchesEnded = false
+        delegate = self
+    }
+
+    func gestureRecognizer(_ g: UIGestureRecognizer, shouldRecognizeSimultaneouslyWith other: UIGestureRecognizer) -> Bool { true }
+    func gestureRecognizer(_ g: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
+        let y = touch.location(in: view).y
+        guard y <= Self.height else { return false }
+        // The traffic lights' row anywhere, and the plain bar under it on the chat side; never a button,
+        // and not the sidebar's rows.
+        var v = touch.view
+        var inBar = false
+        while let cur = v {
+            if cur is UIControl { return false }
+            if cur is UINavigationBar { inBar = true }
+            v = cur.superview
+        }
+        return inBar || y <= Self.lights
+    }
+
+    @objc private func fire() { Self.act() }
+
+    /// What a double-click on the title bar does.
+    static func act() {
+        let pref = UserDefaults.standard.persistentDomain(forName: UserDefaults.globalDomain)?["AppleActionOnDoubleClick"] as? String
+        if pref == "None" { return }
+        // Catalyst has no API for this; the window's AppKit side has, through the shared NSApplication.
+        guard let appClass = NSClassFromString("NSApplication") as? NSObject.Type,
+              let nsApp = appClass.value(forKey: "sharedApplication") as? NSObject,
+              let window = nsApp.value(forKey: "keyWindow") as? NSObject else { return }
+        let action = pref == "Minimize" ? Selector(("performMiniaturize:")) : Selector(("performZoom:"))
+        if window.responds(to: action) { _ = window.perform(action, with: nil) }
     }
 }
 #endif

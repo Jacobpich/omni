@@ -180,17 +180,18 @@ private struct ChatContent: View {
         .modifier(AttachmentDrop(attachments: attachments))
         .navigationBarTitleDisplayMode(.inline)
         #if targetEnvironment(macCatalyst)
-        // A solid dark-grey bar behind the chat name and model, so they read clearly over the scrolling chat.
-        .toolbarBackground(Color(uiColor: UIColor { $0.userInterfaceStyle == .dark ? UIColor(white: 0.09, alpha: 1) : UIColor(white: 0.95, alpha: 1) }), for: .navigationBar)
-        .toolbarBackground(.visible, for: .navigationBar)
+        .macTitleBar()
         #endif
         .toolbar {
+            #if !targetEnvironment(macCatalyst)
+            // Mac: nothing up there; the name is in the sidebar and the model in the message box.
             ToolbarItem(placement: .principal) {
                 VStack(spacing: 0) {
                     Text(title).font(.subheadline.bold()).lineLimit(1)
                     Text(subtitle).font(.caption2).foregroundStyle(.secondary).lineLimit(1)
                 }
             }
+            #endif
             ToolbarItemGroup(placement: .topBarTrailing) {
                 // Forge chats: call Aster on Forge's voice line, when the Mac has one.
                 if chat.appId == "forge", app.provider("forge")?.voice == true {
