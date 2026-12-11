@@ -22,7 +22,11 @@ struct AdminStatus: Decodable {
     let localModels: [Assistant]?
     let tools: [Tool]?
     let address: String?
+    let terminal: TerminalSetting?
 }
+
+/// "Allow Terminal from paired devices", and how many terminals are open right now.
+struct TerminalSetting: Decodable { let on: Bool; let open: Int? }
 
 /// An AI tool as the server sees it (found where the server will actually run it from).
 struct Tool: Decodable, Identifiable {
@@ -131,6 +135,10 @@ struct AdminAPI {
     func setName(_ name: String) async throws { _ = try await request("api/admin/name", method: "POST", body: ["name": name]) }
     func pairCode() async throws -> PairCode { try decode(PairCode.self, try await request("api/admin/pair-code", method: "POST")) }
     func revoke(_ id: String) async throws { _ = try await request("api/admin/devices/\(id)/revoke", method: "POST") }
+    /// Turning it off also closes every open terminal.
+    func setTerminal(on: Bool) async throws -> TerminalSetting {
+        try decode(TerminalSetting.self, try await request("api/admin/terminal", method: "POST", body: ["on": on]))
+    }
 
     /// Returns the server's error text when Apple or the server refuses the key.
     func pushKey(pem: String, keyId: String, teamId: String) async throws {

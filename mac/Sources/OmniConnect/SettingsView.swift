@@ -219,6 +219,7 @@ struct PhonePage: View {
             } else {
                 connectGroup
                 PhonesGroup(model: model)
+                TerminalGroup(model: model)
                 Box(title: "Password") {
                     PasswordForm(model: model, first: false)
                 }
@@ -330,6 +331,42 @@ struct PhonesGroup: View {
     private func seen(_ d: Device) -> String {
         guard let ls = d.lastSeen else { return "Signed in" }
         return "Last used " + RelativeDateTimeFormatter().localizedString(for: Date(timeIntervalSince1970: ls / 1000), relativeTo: Date())
+    }
+}
+
+/// Lets signed-in phones (and the web page) open a shell on this Mac as you.
+struct TerminalGroup: View {
+    @ObservedObject var model: AppModel
+    @State private var on: Bool?
+    @State private var busy = false
+    @State private var error: String?
+
+    var body: some View {
+        let setting = model.status?.terminal
+        Box(title: "Terminal", footer: error ?? "Turning it off closes any terminal that's open.") {
+            Row(title: "Allow Terminal from paired devices", detail: detail(setting), last: true) {
+                Toggle("", isOn: Binding(get: { on ?? setting?.on ?? false }, set: { save($0) }))
+                    .toggleStyle(.switch).labelsHidden().disabled(setting == nil || busy)
+            }
+        }
+    }
+
+    private func detail(_ s: TerminalSetting?) -> String {
+        guard let s else { return "Needs Omni's server running." }
+        let open = s.open ?? 0
+        let base = "Signed-in phones can open a shell on this Mac as you."
+        return open == 0 ? base : base + (open == 1 ? " 1 terminal is open." : " \(open) terminals are open.")
+    }
+
+    private func save(_ value: Bool) {
+        on = value
+        busy = true
+        Task {
+            do { _ = try await model.api.setTerminal(on: value); error = nil; await model.refresh() }
+            catch { self.error = error.localizedDescription }
+            on = nil
+            busy = false
+        }
     }
 }
 
