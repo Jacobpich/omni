@@ -33,9 +33,12 @@ struct ApprovalCard: View {
         .overlay(RoundedRectangle(cornerRadius: 14).stroke(Color.orange.opacity(0.6)))
         .disabled(busy)
         .alert("Deny", isPresented: $denying) {
-            TextField("What should \(appName(approval.app)) do instead? (optional)", text: $denyReason)
+            // The question goes in the message: as a placeholder it's cut off.
+            TextField("Optional", text: $denyReason)
             Button("Cancel", role: .cancel) {}
             Button("Deny", role: .destructive) { answer("deny", message: denyReason) }
+        } message: {
+            Text("What should \(appName(approval.app)) do instead?")
         }
         .alert("Keep planning", isPresented: $replanning) {
             TextField("What should change? (optional)", text: $denyReason)
