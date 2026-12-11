@@ -87,6 +87,17 @@ export class HttpError extends Error {
   constructor(status, body) { super(body?.message || body?.error || `HTTP ${status}`); this.status = status; this.body = body; }
 }
 
+/// Turns a WebSocket upgrade down. The reason also goes in `x-omni-error`: the phone can't read the body of a
+/// refused WebSocket, but it can read the headers, so it can show what really went wrong.
+export function refuseUpgrade(socket, status, error) {
+  const body = JSON.stringify({ error });
+  const text = { 400: 'Bad Request', 401: 'Unauthorized', 403: 'Forbidden', 404: 'Not Found', 429: 'Too Many Requests', 502: 'Bad Gateway', 503: 'Service Unavailable' }[status] || 'Error';
+  const header = String(error).replace(/›/g, '>').replace(/[‘’]/g, "'").replace(/[“”]/g, '"').replace(/[^\x20-\x7e]/g, '?');
+  try {
+    socket.end(`HTTP/1.1 ${status} ${text}\r\ncontent-type: application/json\r\nx-omni-error: ${header}\r\ncontent-length: ${Buffer.byteLength(body)}\r\nconnection: close\r\n\r\n${body}`);
+  } catch {}
+}
+
 /** The first bytes of a file as text ('' if it can't be read). */
 export function readHead(file, bytes = 4096) {
   let fd;

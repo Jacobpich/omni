@@ -29,6 +29,7 @@ import { kindOf, claudeDecision, claudeForm, formResult } from './providers/deci
 import { ForgeVoice, ForgeVoiceLine, refuseUpgrade } from './providers/voice.mjs';
 import { claudeImages, imageRefs, readImage } from './providers/images.mjs';
 import { AgentTracker, AGENT_TOOLS, honestStatus } from './providers/subagents.mjs';
+import { Terminals } from './providers/terminal.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const HOME = os.homedir();
@@ -267,6 +268,10 @@ const push = new Push({ dataDir: DATA_DIR, skipKeyIds: [ascKeyId], teamId: confi
 const suggestions = new Suggestions({ enabled: config.suggestions !== false });
 const permHook = new PermissionHook({ port: config.port, rank: EDITION === 'connect' ? 1 : 2, settingsFiles: ACCOUNTS_ON ? CLAUDE_ACCOUNTS.map((a) => path.join(a.dir, 'settings.json')) : null });
 permHook.start();
+// Terminal: a shell on this Mac from a paired device (providers/terminal.mjs). config.json's `terminal` is the
+// "Allow Terminal from paired devices" switch in Omni Connect › Settings › Phone; it's on unless set to false.
+const terminalAllowed = () => config.terminal !== false;
+const terminals = new Terminals({ allowed: terminalAllowed, idleMs: Number(process.env.OMNI_TERMINAL_IDLE_MS) || undefined });
 
 // Child processes must use this Mac's own Claude Code login, not the desktop app's private proxy.
 function childEnv() {
@@ -1506,8 +1511,10 @@ function authed(req, url) {
   return t ? tokenOk(t) : tokenOk(cookieToken(req));
 }
 const AUTH_COOKIE = () => `cr_token=${config.token}; Path=/; Max-Age=31536000; HttpOnly; SameSite=Lax`;
-const STATIC = { '/': 'index.html', '/index.html': 'index.html', '/app.js': 'app.js', '/style.css': 'style.css', '/manifest.json': 'manifest.json', '/icon.svg': 'icon.svg', '/icon-192.png': 'icon-192.png', '/icon-512.png': 'icon-512.png', '/sw.js': 'sw.js' };
-const TYPES = { html: 'text/html; charset=utf-8', js: 'text/javascript', css: 'text/css', json: 'application/json', svg: 'image/svg+xml', png: 'image/png' };
+const STATIC = { '/': 'index.html', '/index.html': 'index.html', '/app.js': 'app.js', '/style.css': 'style.css', '/manifest.json': 'manifest.json', '/icon.svg': 'icon.svg', '/icon-192.png': 'icon-192.png', '/icon-512.png': 'icon-512.png', '/sw.js': 'sw.js',
+  // xterm.js for the page's terminal (MIT, see public/vendor/xterm/LICENSE), loaded only when a terminal opens.
+  '/vendor/xterm/xterm.mjs': 'vendor/xterm/xterm.mjs', '/vendor/xterm/addon-fit.mjs': 'vendor/xterm/addon-fit.mjs', '/vendor/xterm/xterm.css': 'vendor/xterm/xterm.css' };
+const TYPES = { html: 'text/html; charset=utf-8', js: 'text/javascript', mjs: 'text/javascript', css: 'text/css', json: 'application/json', svg: 'image/svg+xml', png: 'image/png' };
 
 async function handle(req, res) {
   const url = new URL(req.url, 'http://x');
@@ -1601,7 +1608,7 @@ code{word-break:break-all;font-size:12px;color:#a29f94;display:block;max-width:3
       return send(res, 200, {
         name: macName(), edition: EDITION, port: config.port, tailscale: { ip, dns }, hasPassword: accounts.hasPassword, password: accounts.shownPassword,
         address: dns ? `${dns.split('.')[0]}` : ip, url: ip ? `http://${ip}:${config.port}` : null, dnsUrl: dns ? `http://${dns}:${config.port}` : null,
-        devices: accounts.list(), push: push.status(), claude, tools,
+        devices: accounts.list(), push: push.status(), claude, tools, terminal: { on: terminalAllowed(), open: terminals.count },
         providers: [...CLAUDE_ACCOUNTS.map((a) => a.id), ...PROVIDER_LIST.map((x) => x.id)], localModels: (await assistants.summary().catch(() => [])).filter?.(a => a.kind === 'chat') ?? [],
       });
     }
@@ -1609,6 +1616,17 @@ code{word-break:break-all;font-size:12px;color:#a29f94;display:block;max-width:3
     // Separate Claude accounts (Settings › AI tools in Omni Connect). Saved now, used from the next start.
     if (p === '/api/admin/claude-accounts' && req.method === 'GET') return send(res, 200, claudeAccountsSetting());
     if (p === '/api/admin/claude-accounts' && req.method === 'POST') { saveClaudeAccounts(await body(req, 64 * 1024)); return send(res, 200, claudeAccountsSetting()); }
+    // "Allow Terminal from paired devices" (Settings › Phone in Omni Connect). Off closes every open terminal.
+    if (p === '/api/admin/terminal' && req.method === 'GET') return send(res, 200, { on: terminalAllowed(), open: terminals.count });
+    if (p === '/api/admin/terminal' && req.method === 'POST') {
+      const b = await body(req, 4096);
+      if (typeof b.on !== 'boolean') return send(res, 400, { error: 'Say whether Terminal is on.' });
+      config.terminal = b.on;
+      saveJSON(CONFIG_FILE, config);
+      if (!b.on) terminals.closeAll('turned off');
+      console.log(`terminal: ${b.on ? 'allowed' : 'turned off'} from Omni Connect`);
+      return send(res, 200, { on: terminalAllowed(), open: terminals.count });
+    }
     if (p === '/api/admin/name' && req.method === 'POST') { config.displayName = String((await body(req)).name || '').slice(0, 60) || undefined; saveJSON(CONFIG_FILE, config); return send(res, 200, { name: macName() }); }
     if (p === '/api/admin/pair-code' && req.method === 'POST') {
       const { code, expiresAt } = accounts.newCode();
@@ -1828,6 +1846,9 @@ code{word-break:break-all;font-size:12px;color:#a29f94;display:block;max-width:3
     const claudes = CLAUDE_ACCOUNTS.map((a) => ({ ...CLAUDE_INFO, id: a.id, name: a.name, short: a.short || undefined, kind: 'claude' }));
     return send(res, 200, { providers: [...claudes, ...others] });
   }
+
+  // Terminal (its own key check is the one above; the switch is checked in there).
+  if (await terminals.handle(req, res, url, { send, body })) return;
 
   if (p === '/api/folders' && req.method === 'GET') {
     const list = await sessionIndex();
@@ -2071,7 +2092,7 @@ code{word-break:break-all;font-size:12px;color:#a29f94;display:block;max-width:3
   }
 
   if (p === '/api/forget' && req.method === 'POST') { res.setHeader('set-cookie', 'cr_token=; Path=/; Max-Age=0; HttpOnly; SameSite=Lax'); return send(res, 200, { ok: true }); }
-  if (p === '/api/info' && req.method === 'GET') return send(res, 200, { host: macName(), version: '2.0', edition: EDITION, owner: OWNER, providers: [...CLAUDE_ACCOUNTS.map((a) => a.id), ...PROVIDER_LIST.map((x) => x.id)] });
+  if (p === '/api/info' && req.method === 'GET') return send(res, 200, { host: macName(), version: '2.0', edition: EDITION, owner: OWNER, terminal: terminalAllowed(), providers: [...CLAUDE_ACCOUNTS.map((a) => a.id), ...PROVIDER_LIST.map((x) => x.id)] });
   return send(res, 404, { error: 'not found' });
 }
 
@@ -2086,12 +2107,16 @@ const server = http.createServer((req, res) => {
 server.requestTimeout = 0;
 server.headersTimeout = 30000;
 
-// WebSockets. Only one so far: a call to Forge's voice line, with the same key as every other route.
+// WebSockets: a terminal, or a call to Forge's voice line. Both take the same key as every other route.
 function upgrade(req, socket, head) {
   socket.on('error', () => {});
   const url = new URL(req.url, 'http://x');
   // Every refusal is logged, so a call that never got through can be looked up here.
   const from = req.socket.remoteAddress || 'a phone';
+  if (url.pathname.startsWith('/api/terminals/')) {
+    if (!authed(req, url)) { console.log(`terminal: refused a connection from ${from}: its key wasn't accepted`); return refuseUpgrade(socket, 401, 'bad token'); }
+    return terminals.upgrade(req, socket, head, url);
+  }
   if (url.pathname !== '/api/voice/forge') { console.log(`voice: no WebSocket at ${url.pathname} for ${from}`); return refuseUpgrade(socket, 404, 'not found'); }
   if (!authed(req, url)) { console.log(`voice: refused a call from ${from}: its key wasn't accepted`); return refuseUpgrade(socket, 401, 'bad token'); }
   forgeVoice.relay(req, socket, head).catch(() => refuseUpgrade(socket, 502, "Couldn't reach Forge's voice line on this Mac."));
@@ -2187,6 +2212,8 @@ async function shutdown() {
   // Let running turns finish first (up to 10 min), so a restart never cuts Claude off mid-reply.
   if (shuttingDown) return; shuttingDown = true;
   try { loginProc?.kill(); } catch {}
+  // Terminals' shells don't outlive the server (nothing could reach them after it).
+  terminals.closeAll('restart');
   const end = Date.now() + 10 * 60 * 1000;
   const busy = () => [...runners.values()].some(r => r.state === 'running' || r.state === 'starting' || r.state === 'background' || r.pending.size) || PROVIDERS.codex?.busyCount() > 0;
   while (Date.now() < end && busy()) await new Promise(r => setTimeout(r, 1000));

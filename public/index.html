@@ -31,6 +31,7 @@
     <header class="bar">
       <div class="brand"><span class="logo-sm">✳︎</span><span id="hostName">Omni</span></div>
       <div class="bar-actions">
+        <button id="termBtn" class="icon-btn term-btn hidden" title="Terminal" aria-label="Terminal">&gt;_</button>
         <button id="settingsBtn" class="icon-btn" title="Settings" aria-label="Settings">⚙︎</button>
         <button id="newBtn" class="primary sm">＋ New</button>
       </div>
@@ -78,6 +79,7 @@
         </label>
         <button id="renameBtn">Rename</button>
         <button id="copyIdBtn">Copy session ID</button>
+        <button id="termHereBtn" class="hidden">Open Terminal Here</button>
         <button id="releaseBtn">Release to Mac app</button>
       </div>
       <div id="transcript" class="transcript"></div>
@@ -91,6 +93,34 @@
           <button id="sendBtn" class="send" type="submit" aria-label="Send">↑</button>
         </div>
       </form>
+    </div>
+    <div id="term" class="term hidden">
+      <header class="bar chat-bar">
+        <button id="termBack" class="icon-btn back" aria-label="Back">‹</button>
+        <div class="chat-title">
+          <div id="termTitle" class="title">Terminal</div>
+          <div id="termSub" class="sub"></div>
+        </div>
+        <button id="termMenuBtn" class="icon-btn" aria-label="Terminal options">⋯</button>
+      </header>
+      <div id="termMenu" class="menu hidden">
+        <button id="termCopy">Copy</button>
+        <button id="termPaste">Paste</button>
+        <button id="termBigger">Bigger Text</button>
+        <button id="termSmaller">Smaller Text</button>
+        <button id="termNewHere">New Terminal Here</button>
+        <button id="termClose" class="bad">Close Terminal</button>
+      </div>
+      <div id="termScreen" class="term-screen"></div>
+      <div id="termEnded" class="term-ended hidden">
+        <span id="termEndedText"></span>
+        <button id="termAgain" class="sm">New Terminal</button>
+      </div>
+      <div id="termKeys" class="term-keys">
+        <button data-k="esc">esc</button><button data-k="tab">tab</button><button data-k="ctrl">ctrl</button>
+        <button data-k="|">|</button><button data-k="~">~</button><button data-k="/">/</button><button data-k="-">-</button>
+        <button data-k="left" aria-label="Left">←</button><button data-k="down" aria-label="Down">↓</button><button data-k="up" aria-label="Up">↑</button><button data-k="right" aria-label="Right">→</button>
+      </div>
     </div>
   </main>
 </div>
