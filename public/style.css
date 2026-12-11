@@ -104,6 +104,17 @@ button:disabled { opacity: .5; }
 .md table { border-collapse: collapse; display: block; overflow-x: auto; font-size: 14px; }
 .md th, .md td { border: 1px solid var(--line); padding: 4px 8px; }
 .md hr { border: none; border-top: 1px solid var(--line); }
+/* Each app's replies in its own typeface (app.js puts face-claude, face-codex or face-forge on the chat): every Claude
+   account's in the system serif with roomy lines, as in the Claude app; Codex's in the system sans, as in ChatGPT and
+   Codex; Forge's as Forge's own app sets them (sans, a little tighter, semibold headings, code a size down).
+   Only the system's own fonts; code keeps its monospaced font. */
+.face-claude :is(.msg.assistant, .agent-report, .approval) .md { font-family: ui-serif, "New York", Georgia, "Times New Roman", serif; font-size: 16px; line-height: 1.65; }
+.face-codex :is(.msg.assistant, .agent-report, .approval) .md { font-family: ui-sans-serif, -apple-system, BlinkMacSystemFont, system-ui, "Segoe UI", sans-serif; line-height: 1.7; }
+.face-forge :is(.msg.assistant, .agent-report, .approval) .md { font-family: -apple-system, BlinkMacSystemFont, system-ui, "Segoe UI", sans-serif; line-height: 1.45; }
+.face-forge .md :is(h1, h2, h3, h4) { font-weight: 600; }
+.face-forge .md h1 { font-size: 1.19em; }
+.face-forge .md :is(h2, h3, h4) { font-size: 1.06em; }
+.face-forge .md code { font-size: 12.5px; }
 
 .tool { margin: 0 auto 6px; border: 1px solid var(--line); border-radius: 10px; background: var(--panel); font-size: 13px; overflow: hidden; }
 .tool summary { list-style: none; padding: 7px 10px; cursor: pointer; display: flex; gap: 8px; align-items: baseline; }

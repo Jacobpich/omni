@@ -285,6 +285,7 @@ struct SubagentSheet: View {
             Group {
                 if let model { SubagentTranscript(model: model, chatId: chatId) } else { ProgressView() }
             }
+            .environment(\.chatTypography, ChatTypography(app: appForId(chatId)))
             .navigationTitle(model?.agent?.title ?? initial?.title ?? "Agent")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {

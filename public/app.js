@@ -52,6 +52,13 @@ const FALLBACK_PROVIDERS = [{
 }];
 const appOf = (s) => s?.provider || (String(s?.id || '').match(/^(codex|forge|claude-[\w-]+):/)?.[1]) || 'claude';
 const appName = (s) => APP_NAMES[typeof s === 'string' ? s : appOf(s)] || 'Claude';
+/// Each app's replies in its own typeface (style.css, "face-…"): every Claude account's in a serif, Codex's in
+/// the system sans, Forge's as Forge's own app sets them. The class goes on the chat, or the sub-agent panel.
+const FACES = ['face-claude', 'face-codex', 'face-forge'];
+function setFace(el, app) {
+  el.classList.remove(...FACES);
+  el.classList.add(isClaude(app) ? 'face-claude' : app === 'forge' ? 'face-forge' : 'face-codex');
+}
 const providerInfo = (id) => (S.providers || FALLBACK_PROVIDERS).find((p) => p.id === id) || (isClaude(id) ? FALLBACK_PROVIDERS[0] : null);
 const enc = (id) => encodeURIComponent(id);
 async function loadProviders() {
@@ -355,6 +362,7 @@ async function openSession(id, { push = true } = {}) {
   S.current = s; S.items = []; S.partial = ''; S.runner = null; S.showFrom = 0; S.pendingMode = null;
   $('#emptyChat').classList.add('hidden');
   $('#chat').classList.remove('hidden');
+  setFace($('#chat'), appOf(s));
   $('#app').classList.add('in-chat');
   $('#chatMenu').classList.add('hidden');
   hideNotice();
@@ -1199,6 +1207,7 @@ async function openAgent(chatId, agentId) {
   P.es?.close();
   Object.assign(P, { chatId, agentId, items: [], offset: 0, stream: null, agent: [...(S.agents?.values() || [])].find((a) => a.agentId === agentId) || null, nested: new Map() });
   $('#agentPanel').classList.remove('hidden');
+  setFace($('#agentPanel'), appOf((S.sessions || []).find((x) => x.id === chatId) || { id: chatId }));
   renderAgentPanel(true);
   let d;
   try { d = await api(`/api/sessions/${enc(chatId)}/agents/${enc(agentId)}?limit=400`); } catch (e) { $('#agentBody').innerHTML = `<div class="msg system">${esc(e.message || "Couldn't load this agent.")}</div>`; return; }

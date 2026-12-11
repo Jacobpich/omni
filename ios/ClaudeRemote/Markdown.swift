@@ -1,27 +1,32 @@
 import SwiftUI
 
 /// Lightweight Markdown: code blocks, headings, lists, quotes, tables (as monospaced), inline styles.
+/// Set in the chat's own typeface (`chatTypography`, from the chat's app).
 struct MarkdownView: View {
     let text: String
+    @Environment(\.chatTypography) private var type
+    /// Line and paragraph spacing grow with Dynamic Type, like the text.
+    @ScaledMetric(relativeTo: .body) private var textScale: CGFloat = 1
     private var blocks: [MDBlock] { MDBlock.parse(text) }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
+        VStack(alignment: .leading, spacing: type.blockSpacing * textScale) {
             ForEach(Array(blocks.enumerated()), id: \.offset) { _, b in
                 switch b {
                 case .code(let code):
                     CodeBox(code: code)
                 case .heading(let level, let t):
-                    Text(inline(t)).font(level <= 1 ? .title3.bold() : level == 2 ? .headline : .subheadline.bold())
+                    Text(inline(t)).font(type.heading(level))
                         .padding(.top, 4)
                 case .bullet(let marker, let t, let indent):
                     HStack(alignment: .firstTextBaseline, spacing: 8) {
                         Text(marker).foregroundStyle(.secondary).monospacedDigit()
-                        Text(inline(t)).lineSpacing(3)
+                        Text(inline(t)).lineSpacing(type.listLeading * textScale)
                     }
+                    .font(type.body)
                     .padding(.leading, CGFloat(indent) * 14)
                 case .quote(let t):
-                    Text(inline(t)).foregroundStyle(.secondary)
+                    Text(inline(t)).font(type.body).lineSpacing(type.leading * textScale).foregroundStyle(.secondary)
                         .padding(.leading, 10)
                         .overlay(alignment: .leading) { Rectangle().fill(.quaternary).frame(width: 3) }
                 case .table(let t):
@@ -31,7 +36,7 @@ struct MarkdownView: View {
                 case .rule:
                     Divider()
                 case .paragraph(let t):
-                    Text(inline(t)).lineSpacing(3)
+                    Text(inline(t)).font(type.body).lineSpacing(type.leading * textScale)
                 }
             }
         }
@@ -44,7 +49,7 @@ struct MarkdownView: View {
         var a = (try? AttributedString(markdown: Self.linkify(s), options: opts)) ?? AttributedString(s)
         for run in a.runs {
             if run.inlinePresentationIntent?.contains(.code) == true {
-                a[run.range].font = .system(.callout, design: .monospaced)
+                a[run.range].font = type.code
                 a[run.range].backgroundColor = Color(.tertiarySystemFill)
             }
             if run.link != nil {
@@ -80,13 +85,14 @@ extension MarkdownView {
 /// Copy button. Shell commands get light coloring (the command itself, flags, quoted text and addresses).
 struct CodeBox: View {
     let code: String
+    @Environment(\.chatTypography) private var type
     @State private var copied = false
 
     var body: some View {
         HStack(alignment: .top, spacing: 8) {
             ScrollView(.horizontal, showsIndicators: false) {
                 Text(Self.highlight(code))
-                    .font(.system(.callout, design: .monospaced))
+                    .font(type.code)
                     .lineSpacing(2)
                     .textSelection(.enabled)
                     .fixedSize(horizontal: true, vertical: false)

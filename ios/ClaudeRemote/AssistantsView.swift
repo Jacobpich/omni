@@ -384,7 +384,8 @@ struct AssistantChatView: View {
                     }
                     .padding(.vertical, 6)
                 }
-                else { Text((try? AttributedString(markdown: m.content, options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace))) ?? AttributedString(m.content)) }
+                // Set as Forge sets Aster's replies (headings, lists and code included).
+                else { MarkdownView(text: m.content).environment(\.chatTypography, .forge) }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
             .textSelection(.enabled)
