@@ -3,8 +3,8 @@ import SwiftUI
 // MARK: - New chat
 
 /// Starting a chat, laid out like the Codex app: a nearly empty screen, the keyboard up, and the same message box a
-/// chat has. One line just above the box says which app and folder the chat starts in (tap it to change either); the
-/// box's own row has +, the model (and effort), the permission shield and Send, as inside a chat.
+/// chat has. One line just above the box says which app and folder the chat starts in, each its own menu; the box's
+/// own row has +, the model (and effort), the permission shield and Send, as inside a chat.
 /// On iPhone it covers the list (the chevron or a swipe down closes it, keeping what you typed). On a Mac it fills
 /// the chat side of the window whenever no chat is open, and New chat (⌘N) brings it back.
 struct NewChatView: View {
@@ -55,7 +55,7 @@ struct NewChatView: View {
                         .padding(.horizontal, 10)
                         .transition(.opacity)
                 }
-                contextMenu.padding(.horizontal, 6)
+                contextLine.padding(.horizontal, 6)
                 MessageBox(text: $text, placeholder: "Ask \(who)", attachments: attachments,
                            focus: embedded ? app.newChatRequest : 0,
                            onSubmit: { Task { await start() } }) {
@@ -141,19 +141,49 @@ struct NewChatView: View {
 
     // MARK: App and folder
 
-    /// The line above the box: the app's icon, "Claude Personal · omni" and ⌃⌄. One menu picks the app, a recent
-    /// folder, or any other folder on the Mac.
-    private var contextMenu: some View {
+    /// The line above the box, like the Codex app's "Studio · cwd": "<icon> Claude Personal ⌃⌄ · omni ⌃⌄". The app and
+    /// the folder are separate menus, each with its own chevron. When the two don't fit on one line (very large text or
+    /// a long folder name), the folder goes on its own line under the app.
+    private var contextLine: some View {
+        ViewThatFits(in: .horizontal) {
+            HStack(spacing: 8) {
+                appMenu
+                Text("·").foregroundStyle(.secondary).accessibilityHidden(true)
+                folderMenu(withIcon: false)
+            }
+            VStack(alignment: .leading, spacing: 0) {
+                appMenu
+                folderMenu(withIcon: true)
+            }
+        }
+        .font(.subheadline.weight(.medium))
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    /// Which app the chat starts in.
+    private var appMenu: some View {
         Menu {
             Picker("App", selection: $appId) {
-                Section("App") {
-                    ForEach(app.appIds, id: \.self) { id in
-                        Text(app.provider(id)?.available == false ? "\(appName(id)) (not reachable)" : appName(id)).tag(id)
-                    }
+                ForEach(app.appIds, id: \.self) { id in
+                    Text(app.provider(id)?.available == false ? "\(appName(id)) (not reachable)" : appName(id)).tag(id)
                 }
             }
+        } label: {
+            menuLabel {
+                // A little room for the account letter at the icon's corner.
+                AppIcon(app: appId, size: iconSide).padding(.trailing, 2)
+                Text(appName(appId))
+            }
+        }
+        .accessibilityLabel("App")
+        .accessibilityValue(appName(appId))
+    }
+
+    /// Which folder it runs in: a recent one, or any other folder on the Mac.
+    private func folderMenu(withIcon: Bool) -> some View {
+        Menu {
             Picker("Folder", selection: $folder) {
-                Section("Folder") {
+                Section("Recent Folders") {
                     ForEach(folderChoices, id: \.self) { f in
                         Text(folderName(f)).tag(f)
                     }
@@ -161,21 +191,29 @@ struct NewChatView: View {
             }
             Button { browsing = true } label: { Label("Other Folder…", systemImage: "folder") }
         } label: {
-            HStack(spacing: 7) {
-                AppIcon(app: appId, size: iconSide)
-                Text("\(Text(appName(appId)))\(Text("  ·  ").foregroundStyle(.secondary))\(Text(folder.isEmpty ? "Choose a folder" : folderName(folder)))")
-                    .foregroundStyle(.primary)
-                Image(systemName: "chevron.up.chevron.down")
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(.secondary)
+            menuLabel {
+                if withIcon {
+                    Image(systemName: "folder").foregroundStyle(.secondary).frame(width: iconSide)
+                }
+                Text(folder.isEmpty ? "Choose a folder" : folderName(folder)).truncationMode(.middle)
             }
-            .font(.subheadline.weight(.medium))
-            .lineLimit(1)
-            .padding(.vertical, 6)
-            .contentShape(Rectangle())
         }
-        .accessibilityLabel("App and folder")
-        .accessibilityValue("\(appName(appId)), \(folder.isEmpty ? "no folder" : shortPath(folder))")
+        .accessibilityLabel("Folder")
+        .accessibilityValue(folder.isEmpty ? "None" : shortPath(folder))
+    }
+
+    /// A menu's face on the line: what's picked, then a small ⌃⌄.
+    private func menuLabel<Content: View>(@ViewBuilder _ content: () -> Content) -> some View {
+        HStack(spacing: 6) {
+            content()
+            Image(systemName: "chevron.up.chevron.down")
+                .font(.caption2.weight(.semibold))
+                .foregroundStyle(.secondary)
+        }
+        .foregroundStyle(.primary)
+        .lineLimit(1)
+        .padding(.vertical, 6)
+        .contentShape(Rectangle())
     }
 
     /// Recent folders (where most chats ran first), with the one picked from elsewhere on top.
