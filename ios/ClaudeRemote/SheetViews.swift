@@ -247,7 +247,7 @@ struct SettingsView: View {
                     .disabled(macSyncing)
                     if let m = macSyncResult { Text(m).font(.footnote).foregroundStyle(.secondary) }
                 } header: { Text("Claude app on the Mac") } footer: {
-                    Text("The Claude app only shows messages you sent from your phone after it reopens. Omni reopens it for you a minute after your last message once nobody has used the Mac for 2 minutes, or right away with Update it now (also in each Claude chat's ⋯ menu). It waits while a chat is working in the Claude app. Names you change in Omni carry over too.")
+                    Text("The Claude app only shows messages you sent from your phone after it reopens. Omni reopens it for you a minute after your last message once nobody has used the Mac for 2 minutes, or right away with Update it now (also in each Claude chat's \(Image(systemName: "ellipsis.circle")) menu). It waits while a chat is working in the Claude app. Names you change in Omni carry over too.")
                 }
                 Section("Claude account on the Mac") {
                     if let a = auth {
