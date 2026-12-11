@@ -242,6 +242,11 @@ struct ProviderInfo: Codable, Identifiable, Hashable {
 struct ProjectInfo: Codable, Hashable { var label: String; var path: String? }
 struct ProvidersResponse: Codable { var providers: [ProviderInfo] }
 struct OKResponse: Codable { var ok: Bool? }
+/// Settings the Mac keeps (GET/POST /api/settings). Off unless turned on.
+struct MacSettings: Codable {
+    /// Prompts from the Mac's Claude app and Terminal come to the phone even while someone's at the Mac.
+    var macPromptsAtMac: Bool?
+}
 
 struct LoginState: Codable { var running: Bool?; var url: String?; var output: String? }
 struct AuthResponse: Codable {

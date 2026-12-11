@@ -25,7 +25,7 @@ import { Accounts } from './providers/accounts.mjs';
 import { setClaudeProjectDirs } from './providers/links.mjs';
 import { findClaudeFolders } from './providers/claude-folders.mjs';
 import { Suggestions, textKey } from './providers/suggest.mjs';
-import { kindOf, claudeDecision, claudeForm, formResult } from './providers/decisions.mjs';
+import { kindOf, claudeDecision, claudeForm, formResult, macPromptGate, MAC_AWAY_AFTER } from './providers/decisions.mjs';
 import { ForgeVoice, ForgeVoiceLine, refuseUpgrade } from './providers/voice.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
@@ -954,6 +954,9 @@ async function sendWaiting(id, stopMac) {
   }
 }
 
+/// The settings /api/settings shows and changes.
+const ownerSettings = () => ({ macPromptsAtMac: macPromptsAtMac() });
+
 /// Whether Omni may take a chat from the Mac's Claude app or terminal (config.json's autoTakeover, on unless false).
 const takeoverAllowed = () => config.autoTakeover !== false;
 
@@ -1022,14 +1025,20 @@ function macIdleSeconds() {
     return m ? Number(m[1]) / 1e9 : 0;
   } catch { return 0; }
 }
-const AWAY_AFTER = 45;   // seconds without keyboard or mouse before prompts are pushed to the phone
+const AWAY_AFTER = MAC_AWAY_AFTER;   // seconds without keyboard or mouse before prompts go to the phone
 /// Someone to show a prompt from the Mac to: a phone that gets pushes, or Omni open on a phone or this Mac.
 const canShowPrompts = () => push.canReach || clients.size > 0;
-/// A prompt from a Claude app or Terminal chat on the Mac (the hook). Claude's own dialog shows beside a
-/// PermissionRequest hook and stops the hook when it's answered there, so permissions, questions and plans
-/// show in Omni right away, and are pushed to the phone once nobody's at the Mac. An Elicitation hook (an MCP
-/// server's form) runs before Claude shows the form, so a form is held for the phone only while nobody's at
-/// the Mac. 204 = let the Mac ask, 202 = not this server (nothing to show it on).
+/// Settings › "Send Mac prompts to the phone even while I'm at the Mac" (config.json's macPromptsAtMac, off
+/// unless turned on).
+const macPromptsAtMac = () => config.macPromptsAtMac === true;
+/// A prompt from a Claude app or Terminal chat on the Mac (the hook): a permission, a question or a plan
+/// (PermissionRequest), or an MCP server's form (Elicitation). It's held for the phone only while nobody's at
+/// the Mac (no keyboard or mouse for AWAY_AFTER seconds); otherwise, and as soon as someone's back, the hook
+/// answers 204 and Claude asks on the Mac as usual. With macPromptsAtMac on, permissions, questions and plans
+/// are held even while someone's at the Mac (pushed once they're away), counting on Claude showing its own
+/// dialog beside the hook and stopping the hook when it's answered there. A form is never held while someone's
+/// at the Mac: its hook runs before Claude shows the form. 204 = let the Mac ask, 202 = not this server
+/// (nothing to show it on).
 async function holdPermission(req, res, b) {
   // The hook names the chat by Claude Code's own id; its transcript's folder says which account it's in.
   const tp = String(b.transcript_path || '');
@@ -1037,10 +1046,12 @@ async function holdPermission(req, res, b) {
   const form = b.hook_event_name === 'Elicitation';
   const sid = b.session_id ? acct.prefix + String(b.session_id) : '', tool = form ? 'MCP' : String(b.tool_name || '');
   if (!canShowPrompts()) { res.writeHead(202); return res.end(); }
+  const started = Date.now();
   const mine = runners.get(sid);
   const pass = () => { if (!res.writableEnded) { res.writeHead(204); res.end(); } };
+  const gate = (idle) => macPromptGate({ form, idle, atMac: macPromptsAtMac() });
   // Omni's own chats already ask the phone.
-  if ((mine && !mine.closed) || !sid || (form && macIdleSeconds() < AWAY_AFTER)) return pass();
+  if ((mine && !mine.closed) || !sid || !gate(macIdleSeconds()).holds) return pass();
   const input = b.tool_input && typeof b.tool_input === 'object' ? b.tool_input : {};
   const suggestions = Array.isArray(b.permission_suggestions) ? b.permission_suggestions : [];
   let id = null, timer = null, pushed = false;
@@ -1060,14 +1071,18 @@ async function holdPermission(req, res, b) {
   }, { push: false });
   const pushOnce = () => { if (!pushed) { pushed = true; pushApproval(payload).catch(() => {}); } };
   if (macIdleSeconds() >= AWAY_AFTER) pushOnce();
-  const started = Date.now();
   timer = setInterval(() => {
     const idle = macIdleSeconds();
     if (idle >= AWAY_AFTER) pushOnce();
-    // Back at the Mac, a form goes to Claude's own dialog; anything waits at most as long as the hook does.
-    if ((form && idle < 3) || Date.now() - started > 570_000) end(null);
+    // Back at the Mac, it goes to Claude's own dialog; anything waits at most as long as the hook does.
+    if (gate(idle).handsBack || Date.now() - started > 570_000) return end(null);
+    // Answered in Claude's own dialog on the Mac: Claude goes on without the hook but doesn't stop it (tried with
+    // Claude Code 2.1.346 in a terminal), so the box would stay on the phone. Claude marks the chat 'waiting'
+    // while its dialog is up; when its status has moved on since the hook came in, it was answered there.
+    const lp = liveProcesses().get(sid);
+    if (lp && lp.status !== 'waiting' && lp.since > started) end(null);
   }, 2000);
-  res.on('close', () => { if (!res.writableEnded) end(null); });   // the hook was stopped (answered on the Mac)
+  res.on('close', () => { if (!res.writableEnded) end(null); });   // the hook was stopped
   indexCache.at = 0; emit('sessions', {});
 }
 function desktopBusy() {
@@ -1364,6 +1379,15 @@ code{word-break:break-all;font-size:12px;color:#a29f94;display:block;max-width:3
     return send(res, 200, { path: file, size });
   }
 
+  // Settings the phone can change, saved in config.json. Off unless turned on:
+  //   macPromptsAtMac  prompts from the Mac's Claude app and Terminal go to the phone even while someone's at the Mac
+  if (p === '/api/settings' && req.method === 'GET') return send(res, 200, ownerSettings());
+  if (p === '/api/settings' && req.method === 'POST') {
+    const b = await body(req, 64 * 1024);
+    for (const k of Object.keys(ownerSettings())) if (typeof b[k] === 'boolean') config[k] = b[k];
+    saveJSON(CONFIG_FILE, config);
+    return send(res, 200, ownerSettings());
+  }
   // Settings › Notifications › "Approve from notifications": installs or removes the Claude Code hook.
   if (p === '/api/push/approvals' && req.method === 'GET') return send(res, 200, { enabled: permHook.installed() });
   if (p === '/api/push/approvals' && req.method === 'POST') {

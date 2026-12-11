@@ -5,7 +5,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { kindOf, claudeDecision, claudeForm, formResult, codexRequest, webURL } from '../providers/decisions.mjs';
+import { kindOf, claudeDecision, claudeForm, formResult, codexRequest, webURL, macPromptGate } from '../providers/decisions.mjs';
 import { PermissionHook } from '../providers/permhook.mjs';
 
 test('kinds come from the tool', () => {
@@ -79,6 +79,20 @@ test('a page to open is only ever a web page: http and https pass, anything else
     }
   }
   assert.equal(codexRequest('mcpServer/elicitation/request', { serverName: 's', mode: 'url', url: 'https://example.com/x' }).payload.input.url, 'https://example.com/x');
+});
+
+test("Mac prompts go to the phone only while nobody's at the Mac, unless the setting says even then", () => {
+  // Off (the default): as on main. Someone at the Mac: Claude asks there. Away 45 s: held for the phone.
+  assert.deepEqual(macPromptGate({ idle: 0 }), { holds: false, handsBack: true });
+  assert.deepEqual(macPromptGate({ idle: 44 }), { holds: false, handsBack: false });
+  assert.deepEqual(macPromptGate({ idle: 45 }), { holds: true, handsBack: false });
+  // Questions and plans go through the same gate (they're PermissionRequests too); so does a form.
+  assert.equal(macPromptGate({ idle: 10, form: true }).holds, false);
+  assert.equal(macPromptGate({ idle: 60, form: true }).holds, true);
+  // On: held even with someone at the Mac, and not handed back when they touch it (Claude's own dialog shows too).
+  assert.deepEqual(macPromptGate({ idle: 0, atMac: true }), { holds: true, handsBack: false });
+  // Never for a form: its hook runs before Claude shows it.
+  assert.deepEqual(macPromptGate({ idle: 0, atMac: true, form: true }), { holds: false, handsBack: true });
 });
 
 // ---------- Codex and Forge ----------

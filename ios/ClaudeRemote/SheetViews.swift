@@ -199,6 +199,10 @@ struct SettingsView: View {
                     if let on = app.approveFromMac {
                         Toggle("Also prompts from the Mac's Claude app", isOn: Binding(get: { on }, set: { v in Task { await app.setApproveFromMac(v) } }))
                             .tint(.green)
+                        if on, let s = app.macSettings {
+                            Toggle("Send Mac prompts to the phone even while I'm at the Mac", isOn: Binding(get: { s.macPromptsAtMac ?? false }, set: { v in Task { await app.setMacSetting("macPromptsAtMac", v) } }))
+                                .tint(.green)
+                        }
                     }
                     if app.notify {
                         LabeledContent("Status", value: pushText)
@@ -230,11 +234,11 @@ struct SettingsView: View {
                     }
                 } header: { Text("Notifications") } footer: {
                     if app.notify && app.push?.ready == false && !app.macOwner {
-                        Text("Right now Omni can only notify you while it's open. For notifications on the lock screen and in other apps, add the push key in Omni Connect › Notifications on the Mac. With the Mac's Claude app switched on, prompts from Claude chats in the Mac app or Terminal also show in Omni while it's open.")
+                        Text("Right now Omni can only notify you while it's open. For notifications on the lock screen and in other apps, add the push key in Omni Connect › Notifications on the Mac. With the Mac's Claude app switched on, prompts from Claude chats in the Mac app or Terminal also show in Omni while it's open, once nobody's using the Mac.")
                     } else if app.notify && app.push?.ready == false {
-                        Text("Right now Omni can only notify you while it's open. To get notifications on the lock screen and in other apps, the Mac needs an Apple Push key (one time): tap 1, name it Omni, tick Apple Push Notifications service (APNs), Continue, Register, then Download. Then tap 2 and pick the AuthKey file from Downloads. (Downloading it on the Mac works too — Omni picks it up by itself.) With the Mac's Claude app switched on, prompts from Claude chats in the Mac app or Terminal also show in Omni while it's open.")
+                        Text("Right now Omni can only notify you while it's open. To get notifications on the lock screen and in other apps, the Mac needs an Apple Push key (one time): tap 1, name it Omni, tick Apple Push Notifications service (APNs), Continue, Register, then Download. Then tap 2 and pick the AuthKey file from Downloads. (Downloading it on the Mac works too — Omni picks it up by itself.) With the Mac's Claude app switched on, prompts from Claude chats in the Mac app or Terminal also show in Omni while it's open, once nobody's using the Mac.")
                     } else {
-                        Text("You get one notification when a chat stops running, and one when it needs your answer. Tap it to open the chat, or long-press a permission prompt to Approve or Deny it right there. With the Mac's Claude app switched on too, prompts from Claude chats in the Mac app or Terminal (permissions, questions and plans) show in Omni as well as on the Mac, and come as a notification once nobody's using the Mac. Answer in either place.")
+                        Text("You get one notification when a chat stops running, and one when it needs your answer. Tap it to open the chat, or long-press a permission prompt to Approve or Deny it right there. With the Mac's Claude app switched on too, prompts from Claude chats in the Mac app or Terminal (permissions, questions and plans) come to Omni, with a notification, once nobody's using the Mac; until then the Mac asks as usual. With “even while I'm at the Mac” on, they show in Omni right away as well as on the Mac. Answer in either place.")
                     }
                 }
                 Section {

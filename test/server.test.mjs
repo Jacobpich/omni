@@ -3,7 +3,9 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import crypto from 'node:crypto';
+import fs from 'node:fs';
 import os from 'node:os';
+import path from 'node:path';
 import { startServer } from './server-helper.mjs';
 
 test('a WebSocket upgrade with a broken address is refused with 400, and the server stays up', async () => {
@@ -100,4 +102,39 @@ test('with takeover off, a send to a chat busy on the Mac is refused as before (
     assert.equal(b.body.error, 'open_elsewhere');
     assert.equal(mac.exitCode, null, 'the Mac process was left alone');
   } finally { mac.kill('SIGKILL'); await srv.stop(); }
+});
+
+// ---------- prompts from the Mac's own Claude (the hook) ----------
+
+test('the "even while I\'m at the Mac" setting is off until turned on, is saved, and holds Mac prompts for the phone', { timeout: 30000 }, async () => {
+  const srv = await startServer();
+  const sse = await srv.listen();   // Omni open somewhere, so there's something to show prompts on
+  try {
+    assert.deepEqual((await srv.get('/api/settings')).body, { macPromptsAtMac: false });
+    assert.equal((await srv.post('/api/settings', { macPromptsAtMac: 'yes' })).body.macPromptsAtMac, false);
+    assert.equal((await srv.get('/api/settings', { 'x-token': 'wrong' })).status, 401);
+    assert.deepEqual((await srv.post('/api/settings', { macPromptsAtMac: true })).body, { macPromptsAtMac: true });
+    assert.equal(JSON.parse(fs.readFileSync(path.join(srv.data, 'config.json'), 'utf8')).macPromptsAtMac, true);
+
+    // With it on, a Terminal chat's permission prompt is held for the phone whoever's at the Mac.
+    const secret = fs.readFileSync(path.join(srv.home, '.claude', 'omni-hook', `1-${srv.port}.secret`), 'utf8');
+    const hook = (b, signal) => fetch(`${srv.base}/api/hook/permission`, { method: 'POST', signal, headers: { 'x-omni-hook': secret, 'content-type': 'application/json' },
+      body: JSON.stringify({ hook_event_name: 'PermissionRequest', session_id: crypto.randomUUID(), tool_name: 'Bash', tool_input: { command: 'echo hi' }, permission_suggestions: [], ...b }) });
+    const held = hook({});
+    const box = await until(async () => (await srv.get('/api/approvals')).body.approvals.find((a) => a.fromMac));
+    assert.equal(box.tool, 'Bash');
+    assert.equal((await srv.post(`/api/approvals/${box.id}`, { decision: 'allow' })).status, 200);
+    const res = await held;
+    assert.equal(res.status, 200);
+    assert.deepEqual((await res.json()).hookSpecificOutput, { hookEventName: 'PermissionRequest', decision: { behavior: 'allow' } });
+
+    // Answered on the Mac instead: Claude stops the hook, and the box goes away.
+    const ac = new AbortController();
+    const second = hook({ tool_name: 'AskUserQuestion', tool_input: { questions: [{ question: 'Which?', options: [{ label: 'A' }] }] } }, ac.signal).catch(() => null);
+    await until(async () => (await srv.get('/api/approvals')).body.approvals.some((a) => a.fromMac));
+    ac.abort(); await second;
+    await until(async () => !(await srv.get('/api/approvals')).body.approvals.some((a) => a.fromMac));
+
+    assert.ok(srv.alive(), srv.log());
+  } finally { sse.close(); await srv.stop(); }
 });

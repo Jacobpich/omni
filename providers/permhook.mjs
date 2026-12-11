@@ -1,9 +1,11 @@
 // Answer from your phone: Claude Code hooks that hand prompts from the Claude app and Terminal chats to Omni.
-// "PermissionRequest" (permissions, questions, plans) runs beside Claude's own dialog: the prompt shows in
-// Omni at once, is pushed to the phone once nobody's at this Mac, and whichever answer comes first wins
-// (Claude stops the hook when you answer on the Mac). "Elicitation" (an MCP server's form) runs before
-// Claude shows the form, so Omni holds it only while nobody's at the Mac. If Omni isn't running, or has
-// nowhere to show a prompt, the hooks do nothing.
+// "PermissionRequest" (permissions, questions, plans) and "Elicitation" (an MCP server's form): Omni holds a
+// prompt for the phone only while nobody's at this Mac, and hands it back to Claude's own dialog (the hook
+// answers 204) as soon as someone is. With "Send Mac prompts to the phone even while I'm at the Mac" on,
+// permissions, questions and plans are held either way and whichever answer comes first wins: Claude shows its
+// own dialog while the hook waits, takes the hook's answer if it comes first, and goes on without it if you answer
+// on the Mac (it doesn't stop the hook then; Omni sees the chat's status move on and lets go). If Omni isn't
+// running, or has nowhere to show a prompt, the hooks do nothing.
 //
 // Files: ~/.claude/omni-hook/permission.sh (the hook) and ~/.claude/omni-hook/<rank>-<port>.secret (one per
 // Omni server, so the hook can prove it's local). The hook entry lives in each Claude account's settings.json

@@ -96,6 +96,19 @@ export function claudeDecision(tool, input, b, suggestions = []) {
   return out;
 }
 
+/**
+ * Prompts from the Mac's own Claude (the app or Terminal, through the hook). `idle`: seconds since the Mac's
+ * keyboard or mouse was last used; `atMac`: the "even while I'm at the Mac" setting, which never applies to a
+ * form (its hook runs before Claude shows it, so holding it would hide it from the Mac).
+ * `holds`: hold it for the phone (else Claude asks on the Mac as usual). `handsBack`: someone's back at the Mac,
+ * so a held one goes back to Claude's own dialog.
+ */
+export const MAC_AWAY_AFTER = 45;
+export function macPromptGate({ form = false, idle, atMac = false, awayAfter = MAC_AWAY_AFTER }) {
+  const always = !!atMac && !form;
+  return { holds: always || idle >= awayAfter, handsBack: !always && idle < 3 };
+}
+
 /** A form from one of Claude's tools (an MCP server asking), from the SDK's request or the Elicitation hook. */
 export function claudeForm(r, appName = 'Claude') {
   const server = String(r.serverName || r.mcp_server_name || 'A tool');
