@@ -250,6 +250,7 @@ struct MadePictures: View {
                                 ChatImageThumb(picture: .remote(r), size: g.size, load: visible, corner: 12)
                             }
                         }
+                        .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel("Picture")
@@ -302,7 +303,6 @@ struct ChatImageViewer: View {
         .tabViewStyle(.page(indexDisplayMode: pictures.count > 1 ? .always : .never))
         .background(Color.black.ignoresSafeArea())
         .ignoresSafeArea()
-        .environment(\.colorScheme, .dark)
         .overlay(alignment: .top) {
             HStack {
                 Button { dismiss() } label: {
@@ -329,6 +329,7 @@ struct ChatImageViewer: View {
             .padding(.horizontal, 16)
             .padding(.top, 8)
         }
+        .environment(\.colorScheme, .dark)
     }
 
     private func load(_ i: Int) async {
