@@ -967,12 +967,14 @@ $('#newBtn').onclick = async () => {
 };
 
 $('#settingsBtn').onclick = async () => {
-  const a = await api('/api/auth').catch(() => ({}));
+  const [a, mac] = await Promise.all([api('/api/auth').catch(() => ({})), api('/api/settings').catch(() => null)]);
   const canNotify = 'Notification' in window;
   openSheet(`<h3>Settings</h3>
     <div><b>Claude account on this Mac:</b> ${a.loggedIn ? `<span style="color:var(--ok)">signed in</span> <span class="muted">(${esc(a.method || '')})</span>` : '<span style="color:var(--warn)">not signed in</span>'}</div>
     ${a.loggedIn ? '' : '<button class="primary" id="sLogin">Sign in to Claude</button>'}
     <div id="sLoginBox"></div>
+    ${mac ? `<label class="check"><input type="checkbox" id="sSuggest"${mac.suggestions ? ' checked' : ''}> Suggest my next message (Claude)</label>
+    <div class="muted">Claude Code guesses what you'll say next after each reply, shown gray in the message box. Each guess is an extra request on your Claude plan. Starts with the next message.</div>` : ''}
     ${canNotify ? `<div><b>Alerts:</b> ${Notification.permission === 'granted' ? 'on' : `<button id="sNotify">Turn on approval alerts</button>`}</div>` : '<div class="muted">Alerts need the HTTPS address (see README) and Add to Home Screen.</div>'}
     <div class="muted">Add this page to your Home Screen for a full-screen app.</div>
     <div class="btns"><button id="sForget">Forget this device</button><button class="primary" id="sClose">Done</button></div>`);
@@ -980,6 +982,10 @@ $('#settingsBtn').onclick = async () => {
   $('#sForget').onclick = async () => { localStorage.removeItem('cr_token'); await fetch('/api/forget', { method: 'POST', headers: TOKEN ? { 'x-token': TOKEN } : {} }).catch(() => {}); location.reload(); };
   if ($('#sNotify')) $('#sNotify').onclick = async () => { await Notification.requestPermission(); closeSheet(); };
   if ($('#sLogin')) $('#sLogin').onclick = startLogin;
+  if ($('#sSuggest')) $('#sSuggest').onchange = async (e) => {
+    try { e.target.checked = (await api('/api/settings', { body: { suggestions: e.target.checked } })).suggestions; }
+    catch (err) { e.target.checked = !e.target.checked; alert(err.message); }
+  };
 };
 async function startLogin() {
   const box = $('#sLoginBox');

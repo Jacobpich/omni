@@ -286,9 +286,13 @@ struct SettingsView: View {
                     Button("Mark all chats as read") { app.markAllSeen() }
                     Toggle("Show tool steps", isOn: Binding(get: { app.showTools }, set: { app.showTools = $0 }))
                         .tint(.green)
+                    if let s = app.macSettings, s.suggestions != nil {
+                        Toggle("Suggest my next message (Claude)", isOn: Binding(get: { s.suggestions ?? false }, set: { v in Task { await app.setMacSetting("suggestions", v) } }))
+                            .tint(.green)
+                    }
                     NavigationLink("Deleted chats") { DeletedChatsView() }
                 } header: { Text("Chat list") } footer: {
-                    Text("Chats that need you (orange) and running chats (blue) sit at the top. By project lists every other chat under its project (its git repo or folder), the busiest project first, with the chats a chat started folded under it as sub-chats; Recent lists them all under Chats, newest first. A red dot means a chat finished since you last opened it. Swipe right to mark read or unread, left to rename or delete. Deleting only removes a chat from Omni; it stays on the Mac and can be restored. Tool steps are the commands, file reads and searches a chat runs; with them off you see just the conversation.")
+                    Text("Chats that need you (orange) and running chats (blue) sit at the top. By project lists every other chat under its project (its git repo or folder), the busiest project first, with the chats a chat started folded under it as sub-chats; Recent lists them all under Chats, newest first. A red dot means a chat finished since you last opened it. Swipe right to mark read or unread, left to rename or delete. Deleting only removes a chat from Omni; it stays on the Mac and can be restored. Tool steps are the commands, file reads and searches a chat runs; with them off you see just the conversation. Suggest my next message has Claude Code guess what you'll say next after each reply (gray in the message box; swipe right to use it), one extra request on your Claude plan per reply, from the next message on.")
                 }
                 Section {
                     LabeledContent("Mac", value: app.hostName)

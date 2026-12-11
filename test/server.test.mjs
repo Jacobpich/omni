@@ -110,10 +110,10 @@ test('the "even while I\'m at the Mac" setting is off until turned on, is saved,
   const srv = await startServer();
   const sse = await srv.listen();   // Omni open somewhere, so there's something to show prompts on
   try {
-    assert.deepEqual((await srv.get('/api/settings')).body, { macPromptsAtMac: false });
+    assert.deepEqual((await srv.get('/api/settings')).body, { macPromptsAtMac: false, suggestions: false });
     assert.equal((await srv.post('/api/settings', { macPromptsAtMac: 'yes' })).body.macPromptsAtMac, false);
     assert.equal((await srv.get('/api/settings', { 'x-token': 'wrong' })).status, 401);
-    assert.deepEqual((await srv.post('/api/settings', { macPromptsAtMac: true })).body, { macPromptsAtMac: true });
+    assert.deepEqual((await srv.post('/api/settings', { macPromptsAtMac: true })).body, { macPromptsAtMac: true, suggestions: false });
     assert.equal(JSON.parse(fs.readFileSync(path.join(srv.data, 'config.json'), 'utf8')).macPromptsAtMac, true);
 
     // With it on, a Terminal chat's permission prompt is held for the phone whoever's at the Mac.
@@ -137,4 +137,30 @@ test('the "even while I\'m at the Mac" setting is off until turned on, is saved,
 
     assert.ok(srv.alive(), srv.log());
   } finally { sse.close(); await srv.stop(); }
+});
+
+// ---------- suggestions ----------
+
+test('"Suggest my next message" is off until turned on, and new turns follow the setting', { timeout: 30000 }, async () => {
+  // A stand-in for Claude Code that writes down what the SDK asks of it (its first message says whether to guess).
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'omni-fake-claude-'));
+  const log = path.join(dir, 'stdin.log');
+  const bin = path.join(dir, 'claude');
+  fs.writeFileSync(bin, `#!/bin/sh\nexec cat >> '${log}'\n`, { mode: 0o755 });
+  const a = crypto.randomUUID(), b = crypto.randomUUID();
+  const chat = (title) => ({ title, cwd: os.tmpdir(), createdAt: Date.now() });
+  const srv = await startServer({ sessions: { [a]: chat('A'), [b]: chat('B') }, env: { OMNI_CLAUDE_BIN: bin } });
+  const asked = async (n) => {
+    const lines = await until(() => { try { const l = fs.readFileSync(log, 'utf8').split('\n').filter((x) => x.includes('"initialize"')); return l.length >= n && l; } catch { return false; } });
+    return JSON.parse(lines[n - 1]).request.promptSuggestions;
+  };
+  try {
+    assert.equal((await srv.get('/api/settings')).body.suggestions, false);
+    assert.equal((await srv.post(`/api/sessions/${a}/send`, { text: 'hi' })).status, 200);
+    assert.notEqual(await asked(1), true);
+    assert.deepEqual((await srv.post('/api/settings', { suggestions: true })).body, { macPromptsAtMac: false, suggestions: true });
+    assert.equal(JSON.parse(fs.readFileSync(path.join(srv.data, 'config.json'), 'utf8')).suggestions, true);
+    assert.equal((await srv.post(`/api/sessions/${b}/send`, { text: 'hi' })).status, 200);
+    assert.equal(await asked(2), true);
+  } finally { await srv.stop(); fs.rmSync(dir, { recursive: true, force: true }); }
 });

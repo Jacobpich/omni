@@ -534,6 +534,7 @@ final class AppModel {
         guard let api else { return }
         let before = macSettings
         if key == "macPromptsAtMac" { macSettings?.macPromptsAtMac = on }
+        if key == "suggestions" { macSettings?.suggestions = on }
         do { macSettings = try await api.post("/api/settings", [key: on], as: MacSettings.self) }
         catch { macSettings = before; lastError = error.localizedDescription }
     }

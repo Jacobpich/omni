@@ -252,7 +252,9 @@ const usage = new Usage({ claudeBin: () => cliBin(), claudeAccounts: ACCOUNTS_ON
 const push = new Push({ dataDir: DATA_DIR, skipKeyIds: [ascKeyId], teamId: config.push?.teamId, topic: config.push?.topic });
 // Omni Connect answers the hook first; the personal server is the fallback.
 // Claude Code's guess at your next message, gray in the message box.
-const suggestions = new Suggestions({ enabled: config.suggestions !== false });
+// Off unless turned on (Settings › "Suggest my next message"): each guess is an extra model request per turn.
+const suggestOn = () => config.suggestions === true;
+const suggestions = new Suggestions({ enabled: suggestOn() });
 const permHook = new PermissionHook({ port: config.port, rank: EDITION === 'connect' ? 1 : 2, settingsFiles: ACCOUNTS_ON ? CLAUDE_ACCOUNTS.map((a) => path.join(a.dir, 'settings.json')) : null });
 permHook.start();
 
@@ -714,7 +716,7 @@ class Runner {
       permissionMode: this.permissionMode,
       allowDangerouslySkipPermissions: true,
       includePartialMessages: true,
-      promptSuggestions: config.suggestions !== false,
+      promptSuggestions: (this.suggesting = suggestOn()),
       systemPrompt: { type: 'preset', preset: 'claude_code' },
       settingSources: ['user', 'project', 'local'],
       pathToClaudeCodeExecutable: cliBin(),
@@ -782,7 +784,7 @@ class Runner {
           this.setState('running');
         } else if (m.type === 'prompt_suggestion') {
           // Claude Code's own guess at your next message; it comes just after the turn's result.
-          if (this.lastText) {
+          if (this.lastText && suggestOn()) {
             suggestions.put(this.id, textKey(this.lastText), m.suggestion);
             if (m.suggestion?.trim()) emit('suggestion', { id: this.id, text: m.suggestion.trim() }, this.id);
           }
@@ -955,7 +957,7 @@ async function sendWaiting(id, stopMac) {
 }
 
 /// The settings /api/settings shows and changes.
-const ownerSettings = () => ({ macPromptsAtMac: macPromptsAtMac() });
+const ownerSettings = () => ({ macPromptsAtMac: macPromptsAtMac(), suggestions: suggestOn() });
 
 /// Whether Omni may take a chat from the Mac's Claude app or terminal (config.json's autoTakeover, on unless false).
 const takeoverAllowed = () => config.autoTakeover !== false;
@@ -1381,10 +1383,12 @@ code{word-break:break-all;font-size:12px;color:#a29f94;display:block;max-width:3
 
   // Settings the phone can change, saved in config.json. Off unless turned on:
   //   macPromptsAtMac  prompts from the Mac's Claude app and Terminal go to the phone even while someone's at the Mac
+//   suggestions      Claude Code guesses your next message after each turn (from the next turn on)
   if (p === '/api/settings' && req.method === 'GET') return send(res, 200, ownerSettings());
   if (p === '/api/settings' && req.method === 'POST') {
     const b = await body(req, 64 * 1024);
     for (const k of Object.keys(ownerSettings())) if (typeof b[k] === 'boolean') config[k] = b[k];
+    suggestions.enabled = suggestOn();
     saveJSON(CONFIG_FILE, config);
     return send(res, 200, ownerSettings());
   }
@@ -1702,6 +1706,18 @@ code{word-break:break-all;font-size:12px;color:#a29f94;display:block;max-width:3
         } finally { starting.delete(id); release(); }
       }
       if (b.clientId && seenClientIds.has(b.clientId)) return send(res, 200, { id: seenClientIds.get(b.clientId), duplicate: true });
+      // "Suggest my next message" changed since this chat was opened here: it's an option of the Claude Code run,
+      // so an idle chat starts a fresh run (resuming it) for this turn.
+      if (r.suggesting !== suggestOn() && r.state === 'idle' && !r.pending.size) {
+        r.close();
+        let release; starting.set(id, new Promise((res) => { release = res; }));
+        try {
+          const cur = (await sessionIndex(true)).find((x) => x.id === id) || s;
+          const out = await startClaudeRunner(id, cur, { ...b, fork: false });
+          remember(out.id);
+          return send(res, 200, out);
+        } finally { starting.delete(id); release(); }
+      }
       if (b.model) await r.setModel(b.model);
       r.send(b.text || '', b.images || []);
       remember(id);

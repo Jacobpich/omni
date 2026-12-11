@@ -246,6 +246,8 @@ struct OKResponse: Codable { var ok: Bool? }
 struct MacSettings: Codable {
     /// Prompts from the Mac's Claude app and Terminal come to the phone even while someone's at the Mac.
     var macPromptsAtMac: Bool?
+    /// Claude Code guesses your next message after each reply (an extra request on the plan per turn).
+    var suggestions: Bool?
 }
 
 struct LoginState: Codable { var running: Bool?; var url: String?; var output: String? }
