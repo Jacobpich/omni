@@ -179,7 +179,7 @@ private struct CallButton: View {
                         Image(systemName: systemImage)
                             .foregroundStyle(.primary)
                             .frame(width: 68, height: 68)
-                            .glassCircle()
+                            .contentShape(Circle())
                     }
                 }
                 .font(.system(size: 26, weight: .medium))
@@ -187,6 +187,10 @@ private struct CallButton: View {
             }
         }
         .buttonStyle(.plain)
+        // Glass behind the button, not in its label: glass in the label takes the tap.
+        .background(alignment: .top) {
+            if tint == nil && !on { Color.clear.frame(width: 68, height: 68).glassCircle() }
+        }
         .accessibilityLabel(title)
         .accessibilityAddTraits(on ? .isSelected : [])
     }
