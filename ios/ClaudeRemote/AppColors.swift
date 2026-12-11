@@ -62,8 +62,10 @@ struct AppTag: View {
     }
 }
 
-/// Picks which app's chats the list shows: just the icons, in a glass capsule (like an iOS 26 tab bar).
-/// The chosen one sits on a soft highlight; a small count shows chats that need you (orange) or are running (blue).
+/// Picks which app's chats the list shows, like an iOS 26 tab bar in a glass capsule: one column per app, all the same
+/// width, each with the app's icon and, under it, how much of this week's plan is used. The chosen one sits on a soft
+/// highlight. A ring around the icon fills with the week's usage; a small count at its corner shows chats that need
+/// you (orange) or are running (blue). Everything stays inside its own column, so nothing runs into a neighbor.
 struct AppTabBar: View {
     @Binding var selection: String
     let badge: (String) -> (Int, Color)
@@ -71,64 +73,87 @@ struct AppTabBar: View {
     var ids: [String] = appIds
     @Namespace private var ns
 
+    /// The icon, and the ring around it. Apps without a ring keep the same room so every icon lines up.
+    static let iconSide: CGFloat = 26
+    static let ringSide: CGFloat = 36
+
     var body: some View {
-        HStack(spacing: 2) {
-            ForEach(["all"] + ids, id: \.self) { id in
-                let on = selection == id
-                Button {
-                    withAnimation(.snappy(duration: 0.25)) { selection = id }
-                } label: {
-                    icon(id)
-                        .frame(width: 30, height: 30)
-                        .saturation(on ? 1 : 0.3)
-                        .opacity(on ? 1 : 0.55)
-                        .background { if let u = usage[id]?.week?.used { UsageRing(used: u, color: .app(id), on: on) } }
-                        .overlay(alignment: .topTrailing) {
-                            let (n, color) = badge(id)
-                            if n > 0 {
-                                Text("\(n)")
-                                    .font(.system(size: 10, weight: .bold)).monospacedDigit()
-                                    .foregroundStyle(.white)
-                                    .padding(.horizontal, 4).frame(minWidth: 16, minHeight: 16)
-                                    .background(color, in: Capsule())
-                                    .offset(x: 8, y: -6)
-                                    .accessibilityLabel(color == .needsYou ? "\(n) need you" : "\(n) running")
-                            }
-                        }
-                        .overlay(alignment: .leading) {
-                            // This week's share used, small, just left of the icon.
-                            if let u = usage[id]?.week?.used {
-                                Text("\(Int(u.rounded()))%")
-                                    .font(.system(size: 9, weight: .semibold)).monospacedDigit()
-                                    .foregroundStyle(u >= 90 ? Color.red : Color.secondary)
-                                    .fixedSize()
-                                    .frame(width: 0, alignment: .trailing)   // grows leftward from the icon's edge
-                                    .offset(x: -8)
-                            }
-                        }
-                        .frame(maxWidth: .infinity, minHeight: 44)
-                        .background {
-                            if on {
-                                Capsule().fill(Color.primary.opacity(0.12))
-                                    .matchedGeometryEffect(id: "sel", in: ns)
-                            }
-                        }
-                        .contentShape(Capsule())
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel(id == "all" ? "All apps" : appName(id))
-                .accessibilityValue(usage[id]?.week?.used.map { "\(Int($0.rounded()))% of this week's limit used" } ?? "")
-                .accessibilityAddTraits(on ? .isSelected : [])
+        HStack(spacing: 0) {
+            ForEach(["all"] + ids, id: \.self) { id in tab(id) }
+        }
+        // Like the system's bars, this stops growing at the largest standard text size; at the accessibility sizes,
+        // holding a tab shows its name and usage large.
+        .dynamicTypeSize(...DynamicTypeSize.xxxLarge)
+    }
+
+    private func percent(_ id: String) -> String? {
+        usage[id]?.week?.used.map { "\(Int($0.rounded()))%" }
+    }
+
+    private func tab(_ id: String) -> some View {
+        let on = selection == id
+        let used = usage[id]?.week?.used
+        return Button {
+            withAnimation(.snappy(duration: 0.25)) { selection = id }
+        } label: {
+            VStack(spacing: 2) {
+                icon(id)
+                    .frame(width: Self.iconSide, height: Self.iconSide)
+                    .saturation(on ? 1 : 0.3)
+                    .opacity(on ? 1 : 0.55)
+                    .frame(width: Self.ringSide, height: Self.ringSide)
+                    .background { if let used { UsageRing(used: used, color: .app(id), on: on) } }
+                    .overlay(alignment: .topTrailing) { count(id) }
+                // This week's share used. Apps without one keep an empty line, so the icons stay level.
+                Text(percent(id) ?? "0%")
+                    .font(.caption2.weight(.semibold)).monospacedDigit()
+                    .foregroundStyle((used ?? 0) >= 90 ? Color.red : on ? Color.primary : Color.secondary)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.8)
+                    .opacity(used == nil ? 0 : 1)
             }
+            .padding(.top, 4).padding(.bottom, 3)
+            .frame(maxWidth: .infinity)
+            .background {
+                if on {
+                    Capsule().fill(Color.primary.opacity(0.12))
+                        .matchedGeometryEffect(id: "sel", in: ns)
+                }
+            }
+            .contentShape(Capsule())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(id == "all" ? "All apps" : appName(id))
+        .accessibilityValue(used.map { "\(Int($0.rounded()))% of this week's limit used" } ?? "")
+        .accessibilityAddTraits(on ? .isSelected : [])
+        .accessibilityShowsLargeContentViewer {
+            icon(id)
+            Text([id == "all" ? "All apps" : appName(id), percent(id)].compactMap { $0 }.joined(separator: " · "))
+        }
+    }
+
+    /// Chats that need you (orange) or are running (blue), on the ring's top-right edge.
+    @ViewBuilder private func count(_ id: String) -> some View {
+        let (n, color) = badge(id)
+        if n > 0 {
+            Text("\(n)")
+                .font(.system(size: 11, weight: .bold)).monospacedDigit()
+                .foregroundStyle(.white)
+                .padding(.horizontal, 4).frame(minWidth: 17, minHeight: 17)
+                .background(color, in: Capsule())
+                .fixedSize()
+                .offset(x: 6, y: -3)
+                .accessibilityLabel(color == .needsYou ? "\(n) need you" : "\(n) running")
         }
     }
 
     @ViewBuilder private func icon(_ id: String) -> some View {
         if id == "all" {
             Image("Omni").resizable().interpolation(.high).scaledToFill()
-                .clipShape(RoundedRectangle(cornerRadius: 7.5, style: .continuous))
+                .frame(width: Self.iconSide, height: Self.iconSide)
+                .clipShape(RoundedRectangle(cornerRadius: Self.iconSide * 0.24, style: .continuous))
         } else {
-            AppIcon(app: id, size: 30)
+            AppIcon(app: id, size: Self.iconSide)
         }
     }
 }
@@ -139,17 +164,19 @@ struct UsageRing: View {
     let used: Double
     let color: Color
     var on = true
+    var side: CGFloat = AppTabBar.ringSide
+    var lineWidth: CGFloat = 2.5
 
     var body: some View {
         let f = min(max(used / 100, 0), 1)
         ZStack {
-            Circle().stroke(Color.primary.opacity(0.13), lineWidth: 3)
+            Circle().stroke(Color.primary.opacity(0.13), lineWidth: lineWidth)
             Circle().trim(from: 0, to: f)
-                .stroke(used >= 90 ? Color.red : color, style: StrokeStyle(lineWidth: 3, lineCap: .round))
+                .stroke(used >= 90 ? Color.red : color, style: StrokeStyle(lineWidth: lineWidth, lineCap: .round))
                 .rotationEffect(.degrees(-90))
                 .opacity(on ? 1 : 0.75)
         }
-        .frame(width: 41, height: 41)
+        .frame(width: side, height: side)
         .animation(.easeOut(duration: 0.6), value: f)
         .accessibilityHidden(true)
     }
