@@ -234,6 +234,7 @@ struct SessionListView: View {
         .toolbar(.hidden, for: .navigationBar)
         .onAppear { if app.mainTab == "apps" { app.mainTab = "chats" } }
         .task { if ProcessInfo.processInfo.arguments.contains("-settings") { try? await Task.sleep(for: .seconds(1.5)); showSettings = true } }   // testing
+        .task { await openDebugTerminal() }
         .onChange(of: app.mainTab) { _, t in if t == "apps" { app.mainTab = "chats" } }
         .modifier(ListSheets(renaming: $renaming, newTitle: $newTitle, showNew: $showNew, addingAssistant: $addingAssistant,
                              editingAssistant: $editingAssistant, showSettings: $showSettings))
@@ -298,7 +299,16 @@ struct SessionListView: View {
         .task {
             if app.debugShowNew { app.debugShowNew = false; showNew = true }
             if ProcessInfo.processInfo.arguments.contains("-search") { searchOpen = true }   // testing
+            await openDebugTerminal()
         }
+    }
+
+    /// Testing: `-terminal [folder]` opens a terminal once the Mac answers.
+    private func openDebugTerminal() async {
+        guard let folder = app.debugTerminal else { return }
+        app.debugTerminal = nil
+        for _ in 0..<20 where app.terminalAllowed == nil { try? await Task.sleep(for: .milliseconds(500)); await app.loadTerminals() }
+        await app.openTerminal(in: folder.isEmpty ? nil : folder)
     }
 
     /// A faint dotted line between chats, indented to the row's text.
@@ -575,6 +585,19 @@ struct SessionListView: View {
                     .buttonStyle(.plain)
                     .glassCircle()
                     .accessibilityLabel("Search chats")
+                    // A shell on the Mac, when its Omni has Terminal.
+                    if app.terminalAllowed != nil {
+                        TerminalMenuButton {
+                            Image(systemName: "apple.terminal")
+                                .font(.system(size: 16, weight: .semibold))
+                                .foregroundStyle(Color.primary)
+                                .frame(width: 46, height: 46)
+                                .contentShape(Circle())
+                        }
+                        .buttonStyle(.plain)
+                        .glassCircle()
+                        .accessibilityLabel("Terminal")
+                    }
                 }
             }
         }
