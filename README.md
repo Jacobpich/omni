@@ -77,6 +77,7 @@ Environment variables: `OMNI_DATA_DIR` (data folder), `OMNI_EDITION` (`connect` 
 - **Codex** (`providers/codex.mjs`) reads chats with `codex app-server` and runs a chat with an app-server of its own. Codex lets only one program write to a chat at a time: if the Codex app or a terminal has it open, close it there or use **Send as a copy**.
 - **OpenCode** (`providers/opencode.mjs`) talks to the OpenCode background service and starts it if needed. OpenCode chats are shared live between the OpenCode app and the phone.
 - To turn one off, set `"codex": false` or `"opencode": false` in the data folder's `config.json` and restart.
+- **Calls to Aster** (`providers/voice.mjs`): if the Mac runs Forge's voice line (`forge-voice`), Forge chats get a phone button. The phone opens `/api/voice/forge` with its Omni key, and the server passes the call through to the voice line with Forge's own token (`~/.forge/ws-token`). The button shows only while the voice line answers `GET /health`. It looks on the Mac's Tailscale address, then 127.0.0.1; set `"forgeVoiceHost"` in `config.json` to use another.
 
 ## Security
 - The server listens only on 127.0.0.1 and the Mac's Tailscale address, never on your Wi-Fi network.
