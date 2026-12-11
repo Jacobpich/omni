@@ -132,6 +132,16 @@ button:disabled { opacity: .5; }
 .approval .opts button.on { border-color: var(--accent); background: color-mix(in srgb, var(--accent) 22%, var(--panel2)); }
 .approval .opts small { display: block; color: var(--muted); font-size: 12px; }
 .approval input.other { width: 100%; padding: 8px 10px; border-radius: 8px; border: 1px solid var(--line); background: var(--panel2); margin-top: 6px; }
+.approval p { margin: 0 0 8px; }
+/* Codex's standing rules, Claude's "auto-accept edits": quieter, under the main buttons */
+.approval .more { display: flex; flex-direction: column; align-items: flex-end; gap: 6px; margin-top: 8px; }
+.approval .more button { background: transparent; font-size: 14px; padding: 5px 12px; }
+/* a tool's form */
+.approval .form { max-height: 40vh; overflow-y: auto; margin-bottom: 10px; }
+.approval .field { display: block; margin: 8px 0; }
+.approval .field input:not([type=checkbox]), .approval .field select { width: 100%; padding: 8px 10px; border-radius: 8px; border: 1px solid var(--line); background: var(--panel2); }
+.approval .field small { display: block; margin-top: 2px; font-size: 12px; }
+.approval label.check { display: flex; align-items: center; gap: 8px; margin: 4px 0; }
 
 .notice { margin: 4px 12px; padding: 10px 12px; border-radius: 10px; background: var(--panel2); border: 1px solid var(--line); font-size: 14px; max-width: 820px; align-self: center; width: calc(100% - 24px); }
 .notice.err { border-color: var(--bad); }

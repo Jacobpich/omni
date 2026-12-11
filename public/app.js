@@ -550,7 +550,15 @@ function connectGlobal() {
   es.addEventListener('sessions', () => { clearTimeout(t); t = setTimeout(() => loadSessions(true), 400); });
   hookApprovalEvents(es);
   es.onerror = () => { $('#hostName').textContent = 'Reconnecting…'; };
-  es.onopen = () => { api('/api/info').then((d) => { $('#hostName').textContent = d.host.replace(/\.local$/, ''); }).catch(() => {}); };
+  es.onopen = () => { api('/api/info').then((d) => { $('#hostName').textContent = d.host.replace(/\.local$/, ''); }).catch(() => {}); syncApprovals(); };
+}
+/// Drops boxes answered somewhere else (the Mac, a phone) while this page wasn't listening.
+async function syncApprovals() {
+  const before = new Set(S.approvals.keys());
+  let d; try { d = await api('/api/approvals', { quiet: true }); } catch { return; }   // an older Mac
+  const waiting = new Set((d.approvals || []).map((a) => a.id));
+  for (const id of before) if (!waiting.has(id)) S.approvals.delete(id);
+  renderApprovals();
 }
 function hookApprovalEvents(es) {
   es.addEventListener('approval', (e) => {
@@ -587,42 +595,111 @@ function renderApprovals() {
   } else ban.classList.add('hidden');
   document.title = S.approvals.size ? `(${S.approvals.size}) Omni` : 'Omni';
 }
+// The kind of box: 'permission', 'question', 'plan' or 'form' (older Macs send only the tool).
+const boxKind = (a) => a.kind || (a.tool === 'AskUserQuestion' ? 'question' : a.tool === 'ExitPlanMode' ? 'plan' : 'permission');
 function approvalHTML(a) {
-  if (a.tool === 'AskUserQuestion' && Array.isArray(a.input?.questions)) {
-    return `<div class="approval" data-id="${a.id}"><h4>${a.title && !isClaude(appOf({ id: a.sessionId })) ? esc(a.title) : `${appName({ id: a.sessionId })} has a question`}</h4>
+  const kind = boxKind(a), app = appOf({ id: a.sessionId });
+  if (kind === 'question' && Array.isArray(a.input?.questions)) {
+    return `<div class="approval" data-id="${a.id}"><h4>${a.title && !isClaude(app) ? esc(a.title) : `${appName(app)} has a question`}</h4>
       ${a.input.questions.map((q, qi) => `<div class="q" data-q="${qi}" data-multi="${q.multiSelect ? 1 : 0}">
-        <div class="qh">${esc(q.question)}</div>
+        <div class="qh">${esc(q.question)}${q.multiSelect ? ' <small class="muted">Pick any</small>' : ''}</div>
         <div class="opts">${(q.options || []).map((o) => `<button type="button" data-label="${esc(o.label)}">${esc(o.label)}<small>${esc(o.description || '')}</small></button>`).join('')}</div>
-        <input class="other" placeholder="Or type your own answer">
+        <input class="other" type="${q.secret ? 'password' : 'text'}" autocomplete="off" placeholder="${(q.options || []).length ? 'Or type your own answer' : 'Your answer'}">
       </div>`).join('')}
       <div class="btns"><button data-act="deny">Skip</button><button class="primary" data-act="answer">Send answer</button></div></div>`;
   }
-  if (a.tool === 'ExitPlanMode') {
+  if (kind === 'plan') {
     return `<div class="approval" data-id="${a.id}"><h4>Claude's plan is ready</h4>
       <div class="md" style="max-height:300px;overflow:auto;margin-bottom:10px">${md(a.input?.plan || '')}</div>
-      <div class="btns"><button data-act="deny">Keep planning</button><button class="primary" data-act="allow">Approve plan</button></div></div>`;
+      <div class="btns"><button data-act="replan">Keep planning</button><button class="primary" data-act="allow">Approve plan</button></div>
+      ${isClaude(app) ? '<div class="more"><button data-act="acceptEdits">Approve, then auto-accept edits</button></div>' : ''}</div>`;
   }
-  const title = a.title || `${appName({ id: a.sessionId })} wants to use ${a.tool}`;
+  if (kind === 'form') {
+    const i = a.input || {};
+    const page = i.mode === 'url';
+    let host = ''; try { host = new URL(i.url).host; } catch {}
+    return `<div class="approval" data-id="${a.id}"><h4>${esc(a.title || `${i.server || 'A tool'} is asking`)}</h4>
+      ${i.message ? `<p>${esc(i.message)}</p>` : ''}
+      ${page ? `${host ? `<p class="muted mono">${esc(host)}</p>` : ''}<div class="btns"><button data-act="cancel">Cancel</button><button class="primary" data-act="open">Open page</button></div>`
+        : `<div class="form">${formFieldsHTML(i.schema)}</div><div class="btns"><button data-act="deny">Decline</button><button class="primary" data-act="form">Send</button></div>`}</div>`;
+  }
+  const title = a.title || `${appName(app)} wants to use ${a.tool}`;
   return `<div class="approval" data-id="${a.id}"><h4>${esc(title)}</h4>
     <pre>${esc(a.summary)}</pre>${a.blockedPath ? `<p class="muted mono">${esc(a.blockedPath)}</p>` : ''}
-    <div class="btns"><button data-act="deny">Deny</button>${a.canAlways ? '<button data-act="always">Always allow</button>' : ''}<button class="primary" data-act="allow">Allow</button></div></div>`;
+    <div class="btns"><button data-act="deny">Deny</button>${a.canAlways ? `<button data-act="always">${esc(a.alwaysLabel || 'Always allow')}</button>` : ''}<button class="primary" data-act="allow">Allow</button></div>
+    ${(a.choices || []).length ? `<div class="more">${a.choices.map((c) => `<button data-act="${esc(c.id)}">${esc(c.label)}</button>`).join('')}</div>` : ''}</div>`;
+}
+/// A field's choices as [value, label]: `enum` (with `enumNames`), or `oneOf` / `anyOf` of { const, title }.
+function fieldOptions(s = {}) {
+  if (Array.isArray(s.enum)) return s.enum.map((v, i) => [String(v), String(s.enumNames?.[i] ?? v)]);
+  return (s.oneOf || s.anyOf || []).filter((o) => o && o.const != null).map((o) => [String(o.const), String(o.title ?? o.const)]);
+}
+/// A tool's form (an MCP server asking for details), required fields first.
+function formFieldsHTML(schema) {
+  const req = new Set(schema?.required || []);
+  const props = Object.entries(schema?.properties || {}).sort(([x], [y]) => (req.has(y) - req.has(x)) || x.localeCompare(y));
+  return props.map(([key, s = {}]) => {
+    const k = esc(key), title = esc(s.title || key) + (req.has(key) ? ' *' : '');
+    const desc = s.description ? `<small class="muted">${esc(s.description)}</small>` : '';
+    if (s.type === 'boolean') return `<label class="field check"><input type="checkbox" data-key="${k}" data-type="boolean"${s.default ? ' checked' : ''}> ${title}</label>${desc}`;
+    if (s.type === 'array') {
+      return `<div class="field" data-key="${k}" data-type="array"><div class="qh">${title}</div>${fieldOptions(s.items).map(([v, l]) =>
+        `<label class="check"><input type="checkbox" value="${esc(v)}"${(s.default || []).includes(v) ? ' checked' : ''}> ${esc(l)}</label>`).join('')}${desc}</div>`;
+    }
+    const opts = fieldOptions(s);
+    if (opts.length) {
+      return `<label class="field"><div class="qh">${title}</div><select data-key="${k}" data-type="string"><option value="">Choose…</option>${opts.map(([v, l]) =>
+        `<option value="${esc(v)}"${s.default === v ? ' selected' : ''}>${esc(l)}</option>`).join('')}</select>${desc}</label>`;
+    }
+    const num = s.type === 'number' || s.type === 'integer';
+    const type = num ? 'number' : s.format === 'email' ? 'email' : s.format === 'uri' ? 'url' : s.format === 'date' ? 'date' : 'text';
+    return `<label class="field"><div class="qh">${title}</div><input data-key="${k}" data-type="${esc(s.type || 'string')}" type="${type}"${num ? ` step="${s.type === 'integer' ? 1 : 'any'}"` : ''} value="${esc(s.default ?? '')}">${desc}</label>`;
+  }).join('');
+}
+/// A form's values: switches always, everything else once it's filled in.
+function formContent(card) {
+  const out = {};
+  card.querySelectorAll('.form [data-key]').forEach((el) => {
+    const key = el.dataset.key, type = el.dataset.type;
+    if (type === 'boolean') out[key] = el.checked;
+    else if (type === 'array') { const v = [...el.querySelectorAll('input:checked')].map((x) => x.value); if (v.length) out[key] = v; }
+    else if (type === 'number' || type === 'integer') { const n = parseFloat(el.value); if (Number.isFinite(n)) out[key] = type === 'integer' ? Math.round(n) : n; }
+    else if (el.value.trim()) out[key] = el.value.trim();
+  });
+  return out;
 }
 async function answerApproval(card, act) {
   const id = card.dataset.id;
   const a = S.approvals.get(id);
-  const body = { decision: act === 'answer' ? 'allow' : act };
+  if (!a) return;
+  const app = appName({ id: a.sessionId });
+  const body = { decision: act === 'answer' || act === 'form' || act === 'open' ? 'allow' : act === 'replan' ? 'deny' : act };
   if (act === 'answer') {
-    const answers = {};
+    const answers = {}, answerLists = {};
     card.querySelectorAll('.q').forEach((q) => {
       const qd = a.input.questions[+q.dataset.q];
       const picked = [...q.querySelectorAll('.opts button.on')].map((b) => b.dataset.label);
       const other = q.querySelector('.other').value.trim();
-      answers[qd.question] = other || picked.join(', ') || '[No preference]';
+      // Several picks go back together; your own words replace a single pick.
+      const list = qd.multiSelect ? [...picked, ...(other ? [other] : [])] : other ? [other] : picked;
+      answers[qd.question] = list.join(', ') || '[No preference]';
+      answerLists[qd.question] = list;
     });
-    body.answers = answers;
+    body.answers = answers; body.answerLists = answerLists;
   }
-  if (act === 'deny' && a?.tool !== 'AskUserQuestion' && a?.tool !== 'ExitPlanMode') {
-    const why = prompt(`Tell ${appName({ id: a.sessionId })} what to do instead (optional):`, '');
+  if (act === 'form') {
+    body.content = formContent(card);
+    const missing = (a.input?.schema?.required || []).filter((k) => body.content[k] === undefined);
+    if (missing.length) return alert(`Fill in: ${missing.map((k) => a.input.schema.properties?.[k]?.title || k).join(', ')}`);
+  }
+  if (act === 'open' && a.input?.url) window.open(a.input.url, '_blank', 'noopener');
+  if (act === 'replan') {
+    const why = prompt('What should change in the plan? (optional)', '');
+    if (why === null) return;
+    body.message = why.trim() || 'Keep planning.';
+  }
+  if (act === 'deny' && boxKind(a) === 'permission') {
+    const why = prompt(`Tell ${app} what to do instead (optional):`, '');
     if (why === null) return;
     if (why) body.message = why;
   }
