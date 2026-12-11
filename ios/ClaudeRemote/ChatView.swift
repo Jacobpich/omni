@@ -102,28 +102,32 @@ private struct ChatContent: View {
                             Task { await chat.waitingAction("cancel", qid: w.qid) }
                         }
                     }
-                    Color.clear.frame(height: 1).id("bottom")
+                    // The very bottom, padding and all, so scrolling to it and to the bottom edge land on the same spot.
+                    Color.clear.frame(height: 11).id("bottom")
                 }
                 .padding(.horizontal, 14)
-                .padding(.vertical, 10)
+                .padding(.top, 10)
                 .readingColumn()
             }
             .scrollPosition($position)
             .scrollDismissesKeyboard(.interactively)
             .defaultScrollAnchor(.bottom, for: .initialOffset)
-            // Rows are measured lazily, so the content height keeps changing as a chat opens; stay pinned to the
-            // real bottom through that (only while following the latest), instead of landing in empty space.
+            // While following the latest, stay on the real bottom as the content grows (a chat opening, a reply
+            // coming in); otherwise the rows stay exactly where the reader left them.
             .defaultScrollAnchor(atBottom ? .bottom : nil, for: .sizeChanges)
-            // Follow new content only if the reader was at the bottom when they last scrolled.
-            // (Judging it on every geometry change would flip to "not at bottom" as soon as content grows.)
-            .onScrollGeometryChange(for: ScrollGeometry.self) { $0 } action: { _, g in geo.last = g }
+            // Follow new content only while the reader is at the bottom. That's judged from their own scrolling
+            // (as they drag, and where they stop), never from content growing under them.
+            .onScrollGeometryChange(for: ScrollGeometry.self) { $0 } action: { _, g in
+                geo.last = g
+                if geo.touching, g.isAtBottom != atBottom { atBottom = g.isAtBottom }
+            }
             .onScrollPhaseChange { old, new in
-                if new == .idle, old != .idle, let g = geo.last {
-                    atBottom = g.contentOffset.y + g.containerSize.height >= g.contentSize.height - 120
-                }
+                geo.phase = new
+                if new == .idle, old != .idle, let g = geo.last { atBottom = g.isAtBottom }
             }
             .onChange(of: chat.bump) { _, _ in
-                if atBottom { pinToBottom() }
+                // Never under the reader's finger, or while a flick is still moving the chat.
+                if atBottom, !geo.touching { pinToBottom() }
             }
             .overlay(alignment: .bottomTrailing) {
                 if !atBottom {
@@ -275,12 +279,18 @@ private struct ChatContent: View {
         .environment(\.chatTypography, ChatTypography(app: chat.appId))
     }
 
-    /// Lazy rows are measured as they appear, so settle twice.
+    /// Shows the very bottom: the latest row and the status line under it. The marker at the end and the bottom
+    /// edge are the same spot, and it asks for one, then the other, so each call really scrolls (asking again for
+    /// the position it already has can do nothing). Rows can still settle a moment after they appear (pictures,
+    /// a long reply), so it looks again shortly after, unless the reader has scrolled since.
     private func pinToBottom() {
-        // Scrolling to the last row makes it (and its real height) load; then settle on the true bottom.
-        if let last = chat.rows.last?.id { position.scrollTo(id: last, anchor: .bottom) } else { position.scrollTo(edge: .bottom) }
-        for delay in [0.1, 0.3, 0.7] {
-            DispatchQueue.main.asyncAfter(deadline: .now() + delay) { if atBottom { position.scrollTo(edge: .bottom) } }
+        func pin() {
+            position.scrollTo(id: "bottom", anchor: .bottom)
+            DispatchQueue.main.async { position.scrollTo(edge: .bottom) }
+        }
+        pin()
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) {
+            if atBottom, !geo.touching, let g = geo.last, !g.isAtBottom { pin() }
         }
     }
 
@@ -350,7 +360,21 @@ private struct ChatContent: View {
     }
 }
 
-final class GeoBox { var last: ScrollGeometry? }
+/// The chat's scroll state that isn't drawn: kept out of SwiftUI's sight so reading it never redraws the chat.
+final class GeoBox {
+    var last: ScrollGeometry?
+    var phase: ScrollPhase = .idle
+    /// The reader's finger is on the chat, or it's still gliding from a flick.
+    var touching: Bool { phase == .tracking || phase == .interacting || phase == .decelerating }
+}
+
+extension ScrollGeometry {
+    /// How far the chat is scrolled up from its very bottom (0 there). The container is the part between the
+    /// bars, which sit over the content as insets.
+    var fromBottom: CGFloat { contentSize.height - containerSize.height - contentInsets.top - contentOffset.y }
+    /// At the bottom, or close enough that following new content doesn't move the reader noticeably.
+    var isAtBottom: Bool { fromBottom <= 20 }
+}
 
 /// Your message waiting on the Mac for the chat's turn there to end. Send now stops that turn and sends it.
 /// One that couldn't be sent is no longer waiting: it says why, with Retry and Dismiss, and keeps its text.

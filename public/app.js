@@ -677,7 +677,8 @@ function connectSession(id) {
   });
   es.addEventListener('partial', (e) => {
     const d = JSON.parse(e.data);
-    if (d.id !== S.current?.id) return;
+    // The same text again changes nothing (older servers send an empty one for each step a sub-agent takes).
+    if (d.id !== S.current?.id || (d.text || '') === (S.partial || '')) return;
     S.partial = d.text; renderTranscript(false);
   });
   es.addEventListener('state', (e) => {
