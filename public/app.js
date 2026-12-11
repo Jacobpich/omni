@@ -145,7 +145,13 @@ function ago(t) {
   return new Date(t).toLocaleDateString(undefined, { month: 'short', day: 'numeric' });
 }
 const shortPath = (p) => (p || '').replace(/^\/Users\/[^/]+/, '~');
-const statusLabel = (live) => !live ? '' : live.status === 'running' ? 'Working' : live.status === 'needs_you' ? 'Needs you' : live.status === 'starting' ? 'Starting' : 'Open';
+const statusLabel = (live) => !live ? '' : live.status === 'running' ? 'Working' : live.status === 'needs_you' ? 'Needs you' : live.status === 'starting' ? 'Starting' : live.status === 'background' ? bgLabel(live.background) : 'Open';
+/** "Waiting on 3 agents": the main agent is done and only background work runs. */
+function bgLabel(bg) {
+  const n = (k, one) => `${k} ${one}${k === 1 ? '' : 's'}`;
+  const parts = [bg?.agents && n(bg.agents, 'agent'), bg?.tasks && n(bg.tasks, 'task')].filter(Boolean);
+  return parts.length ? `Waiting on ${parts.join(' and ')}` : 'Waiting on background work';
+}
 const ownerLabel = (o) => ({ desktop: 'Mac app', cli: 'Terminal', remote: 'Remote', 'codex-app': 'Codex app', 'forge-app': 'Forge', shared: 'Mac' }[o] || '');
 function sourceTag(s) {
   const a = appOf(s);
@@ -369,6 +375,7 @@ async function refreshTranscript(scrollBottom) {
   S.items = d.items;
   if (d.session) S.current = { ...S.current, ...d.session };
   S.runner = d.runner;
+  S.agents = new Map((d.agents || []).map((a) => [a.id, a]));
   S.waiting = d.waiting || [];
   renderWaiting();
   if (d.runner?.partial) S.partial = d.runner.partial;
@@ -414,8 +421,8 @@ function currentState() {
   const live = S.current?.live;
   if (S.runner && S.runner.state !== 'closed') {
     // A chat shared with a service that runs it (runner.shared): we never own it.
-    if (S.runner.shared) return S.runner.state === 'idle' ? (live || null) : { owner: 'shared', status: S.runner.state };
-    return { owner: 'remote', status: S.runner.state };
+    if (S.runner.shared) return S.runner.state === 'idle' ? (live || null) : { owner: 'shared', status: S.runner.state, background: S.runner.background };
+    return { owner: 'remote', status: S.runner.state, background: S.runner.background };
   }
   return live || null;
 }
@@ -454,6 +461,8 @@ function itemHTML(it, results) {
       return `<div class="msg assistant"><div class="md">${md(it.text)}</div></div>`;
     case 'system':
       return `<div class="msg system">${esc(it.text)}</div>`;
+    case 'agent':
+      return agentHTML(it, S.agents);
     case 'tool': {
       const r = results.get(it.id);
       const first = (it.summary || '').split('\n')[0];
@@ -514,6 +523,7 @@ function renderTranscript(scrollBottom) {
   flush();
   if (S.partial) html += `<div class="msg assistant"><div class="md">${md(S.partial)}</div></div>`;
   const st = currentState();
+  if (st && st.status === 'background') html += `<div class="typing">⧗ ${esc(bgLabel(st.background))}</div>`;
   if (st && (st.status === 'running' || st.status === 'starting')) html += `<div class="typing"><span class="dots"><span></span><span></span><span></span></span>${st.owner === 'remote' || st.owner === 'shared' ? `${appName(S.current)} is working` : 'Working on the Mac'}</div>`;
   if (!S.items.length && !S.partial && !st) html = '<div class="msg system">No messages yet.</div>';
   const open = new Set([...el.querySelectorAll('details[open]')].map((d) => d.dataset.k));
@@ -541,6 +551,12 @@ function connectSession(id) {
     if (d.items.some((x) => x.kind === 'user')) setSuggestion(null);
     renderTranscript(false);
   });
+  es.addEventListener('agents', (e) => {
+    const d = JSON.parse(e.data);
+    if (d.id !== S.current?.id) return;
+    S.agents = new Map((d.agents || []).map((a) => [a.id, a]));
+    renderTranscript(false);
+  });
   es.addEventListener('waiting', (e) => {
     const d = JSON.parse(e.data);
     if (d.id !== S.current?.id) return;
@@ -558,7 +574,7 @@ function connectSession(id) {
   es.addEventListener('state', (e) => {
     const d = JSON.parse(e.data);
     if (d.id !== S.current?.id) return;
-    S.runner = { ...(S.runner || {}), state: d.state, ...(d.model ? { model: d.model } : {}), ...(d.permissionMode ? { permissionMode: d.permissionMode } : {}) };
+    S.runner = { ...(S.runner || {}), state: d.state, background: d.background, ...(d.model ? { model: d.model } : {}), ...(d.permissionMode ? { permissionMode: d.permissionMode } : {}) };
     if (d.state === 'closed') { S.runner = null; loadSessions(true); }
     if (isWorking()) setSuggestion(null); else setTimeout(fetchSuggestion, 400);
     renderChatHeader(); renderTranscript(false);
@@ -1018,3 +1034,112 @@ document.addEventListener('visibilitychange', () => {
 });
 if ('serviceWorker' in navigator && location.protocol === 'https:') navigator.serviceWorker.register('/sw.js').catch(() => {});
 boot();
+
+// ---------- sub-agents ----------
+// A chat's sub-agents get rows like the iPhone's; clicking one opens its own transcript in a panel, live while it runs.
+function agentElapsed(a, now = Date.now()) {
+  if (!a?.startedAt) return '';
+  const end = a.state === 'running' ? now : a.endedAt;
+  if (!end) return '';
+  const s = Math.max(0, Math.floor((end - a.startedAt) / 1000));
+  return s < 60 ? `${s}s` : s < 3600 ? `${Math.floor(s / 60)}m ${s % 60}s` : `${Math.floor(s / 3600)}h ${Math.floor(s % 3600 / 60)}m`;
+}
+function agentType(t) { const s = String(t || 'agent').replace(/[-_]/g, ' '); return s.charAt(0).toUpperCase() + s.slice(1); }
+function activityText(name) {
+  const n = String(name || '').toLowerCase();
+  const has = (...w) => w.some((x) => n.includes(x));
+  if (has('bash', 'shell', 'exec', 'command', 'terminal')) return 'Running a command';
+  if (has('edit', 'write', 'patch', 'notebook')) return 'Editing files';
+  if (has('grep', 'glob', 'search', 'find', 'list', 'ls')) return 'Searching';
+  if (has('read', 'view', 'cat')) return 'Reading files';
+  if (has('web', 'fetch', 'browser', 'navigate')) return 'Looking on the web';
+  if (has('agent', 'task', 'workflow')) return 'Working with helpers';
+  if (has('todo', 'plan')) return 'Planning';
+  if (has('screenshot', 'computer', 'click', 'simulator')) return 'Using the computer';
+  return 'Working';
+}
+function agentDetail(a) {
+  const steps = a.toolUses ? `${a.toolUses} step${a.toolUses === 1 ? '' : 's'}` : '';
+  const bits = [agentType(a.type)];
+  if (a.state === 'running') bits.push(a.last ? activityText(a.last) : 'Starting', steps);
+  else if (a.state === 'failed') bits.push('Failed');
+  else if (a.state === 'stopped') bits.push('Stopped');
+  else bits.push(steps);
+  return bits.filter(Boolean).join(' · ');
+}
+const AGENT_MARK = { running: '<span class="amark spin" aria-label="Working"></span>', done: '<span class="amark ok" aria-label="Done">✓</span>',
+  failed: '<span class="amark bad" aria-label="Failed">✕</span>', stopped: '<span class="amark" aria-label="Stopped">✕</span>' };
+function agentHTML(it, agents) {
+  const a = agents?.get(it.id) || { id: it.id, description: it.summary };
+  const sum = a.state !== 'running' && a.summary ? `<span class="asum">${esc(a.summary)}</span>` : '';
+  return `<button type="button" class="agent-row" data-agent="${esc(a.agentId || '')}"${a.agentId ? '' : ' disabled'}>
+      ${AGENT_MARK[a.state] || '<span class="amark">○</span>'}
+      <span class="abody"><span class="atop"><span class="aname">${esc(a.description || 'Agent')}</span><span class="atime"${a.state === 'running' && a.startedAt ? ` data-start="${a.startedAt}"` : ''}>${agentElapsed(a)}</span></span>
+      <span class="adetail">${esc(agentDetail(a))}</span>${sum}</span><span class="chev">›</span></button>`;
+}
+// Running agents' times tick along.
+setInterval(() => {
+  for (const el of document.querySelectorAll('.atime[data-start]')) el.textContent = agentElapsed({ state: 'running', startedAt: Number(el.dataset.start) });
+}, 1000);
+
+const P = { chatId: null, agentId: null, items: [], offset: 0, stream: null, agent: null, nested: new Map(), es: null };
+async function openAgent(chatId, agentId) {
+  P.es?.close();
+  Object.assign(P, { chatId, agentId, items: [], offset: 0, stream: null, agent: [...(S.agents?.values() || [])].find((a) => a.agentId === agentId) || null, nested: new Map() });
+  $('#agentPanel').classList.remove('hidden');
+  renderAgentPanel(true);
+  let d;
+  try { d = await api(`/api/sessions/${enc(chatId)}/agents/${enc(agentId)}?limit=400`); } catch (e) { $('#agentBody').innerHTML = `<div class="msg system">${esc(e.message || "Couldn't load this agent.")}</div>`; return; }
+  if (P.agentId !== agentId) return;
+  Object.assign(P, { items: d.items, offset: d.offset || 0, stream: d.stream, agent: d.agent || P.agent, nested: new Map((d.agents || []).map((a) => [a.id, a])) });
+  renderAgentPanel(true);
+  const es = new EventSource(`/api/events?session=${enc(chatId)}&agent=${enc(agentId)}${TOKEN ? '&token=' + encodeURIComponent(TOKEN) : ''}`);
+  P.es = es;
+  es.addEventListener('transcript', (e) => {
+    const x = JSON.parse(e.data);
+    if (x.id !== P.stream) return;
+    const rel = x.from - P.offset;
+    if (rel >= 0 && rel <= P.items.length) { P.items.splice(rel, Infinity, ...x.items); renderAgentPanel(false); }
+  });
+  es.addEventListener('agents', (e) => {
+    const x = JSON.parse(e.data);
+    if (x.id === P.chatId) {
+      const a = (x.agents || []).find((y) => y.agentId === P.agentId);
+      if (a) { const was = P.agent; P.agent = { ...a, report: was?.report }; if (was?.state === 'running' && a.state !== 'running') openAgent(P.chatId, P.agentId); else renderAgentPanel(false); }
+    } else if (x.id === P.stream) { P.nested = new Map((x.agents || []).map((a) => [a.id, a])); renderAgentPanel(false); }
+  });
+}
+function closeAgent() { P.es?.close(); P.es = null; P.agentId = null; $('#agentPanel').classList.add('hidden'); }
+function renderAgentPanel(scrollBottom) {
+  const a = P.agent || {};
+  $('#agentTitle').textContent = a.description || 'Agent';
+  $('#agentSub').textContent = [{ running: 'Working', done: 'Done', failed: 'Failed', stopped: 'Stopped' }[a.state] || '', agentType(a.type), a.background ? 'Background' : '', agentElapsed(a)].filter(Boolean).join(' · ');
+  const el = $('#agentBody');
+  const near = el.scrollHeight - el.scrollTop - el.clientHeight < 120;
+  const results = toolResultsMap(P.items);
+  let html = P.offset ? '<div class="msg system">Earlier steps aren\'t shown.</div>' : '';
+  let run = [];
+  const flush = () => { if (run.length) html += toolGroupHTML(run, results); run = []; };
+  for (const it of P.items) {
+    if (it.kind === 'tool') { run.push(it); continue; }
+    if (it.kind === 'tool_result') continue;
+    flush();
+    html += it.kind === 'agent' ? agentHTML(it, P.nested) : itemHTML(it, results);
+  }
+  flush();
+  if (a.state === 'running') html += `<div class="typing"><span class="amark spin"></span>${esc(a.last ? activityText(a.last) : 'Working')}…</div>`;
+  if (a.state && a.state !== 'running' && a.report) html += `<div class="agent-report"><div class="label">Report</div><div class="md">${md(a.report)}</div></div>`;
+  if (!html) html = '<div class="msg system">Loading…</div>';
+  const open = new Set([...el.querySelectorAll('details[open]')].map((d) => d.dataset.k));
+  el.innerHTML = html;
+  el.querySelectorAll('details').forEach((d, n) => { d.dataset.k = n; if (open.has(String(n))) d.open = true; });
+  if (scrollBottom || near) el.scrollTop = el.scrollHeight;
+}
+$('#agentClose').onclick = closeAgent;
+document.addEventListener('keydown', (e) => { if (e.key === 'Escape' && P.agentId) closeAgent(); });
+document.addEventListener('click', (e) => {
+  const row = e.target.closest?.('.agent-row');
+  if (!row || !row.dataset.agent) return;
+  const chatId = row.closest('#agentPanel') ? P.chatId : S.current?.id;
+  if (chatId) openAgent(chatId, row.dataset.agent);
+});
