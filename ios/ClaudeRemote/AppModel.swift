@@ -266,12 +266,17 @@ final class AppModel {
         Task { await refresh(); await checkAuth(); await loadProviders(); await setupNotifications() }
         Task { await loadApps(); await loadApps(phone: true) }   // cached list first, then what the phone has now
         streamTask = Task { [weak self] in
-            var delay: UInt64 = 1
+            var delay: UInt64 = 1, reconnect = false
             while !Task.isCancelled {
                 do {
                     for try await (event, data) in api.events(session: nil) {
                         guard let self else { return }
-                        if !self.connected { self.connected = true; delay = 1; await self.refresh() }
+                        if !self.connected {
+                            self.connected = true; delay = 1; await self.refresh()
+                            // Back after a drop: the Mac's server may have restarted with other apps (say a Claude account turned on).
+                            if reconnect { await self.loadProviders() }
+                            reconnect = true
+                        }
                         self.handleGlobal(event, data)
                     }
                 } catch {}

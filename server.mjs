@@ -12,7 +12,7 @@ import crypto from 'node:crypto';
 import { spawn, execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { Worker } from 'node:worker_threads';
-import { query } from '@anthropic-ai/claude-agent-sdk';
+import { query, listSessions } from '@anthropic-ai/claude-agent-sdk';
 import QRCode from 'qrcode';
 import { CodexProvider, FLAVORS } from './providers/codex.mjs';
 import { HttpError, withTimeout, pruneUploads, UPLOAD_DIR } from './providers/common.mjs';
@@ -23,6 +23,7 @@ import { PermissionHook } from './providers/permhook.mjs';
 import { Usage } from './providers/usage.mjs';
 import { Accounts } from './providers/accounts.mjs';
 import { setClaudeProjectDirs } from './providers/links.mjs';
+import { findClaudeFolders } from './providers/claude-folders.mjs';
 import { Suggestions, textKey } from './providers/suggest.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
@@ -87,32 +88,40 @@ if (process.env.CR_PORT) config.port = Number(process.env.CR_PORT); // test inst
 
 // ---------- Claude accounts ----------
 // A Mac can run Claude Code under more than one account, each with its own folder (CLAUDE_CONFIG_DIR):
-// say Personal and Work. Each account is its own app in Omni, with its own tab, chats, sign-in and usage.
-// Set them in config.json:
+// say Personal and Work. With "Separate Claude accounts" on (Omni Connect › Settings › AI tools), each account
+// is its own app in Omni, with its own tab, chats, sign-in and usage. config.json keeps the setting:
+//   "claudeAccountsOn": true,
 //   "claudeAccounts": [
 //     { "name": "Claude Personal", "short": "Personal", "dir": "~/…/Personal/cli-data", "appDir": "~/…/Personal/desktop-data" },
 //     { "id": "claude-work", "name": "Claude Work", "short": "Work", "dir": "~/…/Work/cli-data", "appDir": "~/…/Work/desktop-data" } ]
 // `dir` is the account's Claude Code folder, written exactly as its CLAUDE_CONFIG_DIR (Claude Code keys its
 // sign-in to that exact path). `appDir` is the Claude desktop app's data folder for that account, if it has one.
 // The first account is "claude" and keeps plain chat ids; the others are "claude-…" and their chat ids
-// start with "<id>:". With no list, there is one account: CLAUDE_CONFIG_DIR, else ~/.claude.
+// start with "<id>:". Without claudeAccountsOn (older configs), a non-empty list counts as on.
+// Off, there is one Claude account in ~/.claude, run with this server's own environment, as Omni always has.
+const DEFAULT_CLAUDE_DIR = path.join(HOME, '.claude');
 const expandHome = (p) => (typeof p === 'string' && p.startsWith('~/') ? path.join(HOME, p.slice(2)) : p);
+const listedAccounts = Array.isArray(config.claudeAccounts) ? config.claudeAccounts.filter((a) => a && a.dir) : [];
+const ACCOUNTS_ON = listedAccounts.length > 0 && (typeof config.claudeAccountsOn === 'boolean' ? config.claudeAccountsOn : true);
+/// An account's app id: "claude" for the first, "claude-<its id, short name or name>" for the others.
+function claudeAccountId(a, i, taken) {
+  let id = i === 0 ? 'claude' : String(a.id || a.short || a.name || '').toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '');
+  if (i > 0 && !id.startsWith('claude-')) id = 'claude-' + (id.replace(/^claude/, '') || i + 1);
+  if (taken.includes(id)) id += '-' + (i + 1);
+  return id;
+}
 const CLAUDE_ACCOUNTS = (() => {
-  const given = Array.isArray(config.claudeAccounts) ? config.claudeAccounts.filter((a) => a && a.dir) : [];
-  const list = given.length ? given : [{ name: 'Claude', dir: process.env.CLAUDE_CONFIG_DIR || null }];
   const out = [];
-  for (const [i, a] of list.entries()) {
-    let id = i === 0 ? 'claude' : String(a.id || a.short || a.name || '').toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '');
-    if (i > 0 && !id.startsWith('claude-')) id = 'claude-' + (id.replace(/^claude/, '') || i + 1);
-    if (out.some((x) => x.id === id)) id += '-' + (i + 1);
-    const custom = !!a.dir;
-    const dir = custom ? expandHome(String(a.dir)) : path.join(HOME, '.claude');
+  for (const [i, a] of (ACCOUNTS_ON ? listedAccounts : [{ name: 'Claude' }]).entries()) {
+    const id = claudeAccountId(a, i, out.map((x) => x.id));
+    const dir = a.dir ? expandHome(String(a.dir)) : DEFAULT_CLAUDE_DIR;
+    // ~/.claude is Claude Code's own default: it runs without CLAUDE_CONFIG_DIR, so it finds its usual sign-in.
+    const custom = path.resolve(dir) !== DEFAULT_CLAUDE_DIR;
     const appDir = a.appDir ? expandHome(String(a.appDir)) : (i === 0 ? path.join(HOME, 'Library/Application Support/Claude') : null);
     out.push({
       id, prefix: i === 0 ? '' : id + ':', name: String(a.name || (i === 0 ? 'Claude' : id)), short: a.short ? String(a.short) : null,
       dir, custom, ownApp: !!a.appDir, liveDir: path.join(dir, 'sessions'), projectsDir: path.join(dir, 'projects'),
       desktopDir: appDir ? path.join(appDir, 'claude-code-sessions') : null,
-      env: custom ? { CLAUDE_CONFIG_DIR: dir } : {},
     });
   }
   return out;
@@ -122,14 +131,17 @@ const isClaudeApp = (pid) => CLAUDE_BY_ID.has(pid);
 /// The account a Claude chat id belongs to ("claude-work:<uuid>" → Work; a plain uuid → the first account).
 function accountOf(id) {
   const i = String(id).indexOf(':');
-  return i < 0 ? CLAUDE_ACCOUNTS[0] : CLAUDE_BY_ID.get(String(id).slice(0, i)) || null;
+  if (i < 0) return CLAUDE_ACCOUNTS[0];
+  const a = CLAUDE_BY_ID.get(String(id).slice(0, i));
+  return a?.prefix ? a : null;
 }
 /// The id Claude Code itself uses for a chat (no account prefix).
 const rawId = (id) => { const i = String(id).indexOf(':'); return i < 0 ? String(id) : String(id).slice(i + 1); };
 /// Environment for a Claude Code run in this account: this Mac's own login for that account.
+/// With one account, Claude Code gets this server's environment as it is.
 function claudeEnv(acct) {
   const env = childEnv();
-  if (acct.custom) env.CLAUDE_CONFIG_DIR = acct.dir; else delete env.CLAUDE_CONFIG_DIR;
+  if (ACCOUNTS_ON) { if (acct.custom) env.CLAUDE_CONFIG_DIR = acct.dir; else delete env.CLAUDE_CONFIG_DIR; }
   return env;
 }
 /// Display name of any app (Claude accounts, Codex, Forge).
@@ -137,10 +149,11 @@ function appLabel(pid) {
   if (CLAUDE_BY_ID.has(pid)) return CLAUDE_BY_ID.get(pid).name;
   return pid === 'codex' ? 'Codex' : pid === 'forge' ? 'Forge' : 'Claude';
 }
-// Claude Code reads its folder from CLAUDE_CONFIG_DIR, so each account's chat list is read in a worker
-// thread with that account's environment.
+// Claude Code reads its folder from CLAUDE_CONFIG_DIR, so with separate accounts each one's chat list is read
+// in a worker thread with that account's environment. With one account it's read right here.
 const listWorkers = new Map();
 function listClaudeSessions(acct, opts) {
+  if (!ACCOUNTS_ON) return listSessions(opts).catch(() => []);
   let w = listWorkers.get(acct.id);
   if (!w) {
     const env = { ...process.env };
@@ -155,7 +168,50 @@ function listClaudeSessions(acct, opts) {
   const seq = ++w.seq;
   return withTimeout(new Promise((r) => { w.waiting.set(seq, r); w.worker.postMessage({ seq, opts }); }), 15000, []);
 }
-setClaudeProjectDirs(CLAUDE_ACCOUNTS.map((a) => ({ prefix: a.prefix, dir: a.projectsDir })));
+if (ACCOUNTS_ON) setClaudeProjectDirs(CLAUDE_ACCOUNTS.map((a) => ({ prefix: a.prefix, dir: a.projectsDir })));
+
+/// The setting as config.json has it (the server goes by it from its next start), with the Claude Code
+/// folders found on this Mac to pick from. Omni Connect shows it in Settings › AI tools.
+function claudeAccountsSetting() {
+  const list = Array.isArray(config.claudeAccounts) ? config.claudeAccounts.filter((a) => a && a.dir) : [];
+  return {
+    on: typeof config.claudeAccountsOn === 'boolean' ? config.claudeAccountsOn : list.length > 0,
+    accounts: list.map((a) => ({ name: String(a.name || ''), short: a.short ? String(a.short) : null, dir: expandHome(String(a.dir)), appDir: a.appDir ? expandHome(String(a.appDir)) : null })),
+    found: findClaudeFolders(HOME),
+  };
+}
+/// Checks and saves { on, accounts: [{ name, short, dir, appDir }] } from Omni Connect.
+function saveClaudeAccounts(b) {
+  const bad = (error) => { throw new HttpError(400, { error }); };
+  if (typeof b?.on !== 'boolean') bad('Say whether separate Claude accounts are on.');
+  if (!Array.isArray(b.accounts) || b.accounts.length > 8) bad('Send a list of up to 8 accounts.');
+  const isDir = (d) => { try { return fs.statSync(d).isDirectory(); } catch { return false; } };
+  const same = (x, y) => path.resolve(expandHome(String(x))) === path.resolve(expandHome(String(y)));
+  const old = Array.isArray(config.claudeAccounts) ? config.claudeAccounts.filter((a) => a && a.dir) : [];
+  const list = [], ids = [];
+  for (const [i, a] of b.accounts.entries()) {
+    if (!a || typeof a !== 'object') bad(`Account ${i + 1} isn't readable.`);
+    const text = (k) => (a[k] == null ? '' : typeof a[k] === 'string' ? a[k].trim() : bad(`Account ${i + 1}: ${k} should be text.`));
+    const name = text('name'), short = text('short'), dir = expandHome(text('dir')), appDir = expandHome(text('appDir'));
+    if (!name || name.length > 60) bad(`Give account ${i + 1} a name of up to 60 characters.`);
+    if (short.length > 24) bad(`${name}: keep the short label to 24 characters.`);
+    if (!path.isAbsolute(dir)) bad(`${name}: choose its Claude Code folder.`);
+    if (appDir && !path.isAbsolute(appDir)) bad(`${name}: the Claude app folder needs a full path.`);
+    if (b.on && !isDir(dir)) bad(`${name}: there's no folder at ${dir}.`);
+    if (b.on && appDir && !isDir(appDir)) bad(`${name}: there's no folder at ${appDir}.`);
+    if (list.some((x) => same(x.dir, dir))) bad(`Two accounts use ${dir}.`);
+    // An account keeps its id when it's renamed, since its chats' ids start with it.
+    const kept = old.find((o) => same(o.dir, dir))?.id || (ACCOUNTS_ON ? CLAUDE_ACCOUNTS.find((r) => r.prefix && same(r.dir, dir))?.id : null);
+    const id = claudeAccountId({ id: kept, name, short }, i, ids);
+    ids.push(id);
+    list.push({ ...(kept || i > 0 ? { id: kept || id } : {}), name, ...(short ? { short } : {}), dir, ...(appDir ? { appDir } : {}) });
+  }
+  if (b.on && !list.length) bad('Add an account, or turn separate accounts off.');
+  config.claudeAccountsOn = b.on;
+  config.claudeAccounts = list;
+  saveJSON(CONFIG_FILE, config);
+  console.log(`Claude accounts: ${b.on ? `on, ${list.length}` : 'off'} from the next start`);
+}
 const remoteState = loadJSON(STATE_FILE, { sessions: {} });
 const saveState = () => saveJSON(STATE_FILE, remoteState);
 // The HTTPS address the phone reaches this server at through `tailscale serve` (iPhone installs need HTTPS).
@@ -185,12 +241,12 @@ function rememberMode(id, mode) {
 }
 // App Store Connect API key IDs look like push keys but can't push; listed here so they're never adopted.
 const ascKeyId = config.ascKeyId || null;
-const usage = new Usage({ claudeBin: () => cliBin(), claudeAccounts: CLAUDE_ACCOUNTS.map((a) => ({ id: a.id, custom: a.custom, dir: a.dir })) });
+const usage = new Usage({ claudeBin: () => cliBin(), claudeAccounts: ACCOUNTS_ON ? CLAUDE_ACCOUNTS.map((a) => ({ id: a.id, custom: a.custom, dir: a.dir })) : null });
 const push = new Push({ dataDir: DATA_DIR, skipKeyIds: [ascKeyId], teamId: config.push?.teamId, topic: config.push?.topic });
 // Omni Connect answers the hook first; the personal server is the fallback.
 // Claude Code's guess at your next message, gray in the message box.
 const suggestions = new Suggestions({ enabled: config.suggestions !== false });
-const permHook = new PermissionHook({ port: config.port, rank: EDITION === 'connect' ? 1 : 2, settingsFiles: CLAUDE_ACCOUNTS.map((a) => path.join(a.dir, 'settings.json')) });
+const permHook = new PermissionHook({ port: config.port, rank: EDITION === 'connect' ? 1 : 2, settingsFiles: ACCOUNTS_ON ? CLAUDE_ACCOUNTS.map((a) => path.join(a.dir, 'settings.json')) : null });
 permHook.start();
 
 // Child processes must use this Mac's own Claude Code login, not the desktop app's private proxy.
@@ -580,7 +636,7 @@ const PROVIDER_LIST = Object.values(PROVIDERS).filter(Boolean);
 /** 'codex:<id>' -> { p: provider, raw: '<id>' }; null for Claude chats (no prefix, or a Claude account's). */
 function route(id) {
   const i = id.indexOf(':');
-  if (i < 0 || isClaudeApp(id.slice(0, i))) return null;
+  if (i < 0 || accountOf(id)) return null;
   const p = PROVIDERS[id.slice(0, i)];
   return p ? { p, raw: id.slice(i + 1) } : undefined;
 }
@@ -1145,6 +1201,9 @@ code{word-break:break-all;font-size:12px;color:#a29f94;display:block;max-width:3
       });
     }
     if (p === '/api/admin/password' && req.method === 'POST') { const r = accounts.setPassword((await body(req)).password); return send(res, r.ok ? 200 : 400, r); }
+    // Separate Claude accounts (Settings › AI tools in Omni Connect). Saved now, used from the next start.
+    if (p === '/api/admin/claude-accounts' && req.method === 'GET') return send(res, 200, claudeAccountsSetting());
+    if (p === '/api/admin/claude-accounts' && req.method === 'POST') { saveClaudeAccounts(await body(req, 64 * 1024)); return send(res, 200, claudeAccountsSetting()); }
     if (p === '/api/admin/name' && req.method === 'POST') { config.displayName = String((await body(req)).name || '').slice(0, 60) || undefined; saveJSON(CONFIG_FILE, config); return send(res, 200, { name: macName() }); }
     if (p === '/api/admin/pair-code' && req.method === 'POST') {
       const { code, expiresAt } = accounts.newCode();
@@ -1416,7 +1475,7 @@ code{word-break:break-all;font-size:12px;color:#a29f94;display:block;max-width:3
     return send(res, 404, { error: 'not found' });
   }
 
-  m = p.match(/^\/api\/sessions\/((?:claude-[\w-]+(?::|%3A))?[0-9a-f-]{36})(?:\/(\w+))?$/i);
+  m = p.match(/^\/api\/sessions\/((?:claude-[\w-]+(?::|%3[Aa]))?[0-9a-f-]{36})(?:\/(\w+))?$/);
   if (m && accountOf(decodeURIComponent(m[1]))) {
     const id = decodeURIComponent(m[1]), action = m[2];
     const list = await sessionIndex();

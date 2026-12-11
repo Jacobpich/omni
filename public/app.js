@@ -550,7 +550,13 @@ function connectGlobal() {
   es.addEventListener('sessions', () => { clearTimeout(t); t = setTimeout(() => loadSessions(true), 400); });
   hookApprovalEvents(es);
   es.onerror = () => { $('#hostName').textContent = 'Reconnecting…'; };
-  es.onopen = () => { api('/api/info').then((d) => { $('#hostName').textContent = d.host.replace(/\.local$/, ''); }).catch(() => {}); };
+  let opened = false;
+  es.onopen = () => {
+    api('/api/info').then((d) => { $('#hostName').textContent = d.host.replace(/\.local$/, ''); }).catch(() => {});
+    // Back after a drop: the Mac's server may have restarted with other apps (say a Claude account turned on).
+    if (opened) loadProviders().then(() => { renderList(); if (S.current) { renderModeOptions(); renderChatHeader(); } });
+    opened = true;
+  };
 }
 function hookApprovalEvents(es) {
   es.addEventListener('approval', (e) => {

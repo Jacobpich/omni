@@ -5,7 +5,7 @@
 //
 // Files: ~/.claude/omni-hook/permission.sh (the hook) and ~/.claude/omni-hook/<rank>-<port>.secret (one per
 // Omni server, so the hook can prove it's local). The hook entry lives in each Claude account's settings.json
-// (~/.claude/settings.json, or <CLAUDE_CONFIG_DIR>/settings.json for each account in config.claudeAccounts).
+// (~/.claude/settings.json, or with separate Claude accounts on, <CLAUDE_CONFIG_DIR>/settings.json for each one).
 import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
