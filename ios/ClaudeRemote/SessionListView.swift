@@ -12,6 +12,8 @@ struct SessionListView: View {
     @State private var addingAssistant = false
     @State private var renaming: ChatSummary?
     @State private var newTitle = ""
+    /// The app bar's height, so the search button beside it is a circle just as tall.
+    @State private var barHeight: CGFloat = 60
 
     private var filtered: [ChatSummary] {
         let q = search.lowercased()
@@ -524,7 +526,7 @@ struct SessionListView: View {
     }
 
     /// Liquid Glass bottom bar, floating over the list (chats scroll behind it): the app picker in one glass
-    /// capsule and a search button beside it. Search opens into a field in the same spot.
+    /// capsule and a round search button as tall as it beside it. Search opens into a field in the same spot.
     private var bottomBar: some View {
         GlassGroup {
             HStack(spacing: 8) {
@@ -559,17 +561,18 @@ struct SessionListView: View {
                     .accessibilityLabel("Close search")
                 } else {
                     AppTabBar(selection: Binding(get: { app.appFilter }, set: { app.appFilter = $0 }), badge: badge, usage: app.usage, ids: app.appIds)
-                        .padding(2)
+                        .padding(3)
                         .glassCapsule()
+                        .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { barHeight = $0 }
                         .transition(.opacity)
                     Button {
                         withAnimation(.snappy(duration: 0.28)) { searchOpen = true }
                         DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { searching = true }
                     } label: {
                         Image(systemName: search.isEmpty ? "magnifyingglass" : "line.3.horizontal.decrease")
-                            .font(.system(size: 16, weight: .semibold))
+                            .font(.system(size: 18, weight: .semibold))
                             .foregroundStyle(search.isEmpty ? Color.primary : Color.accentColor)
-                            .frame(width: 46, height: 46)
+                            .frame(width: barHeight, height: barHeight)
                             .contentShape(Circle())
                     }
                     .buttonStyle(.plain)
