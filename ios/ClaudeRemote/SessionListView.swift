@@ -710,7 +710,9 @@ struct SessionRow: View {
                             .foregroundStyle(unread ? Color.primary : Color.secondary)
                     }
                 }
-                if let (text, color) = detail {
+                if s.live?.compacting == true, case .working = state {
+                    CompactingLabel()
+                } else if let (text, color) = detail {
                     Text(text)
                         .font(.subheadline)
                         .foregroundStyle(color)

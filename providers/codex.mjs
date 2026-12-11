@@ -349,7 +349,7 @@ export class CodexProvider {
   summary(t, locks = this.locks.map) {
     const r = this.runners.get(t.id);
     let live = null;
-    if (r && !r.closed) live = { owner: 'remote', status: r.pending.size ? 'needs_you' : r.state };
+    if (r && !r.closed) live = { owner: 'remote', status: r.pending.size ? 'needs_you' : r.state, ...(r.compacting ? { compacting: true } : {}) };
     else if (locks.has(t.id)) {
       const h = locks.get(t.id);
       let recent = false;
@@ -530,7 +530,7 @@ export class CodexProvider {
   hello(tid) {
     const r = this.runners.get(tid);
     if (!r || r.closed) return [];
-    const out = [['state', { id: this.prefix + tid, state: r.pending.size ? 'needs_you' : r.state, model: r.model, permissionMode: r.mode }]];
+    const out = [['state', { id: this.prefix + tid, state: r.pending.size ? 'needs_you' : r.state, model: r.model, permissionMode: r.mode, ...(r.compacting ? { compacting: true } : {}) }]];
     if (r.partial) out.push(['partial', { id: this.prefix + tid, text: r.partial }]);
     return out;
   }
@@ -545,7 +545,7 @@ export class CodexProvider {
     const r = this.runners.get(tid);
     return {
       session: this.summary(t, await this.lockMap()), items: offset ? all.slice(offset) : all, total: all.length, offset,
-      runner: r && !r.closed ? { state: r.pending.size ? 'needs_you' : r.state, model: r.model, permissionMode: r.mode, partial: r.partial } : null,
+      runner: r && !r.closed ? { state: r.pending.size ? 'needs_you' : r.state, model: r.model, permissionMode: r.mode, partial: r.partial, ...(r.compacting ? { compacting: true } : {}) } : null,
       agents: c.agents || [], activity: null,
     };
   }
@@ -748,9 +748,18 @@ class CodexRunner {
   setState(s) {
     if (this.state === s) return;
     this.state = s;
-    this.ctx.emit('state', { id: this.key, state: this.pending.size ? 'needs_you' : s, model: this.model, permissionMode: this.mode }, this.key);
+    this.emitState();
+  }
+  emitState() {
+    this.ctx.emit('state', { id: this.key, state: this.pending.size ? 'needs_you' : this.state, model: this.model, permissionMode: this.mode, ...(this.compacting ? { compacting: true } : {}) }, this.key);
     this.pv.listAt = 0;
     this.ctx.invalidate();
+  }
+  /// Compacting the conversation (a contextCompaction item between item/started and item/completed).
+  setCompacting(on) {
+    if (!!this.compacting === on) return;
+    this.compacting = on;
+    this.emitState();
   }
 
   async send(text, imagePaths = [], clientId) {
@@ -759,6 +768,13 @@ class CodexRunner {
     for (const p of imagePaths) input.push({ type: 'localImage', path: p });
     if (!input.length) return;
     this.lastActive = Date.now();
+    // "/compact", as in the Codex app: compact the conversation instead of sending it the text.
+    if (text?.trim() === '/compact' && !imagePaths.length) {
+      await this.rpc.call('thread/compact/start', { threadId: this.threadId });
+      this.setState('running');
+      this.pv.scheduleRefresh(this.threadId, 100);
+      return;
+    }
     if (this.turnId && this.state === 'running') {
       try { await this.rpc.call('turn/steer', { threadId: this.threadId, input, expectedTurnId: this.turnId }); return; } catch {}
     }
@@ -783,6 +799,7 @@ class CodexRunner {
         break;
       case 'turn/completed': {
         this.turnId = null;
+        this.compacting = false;
         this.clearPartial();
         const t = p.turn || {};
         for (const [rid, turn] of this.requestTurn) if (turn === t.id) this.finishRequest(rid);
@@ -802,10 +819,14 @@ class CodexRunner {
       case 'item/started':
       case 'item/completed':
         if (p.item?.id) this.items.set(p.item.id, p.item);
+        if (p.item?.type === 'contextCompaction') this.setCompacting(method === 'item/started');
         if (method === 'item/completed' && p.item?.type === 'agentMessage') this.clearPartialSoon();
         this.pv.scheduleRefresh(this.threadId);
         break;
       case 'item/fileChange/patchUpdated':
+        break;
+      case 'thread/compacted':   // the older notice of a finished compaction
+        this.setCompacting(false);
         break;
       case 'serverRequest/resolved':
         this.finishRequest(p.requestId);
@@ -974,9 +995,14 @@ export function normalizeTurn(turn, chatId = null) {
       case 'subAgentActivity':
         if (it.kind === 'started' && it.agentThreadId) items.push({ kind: 'agent', uuid, id: it.agentThreadId, name: 'Agent', summary: it.agentPath || 'Agent' });
         break;
-      case 'contextCompaction':
-        items.push({ kind: 'system', uuid, text: 'Conversation compacted' });
+      case 'contextCompaction': {
+        // A divider; Codex keeps no summary in the thread. Its time: when it finished (the item says, in
+        // Codex 0.177), else the turn's start if it opened the turn, else the turn's end.
+        const sec = turn.items[0] === it ? turn.startedAt : turn.completedAt;
+        const at = it.completedAtMs || it.startedAtMs || (sec ? sec * 1000 : null);
+        items.push({ kind: 'system', uuid, text: 'Conversation compacted', compact: { at, trigger: null, tokens: null, summary: null } });
         break;
+      }
       case 'enteredReviewMode':
         items.push({ kind: 'system', uuid, text: 'Review started' });
         break;
