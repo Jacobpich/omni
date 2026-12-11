@@ -1431,6 +1431,8 @@ function connectTerm() {
       T.live = true; T.retry = 0;
       T.term.reset();
       termHeader(m);
+      // A size that changed while the connection was opening never reached the Mac.
+      termSend({ type: 'resize', cols: T.term.cols, rows: T.term.rows });
     } else if (m.type === 'status') termHeader(m);
     else if (m.type === 'exit') termEnded(m.code ? `The shell ended (exit ${m.code}).` : 'The shell ended.');
     else if (m.type === 'closed') termEnded({
