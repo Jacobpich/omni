@@ -42,6 +42,7 @@ struct LiveState: Codable, Hashable {
     var pid: Int?
     var detail: String?    // Claude: what it's waiting for ("dialog open", "input needed"…)
     var since: Double?     // when the status last changed (ms)
+    var background: BackgroundWork?   // status "background": the main agent is done, these still run
 }
 
 struct ChatSummary: Codable, Identifiable, Hashable {
@@ -71,7 +72,7 @@ struct ChatSummary: Codable, Identifiable, Hashable {
     var shortPath: String { (cwd ?? "").replacingOccurrences(of: #"^/Users/[^/]+"#, with: "~", options: .regularExpression) }
     /// Never in the future: the Mac's clock can be a moment ahead of the phone's ("in 0s").
     var lastDate: Date? { lastActivity.map { min(Date(), Date(timeIntervalSince1970: $0 / 1000)) } }
-    var isWorking: Bool { ["running", "starting"].contains(live?.status ?? "") }
+    var isWorking: Bool { ["running", "starting", "background"].contains(live?.status ?? "") }
     var isWaiting: Bool { live?.status == "needs_you" }
     /// When the chat last finished something worth reading (ms).
     var finishedAt: Double { max(turnEndAt ?? 0, lastActivity ?? 0) }
@@ -141,6 +142,7 @@ struct RunnerInfo: Codable, Hashable {
     var permissionMode: String?
     var model: String?
     var partial: String?
+    var background: BackgroundWork?
 }
 
 struct TranscriptResponse: Codable {
@@ -150,6 +152,7 @@ struct TranscriptResponse: Codable {
     var offset: Int?
     var runner: RunnerInfo?
     var waiting: [WaitingMessage]?
+    var agents: [SubAgent]?
 }
 
 /// A message sent while the chat was working on the Mac; the Mac sends it when that turn ends.
@@ -174,6 +177,7 @@ struct StateEvent: Codable {
     var state: String
     var model: String?
     var permissionMode: String?
+    var background: BackgroundWork?
 }
 
 struct PartialEvent: Codable { var id: String; var text: String }
@@ -346,6 +350,7 @@ func statusLabel(_ live: LiveState?) -> String {
     case "running": "Working"
     case "needs_you": "Needs you"
     case "starting": "Starting"
+    case "background": (live?.background ?? BackgroundWork()).label
     case nil: ""
     default: "Active"
     }

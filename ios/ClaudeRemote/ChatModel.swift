@@ -47,6 +47,15 @@ final class ChatModel {
     var suggestion: String?
     /// Messages sent while the chat was working on the Mac; they go out when it's done (kept on the Mac).
     var waiting: [WaitingMessage] = []
+    /// The chat's sub-agents by their row's id, and what it waits on once the main agent is done.
+    var agents: [String: SubAgent] = [:]
+    var background: BackgroundWork?
+    /// "Waiting on 3 agents" while only background work runs (in this phone's run, or on the Mac): not thinking.
+    var waitingOn: String? {
+        if runnerState == "background" { return (background ?? BackgroundWork()).label }
+        if runnerState == nil, live?.status == "background" { return (live?.background ?? BackgroundWork()).label }
+        return nil
+    }
 
     private var streamTask: Task<Void, Never>?
     private var reloadTask: Task<Void, Never>?
@@ -88,12 +97,14 @@ final class ChatModel {
             offset = r.offset ?? 0
             setItems(r.items)
             waiting = r.waiting ?? []
+            agents = Dictionary((r.agents ?? []).map { ($0.id, $0) }, uniquingKeysWith: { $1 })
             if let run = r.runner {
                 runnerState = run.state
                 shared = run.shared == true
                 permissionMode = run.permissionMode
                 model = run.model
                 partial = run.partial ?? ""
+                background = run.background
             } else {
                 runnerState = nil
             }
@@ -249,6 +260,7 @@ final class ChatModel {
             if d.state == "closed" { shared = false }
             if let m = d.model { model = m }
             if let p = d.permissionMode { permissionMode = p }
+            background = d.background
             if d.state == "closed" { Task { await app.refresh(); summary = app.session(id) } }
         case "result":
             guard let d = try? dec.decode(ResultEvent.self, from: data), d.id == id else { return }
@@ -266,6 +278,9 @@ final class ChatModel {
             guard let d = try? dec.decode(PartialEvent.self, from: data), d.id == id, !working else { return }
             let t = d.text.trimmingCharacters(in: .whitespacesAndNewlines)
             if !t.isEmpty { suggestion = t }
+        case "agents":
+            guard let d = try? dec.decode(AgentsEvent.self, from: data), d.id == id else { return }
+            agents = Dictionary(d.agents.map { ($0.id, $0) }, uniquingKeysWith: { $1 })
         case "approval":
             if let a = try? dec.decode(Approval.self, from: data) { app.addApproval(a) }
         case "approval_done":

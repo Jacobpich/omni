@@ -66,6 +66,8 @@ private struct ChatContent: View {
                             ToolGroupRow(label: item.text ?? "",
                                          steps: (item.summary ?? "").split(separator: "\n").compactMap { chat.toolItems[String($0)] },
                                          results: chat.toolResults)
+                        } else if item.kind == "agent" {
+                            SubagentRow(item: item, agent: item.toolId.flatMap { chat.agents[$0] }, chatId: chat.id)
                         } else {
                             MessageRow(item: item, result: item.toolId.flatMap { chat.toolResults[$0] },
                                        photos: item.kind == "user" ? chat.sentImages[(item.text ?? "").trimmingCharacters(in: .whitespacesAndNewlines)] ?? [] : [])
@@ -91,6 +93,8 @@ private struct ChatContent: View {
                                 .animation(.easeInOut(duration: 0.2), value: chat.activity)
                         }
                         .padding(.top, 2)
+                    } else if let w = chat.waitingOn {
+                        BackgroundStatusRow(text: w)
                     }
                     ForEach(chat.waiting) { w in
                         WaitingRow(message: w, appTitle: chat.appTitle) {
@@ -302,7 +306,7 @@ private struct ChatContent: View {
     private var subtitle: String {
         var bits: [String] = []
         if chat.appId != "claude" || AppCatalog.severalClaudes { bits.append(chat.appTitle) }
-        if let st = chat.runnerState { bits.append(st == "needs_you" ? "Needs you" : st == "idle" ? "Ready" : "Working") }
+        if let st = chat.runnerState { bits.append(st == "needs_you" ? "Needs you" : st == "idle" ? "Ready" : chat.waitingOn ?? "Working") }
         else if let live = chat.live {
             let o = ownerLabel(live.owner)
             bits.append(o.isEmpty ? statusLabel(live) : "\(statusLabel(live)) in \(o)")

@@ -660,7 +660,7 @@ struct SessionRow: View {
             let onMac = s.live?.owner != "remote" && s.isWaiting
             return (onMac ? "\(why) \(whereText(s.live?.owner))" : why, .needsYou)
         case .working:
-            var t = "Running \(whereText(s.live?.owner))"
+            var t = s.live?.status == "background" ? (s.live?.background ?? BackgroundWork()).label : "Running \(whereText(s.live?.owner))"
             if let d = shortDuration(since: s.live?.since) { t += " · \(d)" }
             return (t, .working)
         case .active, .idle:

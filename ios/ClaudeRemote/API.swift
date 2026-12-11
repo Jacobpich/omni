@@ -106,9 +106,11 @@ final class API: @unchecked Sendable {
     }
 
     /// Server-sent events. Yields (event name, JSON data).
-    func events(session sessionId: String?) -> AsyncThrowingStream<(String, Data), Error> {
+    /// `agent`: also follow that sub-agent's own transcript (its events carry the stream id the Mac gave it).
+    func events(session sessionId: String?, agent: String? = nil) -> AsyncThrowingStream<(String, Data), Error> {
         var path = "/api/events"
         if let sessionId { path += "?session=\(sessionId)" }
+        if let agent, sessionId != nil { path += "&agent=\(agent)" }
         var req = request(path)
         req.setValue("text/event-stream", forHTTPHeaderField: "accept")
         let s = streamSession
