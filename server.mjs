@@ -750,6 +750,10 @@ function pulseAgents(id, w) {
   const first = w.agentsKey === undefined;
   w.agentsKey = key;
   emit('agents', { id, agents, activity }, id);
+  // The chat list shows only what still runs, so an agent's next step doesn't send every phone to fetch it again.
+  const listKey = JSON.stringify([agents.map((a) => a.state), activity]);
+  if (listKey === w.agentsListKey) return;
+  w.agentsListKey = listKey;
   if (!first) { indexCache.at = 0; scheduleSessionsEvent(); }
 }
 
@@ -1041,6 +1045,12 @@ class Runner {
     indexCache.at = 0;
     emit('sessions', {});
   }
+  /// The reply being written, to the phones: only when it changed (the same text again is no news).
+  sendPartial() {
+    if (this.partial === (this.sentPartial ?? '')) return;
+    this.sentPartial = this.partial;
+    emit('partial', { id: this.id, text: this.partial }, this.id);
+  }
   bgCounts() {
     let agents = 0, tasks = 0;
     for (const t of this.bg.values()) { if (/agent/.test(t.task_type || '') || t.subagent_type) agents++; else tasks++; }
@@ -1072,7 +1082,7 @@ class Runner {
             this.partial += ev.delta.text;
             if (!this.partialTimer) this.partialTimer = setTimeout(() => {
               this.partialTimer = null;
-              emit('partial', { id: this.id, text: this.partial }, this.id);
+              this.sendPartial();
             }, 120);
           } else if (ev?.type === 'message_start') {
             this.partial = '';
@@ -1081,12 +1091,15 @@ class Runner {
             this.noteMain(!['tool_use', 'pause_turn'].includes(ev.delta.stop_reason));
           }
         } else if (m.type === 'assistant') {
-          this.partial = '';
+          // A sub-agent's steps come through here too (parent_tool_use_id set), one for each tool it calls. They
+          // leave the main reply alone: clearing it for each one sent the phone an empty partial on every agent
+          // step, and the phone followed each to the bottom, so a chat waiting on its agents kept jumping.
           if (!m.parent_tool_use_id) {
+            this.partial = '';
             const texts = (m.message?.content || []).filter((c) => c.type === 'text' && c.text?.trim());
             if (texts.length) this.lastText = texts[texts.length - 1].text;
+            this.sendPartial();
           }
-          emit('partial', { id: this.id, text: '' }, this.id);
           this.setState('running');
         } else if (m.type === 'prompt_suggestion') {
           // Claude Code's own guess at your next message; it comes just after the turn's result.

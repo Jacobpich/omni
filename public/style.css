@@ -128,6 +128,15 @@ button:disabled { opacity: .5; }
 .typing { color: var(--muted); font-size: 13px; display: flex; gap: 8px; align-items: center; margin: 4px auto 14px; }
 .typing .dots span { display: inline-block; width: 6px; height: 6px; border-radius: 50%; background: var(--accent); margin-right: 3px; animation: bounce 1.2s infinite; }
 .typing .dots span:nth-child(2) { animation-delay: .15s; } .typing .dots span:nth-child(3) { animation-delay: .3s; }
+button.typing.bg-agents { width: 100%; background: none; border: none; padding: 0; font: inherit; font-size: 13px; color: var(--muted); cursor: pointer; text-align: left; }
+button.typing.bg-agents:hover { color: var(--text); }
+.typing .chev { color: var(--dim); }
+.agent-menu { position: fixed; z-index: 16; min-width: 240px; max-width: min(360px, calc(100vw - 16px)); background: var(--panel); border: 1px solid var(--line); border-radius: 12px; padding: 6px; display: grid; gap: 2px; box-shadow: 0 10px 30px rgba(0,0,0,.35); }
+.agent-menu .label { color: var(--muted); font-size: 12px; font-weight: 600; padding: 4px 8px 2px; }
+.agent-menu button { display: grid; gap: 1px; text-align: left; background: none; border: none; border-radius: 8px; padding: 6px 8px; color: var(--text); font-size: 14px; }
+.agent-menu button:hover:not([disabled]) { background: var(--panel2); }
+.agent-menu .aname { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.agent-menu .adetail { color: var(--muted); font-size: 12px; font-variant-numeric: tabular-nums; }
 @keyframes bounce { 30% { transform: translateY(-4px); opacity: .5; } }
 
 .approvals { padding: 0 12px; max-height: 55vh; overflow-y: auto; }
