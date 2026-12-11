@@ -547,13 +547,15 @@ struct SessionListView: View {
                     .frame(height: 42)
                     .glassCapsule()
                     .transition(.opacity.combined(with: .scale(scale: 0.95, anchor: .trailing)))
+                    // Glass goes on the button, not in its label: glass in the label takes the tap.
                     Button { closeSearch() } label: {
                         Image(systemName: "xmark").font(.system(size: 15, weight: .semibold))
                             .foregroundStyle(.primary)
                             .frame(width: 42, height: 42)
-                            .glassCircle()
+                            .contentShape(Circle())
                     }
                     .buttonStyle(.plain)
+                    .glassCircle()
                     .accessibilityLabel("Close search")
                 } else {
                     AppTabBar(selection: Binding(get: { app.appFilter }, set: { app.appFilter = $0 }), badge: badge, usage: app.usage, ids: app.appIds)
@@ -568,9 +570,10 @@ struct SessionListView: View {
                             .font(.system(size: 16, weight: .semibold))
                             .foregroundStyle(search.isEmpty ? Color.primary : Color.accentColor)
                             .frame(width: 46, height: 46)
-                            .glassCircle()
+                            .contentShape(Circle())
                     }
                     .buttonStyle(.plain)
+                    .glassCircle()
                     .accessibilityLabel("Search chats")
                 }
             }
