@@ -218,20 +218,22 @@ function saveClaudeAccounts(b) {
 }
 const remoteState = loadJSON(STATE_FILE, { sessions: {} });
 const saveState = () => saveJSON(STATE_FILE, remoteState);
-// The HTTPS address the phone reaches this server at through `tailscale serve` (iPhone installs need HTTPS).
-let publicURLCache;
-const publicURL = () => config.publicURL || publicURLCache || (publicURLCache = (() => {
-  // The Tailscale CLI often can't answer when this runs as a background service, so fall back to the
-  // address the working install page already uses.
-  const d = tailscaleDNS();
-  if (d) return `https://${d}/clauderemote`;
+// HTTPS addresses `tailscale serve` may forward to this server (iPhone installs need HTTPS). They're only
+// guesses: the app hub checks one really reaches it before handing out links. config.publicURL is used as is.
+let tsNameCache;
+const publicGuesses = () => {
+  const out = [];
+  // The Tailscale CLI often can't answer when this runs as a background service, so the name is kept once
+  // known, and the address the old install page used is tried too.
+  const d = tsNameCache || (tsNameCache = tailscaleDNS());
+  if (d) out.push(`https://${d}/clauderemote`);
   try {
     const m = fs.readFileSync(path.join(DATA_DIR, 'ota', 'manifest.plist'), 'utf8').match(/<string>(https:\/\/[^<]+?)\/ota\/[^<]*\.ipa<\/string>/);
-    if (m) return m[1];
+    if (m) out.push(m[1]);
   } catch {}
-  return null;
-})());
-const hub = new AppHub({ dataDir: DATA_DIR, publicBase: publicURL });
+  return out;
+};
+const hub = new AppHub({ dataDir: DATA_DIR, port: config.port, publicURL: () => config.publicURL, guesses: publicGuesses });
 // Forge's voice line (Aster), if this Mac runs one: its conversation (Assistants › Aster) and calls to her
 // both go through here. It listens on one address (the Tailscale one, 127.0.0.1 or FORGE_BIND_HOST);
 // `forgeVoiceHost` in config.json points elsewhere.
@@ -1485,6 +1487,12 @@ function macName() {
   if (computerName === null) { try { computerName = execFileSync('/usr/sbin/scutil', ['--get', 'ComputerName'], { timeout: 3000 }).toString().trim(); } catch { computerName = ''; } }
   return computerName || os.hostname().replace(/\.(local|lan)$/, '');
 }
+// The address this request reached the server at (the phone uses http://<tailscale ip>:<port>).
+function requestOrigin(req) {
+  const h = String(req.headers.host || '');
+  if (!/^(\[[0-9a-f:.]+\]|[\w.-]+)(:\d{1,5})?$/i.test(h)) return null;
+  return `${req.headers['x-forwarded-proto'] === 'https' ? 'https' : 'http'}://${h}`;
+}
 function cookieToken(req) {
   const m = String(req.headers.cookie || '').match(/(?:^|;\s*)cr_token=([\w-]+)/);
   return m ? m[1] : '';
@@ -1691,7 +1699,7 @@ code{word-break:break-all;font-size:12px;color:#a29f94;display:block;max-width:3
 
   if (p === '/api/apps' && req.method === 'GET') {
     if (url.searchParams.has('phone')) await hub.recheckPhone();
-    return send(res, 200, await hub.list({ fresh: url.searchParams.has('fresh'), chats: await sessionIndex(), deletedChats: hiddenChats() }));
+    return send(res, 200, await hub.list({ fresh: url.searchParams.has('fresh'), chats: await sessionIndex(), deletedChats: hiddenChats(), origin: requestOrigin(req) }));
   }
   const dm = p.match(/^\/api\/apps\/([\w.-]+)\/archive$/);
   if (dm && req.method === 'POST') {

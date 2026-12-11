@@ -6,6 +6,7 @@ import fs from 'node:fs';
 import fsp from 'node:fs/promises';
 import path from 'node:path';
 import os from 'node:os';
+import crypto from 'node:crypto';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { LinkFinder, appForLink } from './links.mjs';
@@ -14,14 +15,21 @@ const run = promisify(execFile);
 const HOME = os.homedir();
 
 export class AppHub {
-  constructor({ dataDir, publicBase }) {
+  /// `publicURL`: () => the server's HTTPS address when set by hand (used as is). `guesses`: () => addresses
+  /// Tailscale Serve may forward to the server, like 'https://host.ts.net/clauderemote' (checked before use).
+  constructor({ dataDir, publicURL = () => null, guesses = () => [], port = 0, served = (p) => tailscaleServed(p) }) {
     this.dir = path.join(dataDir, 'apps');
     this.cacheDir = path.join(this.dir, 'cache');
     this.publishDir = path.join(this.dir, 'published');   // drop .ipa files here to add them by hand
     fs.mkdirSync(this.cacheDir, { recursive: true });
     fs.mkdirSync(this.publishDir, { recursive: true });
     this.otaDir = path.join(dataDir, 'ota');
-    this.publicBase = publicBase;                          // () => 'https://host.ts.net/clauderemote'
+    this.publicURL = publicURL;
+    this.guesses = guesses;
+    this.port = port;
+    this.served = served;                                  // (port) => hub addresses Tailscale Serve forwards here
+    this.hubId = crypto.randomBytes(8).toString('hex');   // what /apps/hub.json answers, so a check knows it reached this server
+    this.https = null; this.httpsAt = 0; this.httpsCheck = null;
     this.metaFile = path.join(this.dir, 'meta.json');      // per-file facts, so ipas aren't unzipped every scan
     this.installsFile = path.join(this.dir, 'installs.json');
     this.meta = readJSON(this.metaFile, {});
@@ -221,9 +229,11 @@ export class AppHub {
   }
 
   /// `deletedChats`: chats deleted in Omni. An app whose install links all came from deleted chats is archived too.
-  async list({ fresh = false, chats = [], deletedChats = {} } = {}) {
-    const [apps, phone, links] = await Promise.all([this.scan(fresh), fresh ? (this.phoneAt = 0, this.phoneApps(true)) : this.phoneApps(), this.links.list(fresh)]);
-    const base = this.publicBase();
+  /// `origin`: the address the phone asked at (http://<tailscale ip>:<port>), for install pages when no HTTPS one works.
+  async list({ fresh = false, chats = [], deletedChats = {}, origin = null } = {}) {
+    const [apps, phone, links, base] = await Promise.all([this.scan(fresh), fresh ? (this.phoneAt = 0, this.phoneApps(true)) : this.phoneApps(), this.links.list(fresh), this.httpsBase(fresh)]);
+    // Without an HTTPS address iOS can't install, but the install page still opens (and says what to set up).
+    const pageBase = base || (origin && `${origin}/apps`);
     const byId = new Map(chats.map(c => [c.id, c]));
     // Every install link a chat posted, grouped by the app it installs (newest first).
     const posted = new Map();
@@ -273,8 +283,8 @@ export class AppHub {
         installable: a.installable, note: a.note || null, expires: a.expires || null,
         status, installed: have ? { build: have.build, version: have.version || null, at: have.at || null, source } : null,
         icon: a.icon ? `/apps/${a.bundleId}/icon.png` : null,
-        install: base ? `itms-services://?action=download-manifest&url=${base}/apps/${a.bundleId}/manifest.plist` : null,
-        page: base ? `${base}/apps/${a.bundleId}/` : null,
+        install: base ? installLink(base, a) : null,
+        page: pageBase ? `${pageBase}/${a.bundleId}/` : null,
         project, chats: related.slice(0, 3), olderBuilds: a.others,
       };
       if (why) archived.push({ ...item, archived: why }); else shown.push(item);
@@ -289,14 +299,16 @@ export class AppHub {
   // ---------- public files (no key: the iPhone installer can't send one; tailnet only) ----------
 
   async serve(req, res, p) {
-    const base = this.publicBase();
+    // Answered before anything else: checking an address fetches this through it.
+    if (p === '/apps/hub.json') { res.writeHead(200, { 'content-type': 'application/json', 'cache-control': 'no-store' }); res.end(JSON.stringify({ hub: this.hubId })); return true; }
+    let base = await this.httpsBase();
     if (p === '/apps' || p === '/apps/') return html(res, await this.indexPage(base));
     const m = p.match(/^\/apps\/([\w.-]+)\/([\w.-]*)$/);
     if (!m) return false;
     const a = await this.find(m[1]);
     if (!a) { res.writeHead(404); res.end('not found'); return true; }
     const name = m[2] || 'index.html';
-    if (name === 'index.html') return html(res, page(a, base, [a]));
+    if (name === 'index.html') return html(res, page(a, base, [a], this.port));
     if (name === 'icon.png') {
       if (!a.icon) { res.writeHead(404); res.end(); return true; }
       const buf = await fsp.readFile(a.icon);
@@ -305,6 +317,8 @@ export class AppHub {
     }
     if (name === 'manifest.plist') {
       console.log(`apps ${a.bundleId} manifest ${req.headers['user-agent'] || ''}`);
+      // The phone got here, so an address may have just started working: look again before giving up.
+      if (!base && !(base = await this.httpsBase(true))) { res.writeHead(404); res.end('no HTTPS address for installs'); return true; }
       res.writeHead(200, { 'content-type': 'text/xml', 'cache-control': 'no-store' });
       res.end(manifest(a, base)); return true;
     }
@@ -340,7 +354,36 @@ export class AppHub {
 
   async indexPage(base) {
     const apps = (await this.scan()).slice().sort((x, y) => y.mtime - x.mtime);
-    return page(null, base, apps);
+    return page(null, base, apps, this.port);
+  }
+
+  /// The HTTPS address of the hub (the '/apps' folder) that iOS can install from, or null. A guessed address is
+  /// only used once fetching /apps/hub.json through it reaches this server: Tailscale Serve answers 404 for
+  /// paths it doesn't forward, and every link built on such an address fails on the phone.
+  async httpsBase(fresh = false) {
+    const fixed = this.publicURL();
+    if (fixed) return `${fixed.replace(/\/+$/, '')}/apps`;
+    if (this.httpsCheck) return this.httpsCheck;
+    if (!fresh && this.httpsAt && Date.now() - this.httpsAt < (this.https ? 10 * 60_000 : 60_000)) return this.https;
+    this.httpsCheck = (async () => {
+      const tries = [...new Set([...this.guesses().map(g => `${g.replace(/\/+$/, '')}/apps`), ...await this.served(this.port).catch(() => [])])];
+      let found = null;
+      for (const b of tries) if (await this.reaches(b)) { found = b; break; }
+      if (found !== this.https || !this.httpsAt) {
+        console.log(found ? `apps: installs go through ${found}`
+          : `apps: no HTTPS address reaches this server${tries.length ? ` (tried ${tries.join(', ')})` : ''}; to install from the phone, run on this Mac: ${serveCommand(this.port)}`);
+      }
+      this.https = found; this.httpsAt = Date.now();
+      return found;
+    })().finally(() => { this.httpsCheck = null; });
+    return this.httpsCheck;
+  }
+
+  async reaches(base) {
+    try {
+      const r = await fetch(`${base}/hub.json`, { signal: AbortSignal.timeout(5000), redirect: 'error' });
+      return r.ok && (await r.json()).hub === this.hubId;
+    } catch { return false; }
   }
 }
 
@@ -516,9 +559,9 @@ function manifest(a, base) {
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0"><dict><key>items</key><array><dict>
 <key>assets</key><array>
-<dict><key>kind</key><string>software-package</string><key>url</key><string>${esc(`${base}/apps/${a.bundleId}/${safe(a.build)}.ipa`)}</string></dict>
-${a.icon ? `<dict><key>kind</key><string>display-image</string><key>url</key><string>${esc(`${base}/apps/${a.bundleId}/icon.png`)}</string></dict>
-<dict><key>kind</key><string>full-size-image</string><key>url</key><string>${esc(`${base}/apps/${a.bundleId}/icon.png`)}</string></dict>` : ''}
+<dict><key>kind</key><string>software-package</string><key>url</key><string>${esc(`${base}/${a.bundleId}/${safe(a.build)}.ipa`)}</string></dict>
+${a.icon ? `<dict><key>kind</key><string>display-image</string><key>url</key><string>${esc(`${base}/${a.bundleId}/icon.png`)}</string></dict>
+<dict><key>kind</key><string>full-size-image</string><key>url</key><string>${esc(`${base}/${a.bundleId}/icon.png`)}</string></dict>` : ''}
 </array>
 <key>metadata</key><dict>
 <key>bundle-identifier</key><string>${esc(a.bundleId)}</string>
@@ -529,21 +572,59 @@ ${a.icon ? `<dict><key>kind</key><string>display-image</string><key>url</key><st
 `;
 }
 
-function page(one, base, apps) {
+/// `base`: the hub's HTTPS address ('https://host.ts.net/clauderemote/apps').
+const installLink = (base, a) => `itms-services://?action=download-manifest&url=${base}/${a.bundleId}/manifest.plist`;
+
+/// Forwards only the hub's pages and builds: forwarding the whole server would make every tailnet request look like
+/// it came from this Mac (127.0.0.1), which the Mac-only pages trust.
+export const serveCommand = (port) => `tailscale serve --bg --set-path /clauderemote/apps http://127.0.0.1:${port}/apps`;
+
+/// Hub addresses Tailscale Serve forwards to the server on `port`: a handler for its root or its /apps folder.
+/// None when the CLI can't answer (it often can't from a background service); the guesses still get checked.
+export async function tailscaleServed(port) {
+  for (const bin of ['/usr/local/bin/tailscale', '/opt/homebrew/bin/tailscale', '/Applications/Tailscale.app/Contents/MacOS/Tailscale']) {
+    let status;
+    try { status = JSON.parse((await run(bin, ['serve', 'status', '--json'], { timeout: 5000 })).stdout || '{}'); } catch { continue; }
+    return servedBases(status, port);
+  }
+  return [];
+}
+
+export function servedBases(status, port) {
+  const out = [];
+  for (const [hostPort, web] of Object.entries(status?.Web || {})) {
+    const [host, p] = hostPort.split(':');
+    const origin = `https://${host}${p && p !== '443' ? `:${p}` : ''}`;
+    for (const [mount, h] of Object.entries(web?.Handlers || {})) {
+      let u; try { u = new URL(h?.Proxy); } catch { continue; }
+      if (u.protocol !== 'http:' || Number(u.port || 80) !== port || !/^(127\.0\.0\.1|localhost|\[::1\]|100\.\d+\.\d+\.\d+)$/.test(u.hostname)) continue;
+      const at = origin + mount.replace(/\/+$/, ''), to = u.pathname.replace(/\/+$/, '');
+      if (to === '') out.push(`${at}/apps`);
+      else if (to === '/apps') out.push(at);
+    }
+  }
+  return out;
+}
+
+/// `base`: the hub's HTTPS address, or null when there's none yet: the page then says how to set one up.
+function page(one, base, apps, port) {
   const title = one ? `Install ${one.name}` : 'Your apps';
+  // Without an HTTPS address this page is opened straight from the server, so its own paths work.
+  const file = (a, f) => `${base || '/apps'}/${a.bundleId}/${f}`;
   const row = (a) => {
-    const link = `itms-services://?action=download-manifest&url=${base}/apps/${a.bundleId}/manifest.plist`;
     const when = new Date(a.mtime).toLocaleString('en-US', { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' });
-    return `<div class="a">${a.icon ? `<img src="${esc(`${base}/apps/${a.bundleId}/icon.png`)}">` : '<div class="i"></div>'}
+    return `<div class="a">${a.icon ? `<img src="${esc(file(a, 'icon.png'))}">` : '<div class="i"></div>'}
 <div class="t"><b>${esc(a.name)}</b><span>${esc(a.version)} (${esc(a.build)}) · built ${esc(when)}${a.note ? ` · ${esc(a.note)}` : ''}</span></div>
-${a.installable ? `<a class="b" href="${esc(link)}">Install</a>` : ''}</div>`;
+${a.installable && base ? `<a class="b" href="${esc(installLink(base, a))}">Install</a>` : ''}</div>`;
   };
+  const setup = base ? '' : `<p class="n">Installing needs an HTTPS address for this Mac, and Tailscale Serve doesn't forward one to Omni yet. On the Mac, run:<code>${esc(serveCommand(port))}</code>Then pull down on the Apps page in Omni.</p>`;
   return `<!DOCTYPE html><meta name="viewport" content="width=device-width,initial-scale=1"><title>${esc(title)}</title>
 <style>body{font:16px -apple-system,system-ui;background:#000;color:#f2f2f7;margin:0;padding:24px 16px}h1{font-size:28px;margin:8px 4px 20px}
 .a{display:flex;align-items:center;gap:14px;padding:12px;border-radius:18px;background:#1c1c1e;margin-bottom:10px}
 img,.i{width:56px;height:56px;border-radius:13px;background:#333}.t{flex:1;min-width:0}.t b{display:block}.t span{color:#8e8e93;font-size:13px}
-.b{background:#0a84ff;color:#fff;text-decoration:none;font-weight:600;padding:8px 18px;border-radius:999px}</style>
-<h1>${esc(title)}</h1>${apps.map(row).join('')}<p style="color:#8e8e93;font-size:13px;margin:20px 4px">Open this page on your iPhone. Builds come from your Mac over Tailscale.</p>`;
+.b{background:#0a84ff;color:#fff;text-decoration:none;font-weight:600;padding:8px 18px;border-radius:999px}
+.n{background:#2c2c2e;border-radius:14px;padding:14px;margin:0 0 14px;font-size:14px;line-height:1.4}.n code{display:block;margin:8px 0;font:12px ui-monospace,Menlo,monospace;color:#ffd60a;word-break:break-all;user-select:all}</style>
+<h1>${esc(title)}</h1>${setup}${apps.map(row).join('')}<p style="color:#8e8e93;font-size:13px;margin:20px 4px">Open this page on your iPhone. Builds come from your Mac over Tailscale.</p>`;
 }
 
 function html(res, s) { res.writeHead(200, { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store' }); res.end(s); return true; }
