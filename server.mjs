@@ -1040,10 +1040,11 @@ class Runner {
           this.partial = '';
           this.lastResult = { isError: m.is_error, text: m.is_error ? (m.result || m.subtype) : null, cost: m.total_cost_usd };
           emit('result', { id: this.id, ...this.lastResult }, this.id);
-          if (!this.queue.length) this.setState('idle');
+          // A result while background agents still run isn't the end: Claude wakes again for their reports.
+          if (!this.queue.length) this.setState(this.bgCounts().agents ? 'running' : 'idle');
         } else if (m.type === 'system' && m.subtype === 'init') {
           this.model = m.model;
-          emit('state', { id: this.id, state: this.state, model: m.model, permissionMode: this.permissionMode }, this.id);
+          emit('state', { id: this.id, state: this.state, model: m.model, permissionMode: this.permissionMode, ...this.bgInfo() }, this.id);
         } else if (m.type === 'system' && ['background_tasks_changed', 'task_started', 'task_updated', 'task_notification'].includes(m.subtype)) {
           this.noteTask(m);
         } else if (m.type === 'system' && m.subtype === 'session_state_changed') {
@@ -1052,7 +1053,7 @@ class Runner {
           // Claude changed its own mode (an approved plan ends Plan mode): keep the phone's picker in step.
           this.permissionMode = m.permissionMode;
           rememberMode(this.id, m.permissionMode);
-          emit('state', { id: this.id, state: this.state, permissionMode: this.permissionMode }, this.id);
+          emit('state', { id: this.id, state: this.state, permissionMode: this.permissionMode, ...this.bgInfo() }, this.id);
           indexCache.at = 0; scheduleSessionsEvent();
         }
       }
