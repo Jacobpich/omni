@@ -178,7 +178,7 @@ test('the hook goes in for permissions and forms, and comes out cleanly', () => 
     const file = path.join(dir, 'settings.json');
     const theirs = { matcher: 'Bash', hooks: [{ type: 'command', command: '/usr/local/bin/their-hook' }] };
     fs.writeFileSync(file, JSON.stringify({ model: 'opus', hooks: { PermissionRequest: [theirs] } }));
-    const hook = new PermissionHook({ port: 1, rank: 9, settingsFiles: [file] });
+    const hook = new PermissionHook({ port: 1, rank: 9, settingsFiles: [file], home: dir });
     hook.apply(file, JSON.parse(fs.readFileSync(file, 'utf8')), true);
     let s = JSON.parse(fs.readFileSync(file, 'utf8'));
     assert.equal(s.hooks.PermissionRequest.length, 2);
@@ -195,4 +195,45 @@ test('the hook goes in for permissions and forms, and comes out cleanly', () => 
     assert.deepEqual(s, { model: 'opus', hooks: { PermissionRequest: [theirs] } });
     assert.equal(hook.installed(), false);
   } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('turning the hook off takes it out of every settings.json it was ever put in, listed account or not', () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'omni-hook-test-'));
+  try {
+    const write = (f, v) => { fs.mkdirSync(path.dirname(f), { recursive: true }); fs.writeFileSync(f, JSON.stringify(v)); };
+    const read = (f) => JSON.parse(fs.readFileSync(f, 'utf8'));
+    const theirs = { matcher: 'Bash', hooks: [{ type: 'command', command: '/usr/local/bin/their-hook' }] };
+    // Omni runs one account now (Personal); the hook went into Work when it was listed, and into ~/.claude before
+    // separate accounts were on. A third folder Omni never wrote to has no entry and must stay untouched.
+    const personal = path.join(home, '.claude-profiles', 'Personal', 'cli-data', 'settings.json');
+    const work = path.join(home, '.claude-profiles', 'Work', 'cli-data', 'settings.json');
+    const plain = path.join(home, '.claude', 'settings.json');
+    const other = path.join(home, '.claude-profiles', 'Other', 'cli-data', 'settings.json');
+    for (const f of [personal, work, other]) fs.mkdirSync(path.join(path.dirname(f), 'projects'), { recursive: true });
+    write(plain, { model: 'opus' });
+    write(other, { theme: 'dark' });
+    const before = new PermissionHook({ port: 1, rank: 9, settingsFiles: [plain], home });
+    before.setEnabled(true);
+    const old = new PermissionHook({ port: 1, rank: 9, settingsFiles: [personal, work], home });
+    old.setEnabled(true);
+    write(work, { ...read(work), hooks: { ...read(work).hooks, PermissionRequest: [theirs, ...read(work).hooks.PermissionRequest] } });
+    // An entry from an older Omni that kept no list, in a Claude folder found on the Mac.
+    const unlisted = path.join(home, '.claude-old', 'settings.json');
+    fs.mkdirSync(path.join(home, '.claude-old', 'projects'), { recursive: true });
+    write(unlisted, { hooks: { PermissionRequest: [{ matcher: '*', hooks: [{ type: 'command', command: path.join(home, '.claude/omni-hook/permission.sh') }] }] } });
+    fs.rmSync(path.join(path.dirname(other), 'settings.json.before-omni'), { force: true });
+    const otherText = fs.readFileSync(other, 'utf8');
+
+    const now = new PermissionHook({ port: 1, rank: 9, settingsFiles: [personal], home });
+    assert.equal(now.has(work), true);
+    assert.equal(now.installed(), true);
+    assert.equal(now.setEnabled(false), false);
+    assert.deepEqual(read(personal), {});
+    assert.deepEqual(read(work), { hooks: { PermissionRequest: [theirs] } });
+    assert.deepEqual(read(plain), { model: 'opus' });
+    assert.deepEqual(read(unlisted), {});
+    assert.equal(fs.readFileSync(other, 'utf8'), otherText);
+    assert.equal(fs.existsSync(other + '.before-omni'), false);
+    assert.equal(now.installed(), false);
+  } finally { fs.rmSync(home, { recursive: true, force: true }); }
 });
