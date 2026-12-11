@@ -27,7 +27,8 @@ final class VoiceCall {
     }
 
     struct Line: Identifiable, Equatable {
-        enum Speaker { case you, aster, note, tool }
+        /// A note is something that went wrong on the line; `job` is what a job she started on the call found.
+        enum Speaker { case you, aster, note, tool, job }
         let id = UUID()
         let speaker: Speaker
         var text: String
@@ -480,7 +481,7 @@ final class VoiceCall {
                 lines.append(Line(speaker: .tool, text: use.title, tool: use))
             }
         case .job(let job):
-            if job.state != .running, let summary = job.summary, !summary.isEmpty { note(summary) }
+            if job.state != .running, let summary = job.summary, !summary.isEmpty { lines.append(Line(speaker: .job, text: summary)) }
         }
         // A job's steps can come thick and fast: the oldest rows go first.
         if lines.count > 80 { lines.removeFirst(lines.count - 80) }

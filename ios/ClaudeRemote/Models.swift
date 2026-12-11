@@ -453,6 +453,13 @@ struct AssistantMessage: Codable, Hashable {
     var role: String
     var content: String
     var at: Double?
+    /// Aster's messages also say what they are, so they show as in Forge's own apps (AsterConversation.swift):
+    /// forge-voice's id, "text", "call" or "job", the call itself, and the steps she took for a text or job.
+    /// Older Macs leave them out, and `content` says it all.
+    var id: String?
+    var kind: String?
+    var call: AsterCall?
+    var tools: [VoiceToolUse]?
 }
 
 struct AssistantHistory: Codable { var messages: [AssistantMessage] }

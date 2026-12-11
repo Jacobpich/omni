@@ -255,32 +255,61 @@ export class Assistants {
 }
 
 /// One of Aster's messages as a chat line: texts as they are, a call as its transcript, a job as what it did.
+/// `content` is that line as text, which every Omni app shows. Next to it each message says what it is, so newer
+/// apps can show it as Forge's own apps do:
+///  - `id`: forge-voice's id for it; `kind`: "text", "call" or "job".
+///  - A call: `call` = { id, start, end, seconds, title, turns: [{ speaker: "you" | "aster", text }], tools }.
+///    `start` and `end` are ms since 1970; `end` and `seconds` are null while the call is going.
+///  - Her texts and jobs: `tools`, the steps she took for it, when she took any.
+///  Tool steps are { id, title, detail?, state: running | done | failed | needsYes, source: aster | job }.
 export function asterToMessage(m) {
   const role = m.from === 'owner' ? 'user' : 'assistant';
   const at = Date.parse(m.date) || undefined;
+  const id = m.id ? String(m.id) : undefined;
+  const tools = asterTools(m.tools);
   let content = String(m.text || '');
   if (m.kind === 'call' && m.call) {
-    // As Forge's own apps title it: "Call · 4 min", or "Call · now" while it's going.
-    const lines = (m.call.lines || []).map(l => `**${l.from === 'owner' ? 'You' : 'Aster'}:** ${l.text}`);
-    content = [`📞 **${callTitle(m)}**`, ...lines].join('\n');
-    return { role: 'assistant', content, at };
+    const call = asterCall(m, id, at, tools);
+    const lines = call.turns.map(t => `**${t.speaker === 'you' ? 'You' : 'Aster'}:** ${t.text}`);
+    content = [`📞 **${call.title}**`, ...lines].join('\n');
+    return { role: 'assistant', content, at, id, kind: 'call', call };
   }
   if (m.kind === 'job' && m.job) {
     const state = { running: 'working', done: 'done', failed: "didn't finish", stopped: 'stopped' }[m.job.state] || m.job.state;
     content = `⚙️ **Job** (${state}${m.job.needsOwner ? ', waiting for your yes' : ''}): ${m.job.task}` + (m.job.progress ? `\n${m.job.progress}` : '') + (content ? `\n${content}` : '');
-    return { role: 'assistant', content, at };
+    return { role: 'assistant', content, at, id, kind: 'job', ...(tools.length ? { tools } : {}) };
   }
-  return { role, content, at };
+  return { role, content, at, id, kind: 'text', ...(tools.length && role === 'assistant' ? { tools } : {}) };
 }
 
-function callTitle(m) {
-  const ended = Date.parse(m.call?.ended);
-  if (!ended) return 'Call · now';
-  const seconds = Math.max(0, (ended - (Date.parse(m.date) || ended)) / 1000);
+/// A call as Forge keeps it ({ ended, lines: [{ from, text }] } on a message dated when it started), as the phone shows it.
+function asterCall(m, id, start, tools) {
+  const end = Date.parse(m.call.ended) || null;
+  const seconds = end ? Math.max(0, (end - (start || end)) / 1000) : null;
+  const turns = (Array.isArray(m.call.lines) ? m.call.lines : [])
+    .map(l => ({ speaker: l?.from === 'owner' ? 'you' : 'aster', text: String(l?.text ?? '').trim() }))
+    .filter(t => t.text);
+  return { id: id ?? null, start: start ?? null, end, seconds, title: callTitle(seconds), turns, tools };
+}
+
+/// As Forge's own apps title a call: "Call · 4 min", or "Call · now" while it's going.
+function callTitle(seconds) {
+  if (seconds == null) return 'Call · now';
   if (seconds < 60) return `Call · ${Math.max(1, Math.round(seconds))} sec`;
   const minutes = Math.round(seconds / 60);
   if (minutes < 60) return `Call · ${minutes} min`;
   return `Call · ${Math.floor(minutes / 60)} hr` + (minutes % 60 ? ` ${minutes % 60} min` : '');
+}
+
+const TOOL_STATES = new Set(['running', 'done', 'failed', 'needsYes']);
+/// The steps she took, in the states the phone knows; a step a newer forge-voice describes otherwise is left out.
+function asterTools(list) {
+  if (!Array.isArray(list)) return [];
+  return list.map((t, i) => t && t.title && TOOL_STATES.has(t.state) ? {
+    id: String(t.id || `step-${i}`), title: String(t.title),
+    ...(t.detail ? { detail: String(t.detail) } : {}),
+    state: t.state, source: t.source === 'job' ? 'job' : 'aster',
+  } : null).filter(Boolean);
 }
 
 const trim = (u) => String(u || '').replace(/\/+$/, '');
