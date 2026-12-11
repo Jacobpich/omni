@@ -9,6 +9,7 @@ import path from 'node:path';
 import readline from 'node:readline';
 import { spawn, execFile } from 'node:child_process';
 import { Feed, clip, oneLine, genericToolSummary, saveUpload, HttpError, HOME, sleep } from './common.mjs';
+import { codexRequest, shellText } from './decisions.mjs';
 
 const CODEX_HOME = process.env.CODEX_HOME || path.join(HOME, '.codex');
 const FORGE_HOME = process.env.FORGE_HOME || path.join(HOME, '.forge');
@@ -27,13 +28,6 @@ export const FLAVORS = {
     missing: "Forge isn't installed on this Mac (no ~/.forge/bin/forge)." },
 };
 
-/** "/bin/zsh -lc 'ls -la'" -> "ls -la" (what the agent actually asked to run). */
-function shellText(command) {
-  let c = String(command || '').replace(/^\/bin\/(ba|z)?sh -lc /, '');
-  if (c.length > 1 && c[0] === "'" && c.endsWith("'")) c = c.slice(1, -1).replace(/'\\''/g, "'");
-  else if (c.length > 1 && c[0] === '"' && c.endsWith('"')) c = c.slice(1, -1).replace(/\\(["\\$`])/g, '$1');
-  return c;
-}
 const IDLE_CLOSE_MS = 2 * 60 * 1000;
 // The Codex app lists interactive chats only (the app, the IDE extension, `codex` in a terminal); `codex exec`
 // runs and other programs' app-server sessions stay out of its sidebar, so they stay out of ours too.
@@ -616,6 +610,7 @@ class CodexRunner {
     this.closed = false;
     this.ready = false;
     this.pending = new Map();  // rpc request id -> approval id
+    this.requestTurn = new Map();  // rpc request id -> its turn, so a finished turn clears what it left waiting
     this.partial = '';
     this.partialItem = null;
     this.turnId = null;
@@ -704,6 +699,7 @@ class CodexRunner {
         this.turnId = null;
         this.clearPartial();
         const t = p.turn || {};
+        for (const [rid, turn] of this.requestTurn) if (turn === t.id) this.finishRequest(rid);
         if (t.status === 'failed') this.ctx.emit('result', { id: this.key, isError: true, text: t.error?.message || 'The turn failed.' }, this.key);
         this.setState('idle');
         this.pv.scheduleRefresh(this.threadId, 50);
@@ -751,66 +747,26 @@ class CodexRunner {
 
   onRequest(id, method, p) {
     this.lastActive = Date.now();
-    const add = (payload, answer) => {
-      const aid = this.ctx.addApproval({ sessionId: this.key, provider: this.pv.id, ...payload }, async (b) => {
-        if (!this.pending.has(id)) return;
-        this.rpc.respond(id, answer(b));
-        this.finishRequest(id);
-        if (b.decision === 'deny' && b.message) this.send(b.message).catch(() => {});
-      });
-      this.pending.set(id, aid);
-      this.ctx.emit('state', { id: this.key, state: 'needs_you' }, this.key);
-      this.pv.listAt = 0; this.ctx.invalidate();
-    };
-    const decide = (b) => ({ decision: b.decision === 'deny' ? 'decline' : b.decision === 'always' ? 'acceptForSession' : 'accept' });
-    switch (method) {
-      case 'item/commandExecution/requestApproval': {
-        const cmd = shellText(p.command);
-        const lines = [`$ ${cmd}`];
-        if (p.cwd) lines.push(`in ${p.cwd}`);
-        if (p.reason) lines.push(p.reason);
-        return add({ tool: 'Bash', title: p.networkApprovalContext ? `${this.pv.name} wants network access` : `${this.pv.name} wants to run a command`, summary: clip(lines.join('\n\n'), 4000), canAlways: true, input: { command: cmd } }, decide);
-      }
-      case 'item/fileChange/requestApproval': {
-        const item = this.items.get(p.itemId);
-        const changes = (item?.changes || []).map((c) => `${c.kind?.type || 'update'} ${c.path}\n${c.diff || ''}`).join('\n\n');
-        return add({ tool: 'Edit', title: `${this.pv.name} wants to change files`, summary: clip([changes, p.reason, p.grantRoot ? `Write access to ${p.grantRoot}` : ''].filter(Boolean).join('\n\n') || 'File changes', 4000), canAlways: true, input: {} }, decide);
-      }
-      case 'item/tool/requestUserInput': {
-        const qs = p.questions || [];
-        const questions = qs.map((q) => ({ question: q.question, header: q.header, multiSelect: false, options: (q.options || []).map((o) => ({ label: o.label, description: o.description || '' })) }));
-        return add({ tool: 'AskUserQuestion', title: `${this.pv.name} has a question`, input: { questions } }, (b) => {
-          const answers = {};
-          if (b.decision !== 'deny') qs.forEach((q, i) => {
-            const a = String(b.answers?.[questions[i].question] ?? '').trim();
-            if (a && a !== '[No preference]') answers[q.id] = { answers: [a] };
-          });
-          return { answers };
-        });
-      }
-      case 'item/permissions/requestApproval': {
-        const perms = p.permissions || {};
-        const summary = [p.reason, perms.fileSystem ? `Files: ${JSON.stringify(perms.fileSystem)}` : '', perms.network ? `Network: ${JSON.stringify(perms.network)}` : ''].filter(Boolean).join('\n\n');
-        return add({ tool: 'Permissions', title: `${this.pv.name} wants more access`, summary: clip(summary || 'Extra permissions', 4000), canAlways: true, input: perms }, (b) => {
-          if (b.decision === 'deny') return { permissions: {}, scope: 'turn' };
-          const granted = {};
-          if (perms.fileSystem) granted.fileSystem = perms.fileSystem;
-          if (perms.network) granted.network = perms.network;
-          return { permissions: granted, scope: b.decision === 'always' ? 'session' : 'turn' };
-        });
-      }
-      case 'mcpServer/elicitation/request':
-        return add({ tool: 'MCP', title: `${p.serverName || 'A tool'} is asking`, summary: clip(p.message || '', 4000), canAlways: false, input: {} },
-          (b) => b.decision === 'deny' ? { action: 'decline', content: null, _meta: null } : { action: 'accept', content: {}, _meta: null });
-      default:
-        this.rpc.respondError(id, `${method} isn't supported by Claude Remote`);
-    }
+    // Approvals, questions and forms all become boxes on the phone (providers/decisions.mjs).
+    const req = codexRequest(method, p, { name: this.pv.name, items: this.items });
+    if (!req) return this.rpc.respondError(id, `${method} isn't supported by Claude Remote`);
+    const aid = this.ctx.addApproval({ sessionId: this.key, provider: this.pv.id, ...req.payload }, async (b) => {
+      if (!this.pending.has(id)) return;
+      this.rpc.respond(id, req.reply(b));
+      this.finishRequest(id);
+      if (b.decision === 'deny' && b.message) this.send(b.message).catch(() => {});
+    });
+    this.pending.set(id, aid);
+    if (p.turnId) this.requestTurn.set(id, p.turnId);
+    this.ctx.emit('state', { id: this.key, state: 'needs_you' }, this.key);
+    this.pv.listAt = 0; this.ctx.invalidate();
   }
 
   finishRequest(rpcId) {
     const aid = this.pending.get(rpcId);
     if (aid == null) return;
     this.pending.delete(rpcId);
+    this.requestTurn.delete(rpcId);
     this.ctx.finishApproval(aid);
     this.ctx.emit('state', { id: this.key, state: this.pending.size ? 'needs_you' : this.state }, this.key);
     this.pv.listAt = 0; this.ctx.invalidate();

@@ -1,0 +1,175 @@
+// Decision boxes: how each app's prompts become boxes on the phone, and how the phone's answers go back.
+// Run with `npm test` (Node's own test runner; nothing to install).
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { kindOf, claudeDecision, claudeForm, formResult, codexRequest } from '../providers/decisions.mjs';
+import { PermissionHook } from '../providers/permhook.mjs';
+
+test('kinds come from the tool', () => {
+  assert.equal(kindOf('AskUserQuestion'), 'question');
+  assert.equal(kindOf('ExitPlanMode'), 'plan');
+  assert.equal(kindOf('MCP'), 'form');
+  assert.equal(kindOf('Bash'), 'permission');
+});
+
+// ---------- Claude ----------
+
+test('Claude: allow, always and deny', () => {
+  const input = { command: 'ls' };
+  const rule = [{ type: 'addRules', rules: [{ toolName: 'Bash', ruleContent: 'ls' }], behavior: 'allow', destination: 'localSettings' }];
+  assert.deepEqual(claudeDecision('Bash', input, { decision: 'allow' }, rule), { behavior: 'allow', updatedInput: input });
+  assert.deepEqual(claudeDecision('Bash', input, { decision: 'always' }, rule).updatedPermissions, rule);
+  assert.deepEqual(claudeDecision('Bash', input, { decision: 'deny', message: 'Use ls -la' }), { behavior: 'deny', message: 'Use ls -la' });
+  assert.equal(claudeDecision('Bash', input, { decision: 'deny' }).message, 'The user denied this from their phone.');
+  assert.deepEqual(claudeDecision('Bash', input, { decision: 'auto' }).updatedPermissions, [{ type: 'setMode', mode: 'auto', destination: 'session' }]);
+});
+
+test('Claude: a question gets its answers, several picks joined', () => {
+  const input = { questions: [{ question: 'Which?', options: [{ label: 'A' }, { label: 'B' }], multiSelect: true }], afkTimeoutMs: 60000 };
+  const d = claudeDecision('AskUserQuestion', input, { decision: 'allow', answers: { 'Which?': 'A, B' } });
+  assert.equal(d.behavior, 'allow');
+  assert.deepEqual(d.updatedInput.answers, { 'Which?': 'A, B' });
+  assert.equal(d.updatedInput.afkTimeoutMs, undefined);
+  assert.deepEqual(claudeDecision('AskUserQuestion', input, { decision: 'allow', answerLists: { 'Which?': ['A', 'B'] } }).updatedInput.answers, { 'Which?': 'A, B' });
+  assert.equal(claudeDecision('AskUserQuestion', input, { decision: 'deny' }).message, 'The user skipped the question.');
+});
+
+test('Claude: a plan approved with auto-accept edits, or sent back with a note', () => {
+  const input = { plan: '1. Do it' };
+  assert.deepEqual(claudeDecision('ExitPlanMode', input, { decision: 'allow' }), { behavior: 'allow', updatedInput: input });
+  assert.deepEqual(claudeDecision('ExitPlanMode', input, { decision: 'acceptEdits' }).updatedPermissions, [{ type: 'setMode', mode: 'acceptEdits', destination: 'session' }]);
+  assert.deepEqual(claudeDecision('ExitPlanMode', input, { decision: 'deny', message: 'Add tests first' }), { behavior: 'deny', message: 'Add tests first' });
+  assert.equal(claudeDecision('ExitPlanMode', input, { decision: 'deny' }).message, 'Keep planning.');
+});
+
+test('Claude: forms from the SDK and from the Elicitation hook', () => {
+  const schema = { type: 'object', properties: { size: { type: 'string', enum: ['S', 'M'] } }, required: ['size'] };
+  const f = claudeForm({ serverName: 'shop', message: 'Which size?', mode: 'form', requestedSchema: schema });
+  assert.equal(f.kind, 'form');
+  assert.equal(f.title, 'shop is asking');
+  assert.deepEqual(f.input.schema, schema);
+  const h = claudeForm({ hook_event_name: 'Elicitation', mcp_server_name: 'auth', message: 'Sign in', mode: 'url', url: 'https://example.com/a' });
+  assert.equal(h.input.mode, 'url');
+  assert.equal(h.input.url, 'https://example.com/a');
+  assert.equal(h.title, 'auth wants you to open a page');
+  assert.deepEqual(formResult({ decision: 'allow', content: { size: 'M' } }), { action: 'accept', content: { size: 'M' } });
+  assert.deepEqual(formResult({ decision: 'allow' }), { action: 'accept', content: {} });
+  assert.deepEqual(formResult({ decision: 'deny' }), { action: 'decline' });
+  assert.deepEqual(formResult({ decision: 'cancel' }), { action: 'cancel' });
+});
+
+// ---------- Codex and Forge ----------
+
+test('Codex: a command, with a standing rule and hosts offered', () => {
+  const r = codexRequest('item/commandExecution/requestApproval', {
+    command: "/bin/zsh -lc 'git status'", cwd: '/tmp/x', reason: 'Needs the index',
+    proposedExecpolicyAmendment: ['git', 'status'],
+    proposedNetworkPolicyAmendments: [{ host: 'example.com', action: 'allow' }, { host: 'bad.example', action: 'deny' }],
+  }, { name: 'Forge' });
+  assert.equal(r.payload.kind, 'permission');
+  assert.equal(r.payload.title, 'Forge wants to run a command');
+  assert.match(r.payload.summary, /^\$ git status/);
+  assert.equal(r.payload.canAlways, true);
+  assert.deepEqual(r.payload.choices.map((c) => c.label), ['Always allow commands starting with git status', 'Always allow example.com', 'Always block bad.example']);
+  assert.deepEqual(r.reply({ decision: 'allow' }), { decision: 'accept' });
+  assert.deepEqual(r.reply({ decision: 'always' }), { decision: 'acceptForSession' });
+  assert.deepEqual(r.reply({ decision: 'rule' }), { decision: { acceptWithExecpolicyAmendment: { execpolicy_amendment: ['git', 'status'] } } });
+  assert.deepEqual(r.reply({ decision: 'host1' }), { decision: { applyNetworkPolicyAmendment: { network_policy_amendment: { host: 'bad.example', action: 'deny' } } } });
+  assert.deepEqual(r.reply({ decision: 'deny' }), { decision: 'decline' });
+  // "Approve + Auto" from an older phone still approves.
+  assert.deepEqual(r.reply({ decision: 'auto' }), { decision: 'accept' });
+});
+
+test('Codex: only the answers it offers', () => {
+  const r = codexRequest('item/commandExecution/requestApproval', { command: 'rm -rf build', availableDecisions: ['accept', 'cancel'], proposedExecpolicyAmendment: ['rm'] });
+  assert.equal(r.payload.canAlways, false);
+  assert.equal(r.payload.choices, undefined);
+  assert.deepEqual(r.reply({ decision: 'deny' }), { decision: 'cancel' });
+  const net = codexRequest('item/commandExecution/requestApproval', { networkApprovalContext: { host: 'api.example.com', protocol: 'https' } });
+  assert.equal(net.payload.title, 'Codex wants to connect to api.example.com');
+  assert.match(net.payload.summary, /Connect to api\.example\.com \(https\)/);
+});
+
+test('Codex: file changes show the diff and allow for the chat', () => {
+  const items = new Map([['it1', { changes: [{ path: '/a.txt', kind: { type: 'add' }, diff: '+hi' }] }]]);
+  const r = codexRequest('item/fileChange/requestApproval', { itemId: 'it1', grantRoot: '/repo' }, { items });
+  assert.match(r.payload.summary, /add \/a\.txt\n\+hi/);
+  assert.match(r.payload.summary, /Write access to \/repo/);
+  assert.deepEqual(r.reply({ decision: 'always' }), { decision: 'acceptForSession' });
+  assert.deepEqual(r.reply({ decision: 'deny' }), { decision: 'decline' });
+});
+
+test('Codex: more access, in plain words', () => {
+  const permissions = { network: { enabled: true }, fileSystem: { read: null, write: ['/Users/me/x'], entries: [{ path: { type: 'path', path: '/etc/hosts' }, access: 'read' }] } };
+  const r = codexRequest('item/permissions/requestApproval', { reason: 'To fetch deps', permissions });
+  assert.equal(r.payload.summary, 'To fetch deps\n\nNetwork access\n\nRead /etc/hosts\n\nWrite /Users/me/x');
+  assert.deepEqual(r.reply({ decision: 'allow' }), { permissions, scope: 'turn' });
+  assert.deepEqual(r.reply({ decision: 'always' }).scope, 'session');
+  assert.deepEqual(r.reply({ decision: 'deny' }), { permissions: {}, scope: 'turn' });
+});
+
+test('Codex: questions keep multi-select and secrets, and send each pick', () => {
+  const r = codexRequest('item/tool/requestUserInput', { questions: [
+    { id: 'checks', header: 'Checks', question: 'Which checks?', multiSelect: true, isOther: true, isSecret: false, options: [{ label: 'Lint', description: '' }, { label: 'Tests', description: 'Unit' }] },
+    { id: 'token', header: 'Token', question: 'Your token?', multiSelect: false, isOther: false, isSecret: true, options: null },
+    { id: 'skip', header: 'Skip', question: 'Anything else?', options: [{ label: 'No', description: '' }] },
+  ] }, { name: 'Forge' });
+  assert.equal(r.payload.kind, 'question');
+  const [a, b] = r.payload.input.questions;
+  assert.equal(a.multiSelect, true);
+  assert.equal(b.secret, true);
+  assert.deepEqual(b.options, []);
+  assert.deepEqual(r.reply({ decision: 'allow', answers: { 'Which checks?': 'Lint, Tests', 'Your token?': 'sk-1', 'Anything else?': '[No preference]' }, answerLists: { 'Which checks?': ['Lint', 'Tests'] } }),
+    { answers: { checks: { answers: ['Lint', 'Tests'] }, token: { answers: ['sk-1'] } } });
+  // Older phones send one line per question.
+  assert.deepEqual(r.reply({ decision: 'allow', answers: { 'Which checks?': 'Lint' } }), { answers: { checks: { answers: ['Lint'] } } });
+  assert.deepEqual(r.reply({ decision: 'deny' }), { answers: {} });
+});
+
+test('Codex: a connector form, and a page to open', () => {
+  const requestedSchema = { type: 'object', properties: { size: { type: 'string', enum: ['S', 'M'] } }, required: ['size'] };
+  const r = codexRequest('mcpServer/elicitation/request', { serverName: 'shop', mode: 'form', message: 'Which size?', requestedSchema, _meta: null }, { name: 'Codex' });
+  assert.equal(r.payload.kind, 'form');
+  assert.deepEqual(r.payload.input.schema, requestedSchema);
+  assert.deepEqual(r.reply({ decision: 'allow', content: { size: 'M' } }), { action: 'accept', content: { size: 'M' }, _meta: null });
+  assert.deepEqual(r.reply({ decision: 'deny' }), { action: 'decline', content: null, _meta: null });
+  const u = codexRequest('mcpServer/elicitation/request', { serverName: 'auth', mode: 'url', message: 'Sign in', url: 'https://example.com', elicitationId: 'e1' });
+  assert.equal(u.payload.input.mode, 'url');
+  assert.deepEqual(u.reply({ decision: 'allow' }), { action: 'accept', content: {}, _meta: null });
+  assert.deepEqual(u.reply({ decision: 'cancel' }), { action: 'cancel', content: null, _meta: null });
+});
+
+test('Codex: anything else is not a decision', () => {
+  assert.equal(codexRequest('item/tool/call', {}), null);
+  assert.equal(codexRequest('account/chatgptAuthTokens/refresh', {}), null);
+});
+
+// ---------- the hook in Claude's settings ----------
+
+test('the hook goes in for permissions and forms, and comes out cleanly', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'omni-hook-test-'));
+  try {
+    const file = path.join(dir, 'settings.json');
+    const theirs = { matcher: 'Bash', hooks: [{ type: 'command', command: '/usr/local/bin/their-hook' }] };
+    fs.writeFileSync(file, JSON.stringify({ model: 'opus', hooks: { PermissionRequest: [theirs] } }));
+    const hook = new PermissionHook({ port: 1, rank: 9, settingsFiles: [file] });
+    hook.apply(file, JSON.parse(fs.readFileSync(file, 'utf8')), true);
+    let s = JSON.parse(fs.readFileSync(file, 'utf8'));
+    assert.equal(s.hooks.PermissionRequest.length, 2);
+    assert.deepEqual(s.hooks.PermissionRequest[0], theirs);
+    assert.match(s.hooks.PermissionRequest[1].hooks[0].command, /omni-hook\/permission\.sh$/);
+    assert.match(s.hooks.Elicitation[0].hooks[0].command, /omni-hook\/permission\.sh$/);
+    assert.equal(hook.installed(), true);
+    hook.apply(file, s, true);   // turning it on twice adds nothing
+    s = JSON.parse(fs.readFileSync(file, 'utf8'));
+    assert.equal(s.hooks.PermissionRequest.length, 2);
+    assert.equal(s.hooks.Elicitation.length, 1);
+    hook.apply(file, s, false);
+    s = JSON.parse(fs.readFileSync(file, 'utf8'));
+    assert.deepEqual(s, { model: 'opus', hooks: { PermissionRequest: [theirs] } });
+    assert.equal(hook.installed(), false);
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});

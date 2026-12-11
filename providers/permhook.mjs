@@ -1,7 +1,9 @@
-// Approve from your phone: a Claude Code "PermissionRequest" hook that hands permission prompts from the
-// Claude app and Terminal chats to Omni while nobody is at this Mac. Omni sends a push with Approve/Deny and
-// answers the hook with your choice. If you're at the Mac (or come back while it waits), the hook steps
-// aside and Claude shows its usual dialog. If Omni isn't running, the hook does nothing.
+// Answer from your phone: Claude Code hooks that hand prompts from the Claude app and Terminal chats to Omni.
+// "PermissionRequest" (permissions, questions, plans) runs beside Claude's own dialog: the prompt shows in
+// Omni at once, is pushed to the phone once nobody's at this Mac, and whichever answer comes first wins
+// (Claude stops the hook when you answer on the Mac). "Elicitation" (an MCP server's form) runs before
+// Claude shows the form, so Omni holds it only while nobody's at the Mac. If Omni isn't running, or has
+// nowhere to show a prompt, the hooks do nothing.
 //
 // Files: ~/.claude/omni-hook/permission.sh (the hook) and ~/.claude/omni-hook/<rank>-<port>.secret (one per
 // Omni server, so the hook can prove it's local). The hook entry lives in each Claude account's settings.json
@@ -14,11 +16,13 @@ import crypto from 'node:crypto';
 const DIR = path.join(os.homedir(), '.claude', 'omni-hook');
 const SCRIPT = path.join(DIR, 'permission.sh');
 const SETTINGS = path.join(os.homedir(), '.claude', 'settings.json');
+// Permissions, questions and plans; an MCP server's forms.
+const HOOK_EVENTS = ['PermissionRequest', 'Elicitation'];
 
 // Tries each Omni server in turn (Omni Connect first). 200 = an answer from the phone, 204 = let the Mac ask,
 // anything else (not running, no phone set up) = try the next one. Prints nothing unless there's an answer.
 const SCRIPT_TEXT = `#!/bin/zsh
-# Omni: while you're away from this Mac, Claude Code's permission prompts go to your phone.
+# Omni: Claude Code's prompts also go to Omni on your phone.
 # Made by Omni. Turn it off in Omni › Settings › Notifications.
 in=$(cat)
 for f in ${DIR}/*.secret(N); do
@@ -81,12 +85,12 @@ export class PermissionHook {
   }
 
   apply(SETTINGS, s, on) {
-    const keep = (s.hooks?.PermissionRequest || []).filter((m) => !(m.hooks || []).some((h) => String(h.command || '').includes('omni-hook/permission.sh')));
-    if (on) {
-      keep.push({ matcher: '*', hooks: [{ type: 'command', command: SCRIPT, timeout: 600 }] });
-    }
     s.hooks = s.hooks || {};
-    if (keep.length) s.hooks.PermissionRequest = keep; else delete s.hooks.PermissionRequest;
+    for (const event of HOOK_EVENTS) {
+      const keep = (s.hooks[event] || []).filter((m) => !(m.hooks || []).some((h) => String(h.command || '').includes('omni-hook/permission.sh')));
+      if (on) keep.push({ matcher: '*', hooks: [{ type: 'command', command: SCRIPT, timeout: 600 }] });
+      if (keep.length) s.hooks[event] = keep; else delete s.hooks[event];
+    }
     if (!Object.keys(s.hooks).length) delete s.hooks;
     if (fs.existsSync(SETTINGS) && !fs.existsSync(SETTINGS + '.before-omni')) fs.copyFileSync(SETTINGS, SETTINGS + '.before-omni');
     fs.mkdirSync(path.dirname(SETTINGS), { recursive: true });

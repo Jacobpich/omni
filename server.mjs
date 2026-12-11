@@ -24,6 +24,7 @@ import { Usage } from './providers/usage.mjs';
 import { Accounts } from './providers/accounts.mjs';
 import { setClaudeProjectDirs } from './providers/links.mjs';
 import { Suggestions, textKey } from './providers/suggest.mjs';
+import { kindOf, claudeDecision, claudeForm, formResult } from './providers/decisions.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const HOME = os.homedir();
@@ -520,15 +521,18 @@ const seenClientIds = new Map();
 let approvalSeq = 0;
 const approvals = new Map(); // id -> { payload, answer(body) }
 
-// Every app's approvals (Claude tool use, Codex and Forge commands, questions) share
-// one list, so the phone shows them the same way. `answer` gets the phone's reply.
-function addApproval(payload, answer) {
+// Every app's approvals (Claude tool use, Codex and Forge commands, questions, plans, a tool's forms) share
+// one list, so the phone shows them the same way (providers/decisions.mjs). `answer` gets the phone's reply.
+// `push: false` leaves the push to the caller (prompts from the Mac are pushed once nobody's at the Mac).
+function addApproval(payload, answer, { push: pushNow = true } = {}) {
   const id = String(++approvalSeq);
   payload.id = id;
   payload.provider = payload.provider || 'claude';
+  payload.kind = payload.kind || kindOf(payload.tool);
+  payload.at = Date.now();
   approvals.set(id, { payload, answer });
   emit('approval', payload);
-  pushApproval(payload).catch(() => {});
+  if (pushNow) pushApproval(payload).catch(() => {});
   return id;
 }
 // The phone hears about every approval, even with Omni closed. Plain permissions get Approve/Deny on the
@@ -537,13 +541,14 @@ async function pushApproval(a) {
   if (!push.canReach) return;
   const chat = (await sessionIndex().catch(() => [])).find((x) => x.id === a.sessionId);
   const app = appLabel(a.provider);
-  const question = a.tool === 'AskUserQuestion', plan = a.tool === 'ExitPlanMode';
+  const question = a.kind === 'question', plan = a.kind === 'plan', form = a.kind === 'form';
   if (!approvals.has(a.id)) return;   // answered while we looked the chat up
   await push.notify({
     title: chat?.title || (a.fromMac ? `${app} on your Mac` : 'A chat'),
-    subtitle: question ? `${app} has a question` : plan ? `${app} has a plan for your OK` : a.title || `${app} wants to use ${a.tool}`,
-    body: question ? String(a.input?.questions?.[0]?.question || 'Tap to answer.') : plan ? 'Tap to read it.' : clip(String(a.summary || ''), 300) || 'Long-press to approve or deny.',
-    chatId: a.sessionId, kind: 'needs', approval: { id: a.id, buttons: !question && !plan },
+    subtitle: question ? `${app} has a question` : plan ? `${app} has a plan for your OK` : form ? a.title || `${app} needs your answer` : a.title || `${app} wants to use ${a.tool}`,
+    body: question ? String(a.input?.questions?.[0]?.question || 'Tap to answer.') : plan ? 'Tap to read it.'
+      : form ? clip(String(a.input?.message || ''), 300) || 'Tap to answer.' : clip(String(a.summary || ''), 300) || 'Long-press to approve or deny.',
+    chatId: a.sessionId, kind: 'needs', approval: { id: a.id, buttons: !question && !plan && !form },
   });
 }
 function finishApproval(id) {
@@ -620,6 +625,8 @@ class Runner {
       pathToClaudeCodeExecutable: cliBin(),
       env: claudeEnv(this.acct),
       canUseTool: (tool, input, o) => this.askPermission(tool, input, o),
+      // An MCP server asking for something (a form, or a page to open); without this Claude declines it.
+      onElicitation: (r, o) => this.askForm(r, o),
       stderr: (d) => { this.stderrTail = (this.stderrTail || '') .slice(-4000) + d; },
     };
     if (resume) { opts.resume = rawId(resume); if (fork) { opts.forkSession = true; opts.sessionId = this.raw; } }
@@ -694,6 +701,12 @@ class Runner {
           emit('state', { id: this.id, state: this.state, model: m.model, permissionMode: this.permissionMode }, this.id);
         } else if (m.type === 'system' && m.subtype === 'session_state_changed') {
           this.setState(m.state === 'requires_action' ? 'needs_you' : m.state);
+        } else if (m.type === 'system' && m.subtype === 'status' && m.permissionMode && m.permissionMode !== this.permissionMode) {
+          // Claude changed its own mode (an approved plan ends Plan mode): keep the phone's picker in step.
+          this.permissionMode = m.permissionMode;
+          rememberMode(this.id, m.permissionMode);
+          emit('state', { id: this.id, state: this.state, permissionMode: this.permissionMode }, this.id);
+          indexCache.at = 0; scheduleSessionsEvent();
         }
       }
     } catch (e) {
@@ -717,17 +730,31 @@ class Runner {
         resolve(result);
       };
       id = addApproval(payload, async (b) => {
-        if (b.decision === 'deny') return done({ behavior: 'deny', message: b.message || 'The user denied this from their phone.' });
-        const result = { behavior: 'allow', updatedInput: input };
-        if (b.answers) result.updatedInput = { ...input, answers: b.answers };
-        if (b.decision === 'always' && o.suggestions?.length) result.updatedPermissions = o.suggestions;
-        done(result);
+        done(claudeDecision(tool, input, b, o.suggestions));
         // "Approve + Auto": this one goes ahead and the chat stops asking for the rest of the run.
         if (b.decision === 'auto') this.setMode('auto').catch(() => {});
       });
       this.pending.add(id);
       this.dones.set(id, done);
       o.signal?.addEventListener('abort', () => done({ behavior: 'deny', message: 'Cancelled' }));
+      this.setState('needs_you');
+    });
+  }
+  /// An MCP server's form (or a page it wants you to open), answered from the phone.
+  askForm(r, o) {
+    return new Promise((resolve) => {
+      let id = null;
+      const done = (result) => {
+        if (!finishApproval(id)) return;
+        this.pending.delete(id);
+        this.dones.delete(id);
+        if (!this.pending.size) this.setState('running');
+        resolve(result?.action ? result : { action: 'cancel' });   // closed or stopped: the tool hears "cancel"
+      };
+      id = addApproval({ sessionId: this.id, provider: this.acct.id, ...claudeForm(r, this.acct.name) }, async (b) => done(formResult(b)));
+      this.pending.add(id);
+      this.dones.set(id, done);
+      o?.signal?.addEventListener('abort', () => done({ action: 'cancel' }));
       this.setState('needs_you');
     });
   }
@@ -869,40 +896,52 @@ function macIdleSeconds() {
     return m ? Number(m[1]) / 1e9 : 0;
   } catch { return 0; }
 }
-const AWAY_AFTER = 45;   // seconds without keyboard or mouse before prompts go to the phone
-/// A permission prompt from a Claude app or Terminal chat (the hook). Held for the phone while nobody is at the
-/// Mac; 204 = let the Mac show its own dialog, 202 = not this server (no phone to send it to).
+const AWAY_AFTER = 45;   // seconds without keyboard or mouse before prompts are pushed to the phone
+/// Someone to show a prompt from the Mac to: a phone that gets pushes, or Omni open on a phone or this Mac.
+const canShowPrompts = () => push.canReach || clients.size > 0;
+/// A prompt from a Claude app or Terminal chat on the Mac (the hook). Claude's own dialog shows beside a
+/// PermissionRequest hook and stops the hook when it's answered there, so permissions, questions and plans
+/// show in Omni right away, and are pushed to the phone once nobody's at the Mac. An Elicitation hook (an MCP
+/// server's form) runs before Claude shows the form, so a form is held for the phone only while nobody's at
+/// the Mac. 204 = let the Mac ask, 202 = not this server (nothing to show it on).
 async function holdPermission(req, res, b) {
   // The hook names the chat by Claude Code's own id; its transcript's folder says which account it's in.
   const tp = String(b.transcript_path || '');
   const acct = CLAUDE_ACCOUNTS.find((a) => tp.startsWith(a.projectsDir + path.sep)) || CLAUDE_ACCOUNTS[0];
-  const sid = b.session_id ? acct.prefix + String(b.session_id) : '', tool = String(b.tool_name || '');
-  if (!push.canReach) { res.writeHead(202); return res.end(); }
+  const form = b.hook_event_name === 'Elicitation';
+  const sid = b.session_id ? acct.prefix + String(b.session_id) : '', tool = form ? 'MCP' : String(b.tool_name || '');
+  if (!canShowPrompts()) { res.writeHead(202); return res.end(); }
   const mine = runners.get(sid);
   const pass = () => { if (!res.writableEnded) { res.writeHead(204); res.end(); } };
-  // Omni's own chats already ask the phone; questions and plans need the full screen.
-  if ((mine && !mine.closed) || tool === 'AskUserQuestion' || tool === 'ExitPlanMode' || !sid || macIdleSeconds() < AWAY_AFTER) return pass();
+  // Omni's own chats already ask the phone.
+  if ((mine && !mine.closed) || !sid || (form && macIdleSeconds() < AWAY_AFTER)) return pass();
   const input = b.tool_input && typeof b.tool_input === 'object' ? b.tool_input : {};
   const suggestions = Array.isArray(b.permission_suggestions) ? b.permission_suggestions : [];
-  let id = null, timer = null;
+  let id = null, timer = null, pushed = false;
   const end = (out) => {
     clearInterval(timer);
     if (!finishApproval(id)) return;
     if (!out) return pass();
-    send(res, 200, { hookSpecificOutput: { hookEventName: 'PermissionRequest', decision: out } });
+    send(res, 200, { hookSpecificOutput: form ? { hookEventName: 'Elicitation', ...out } : { hookEventName: 'PermissionRequest', decision: out } });
   };
-  id = addApproval({ sessionId: sid, provider: acct.id, tool, input, title: null, fromMac: true, canAlways: suggestions.length > 0,
-    summary: clip(approvalSummary(tool, input), 4000) }, async (a) => {
-    if (a.decision === 'deny') return end({ behavior: 'deny', message: a.message || 'The user denied this from their phone.' });
-    end({ behavior: 'allow', ...(a.decision === 'always' && suggestions.length ? { updatedPermissions: suggestions } : {}),
-      ...(a.decision === 'auto' ? { updatedPermissions: [{ type: 'setMode', mode: 'auto', destination: 'session' }] } : {}) });
-  });
+  const payload = form ? { sessionId: sid, provider: acct.id, fromMac: true, ...claudeForm(b, acct.name) }
+    : { sessionId: sid, provider: acct.id, tool, input, title: null, fromMac: true, canAlways: suggestions.length > 0, summary: clip(approvalSummary(tool, input), 4000) };
+  id = addApproval(payload, async (a) => {
+    if (form) return end(formResult(a));
+    const d = claudeDecision(tool, input, a, suggestions);
+    if (d.behavior === 'allow' && tool !== 'AskUserQuestion') delete d.updatedInput;   // only a question's answers change it
+    end(d);
+  }, { push: false });
+  const pushOnce = () => { if (!pushed) { pushed = true; pushApproval(payload).catch(() => {}); } };
+  if (macIdleSeconds() >= AWAY_AFTER) pushOnce();
   const started = Date.now();
   timer = setInterval(() => {
-    // Back at the Mac, or waited long enough: hand it to Claude's own dialog.
-    if (macIdleSeconds() < 3 || Date.now() - started > 570_000) end(null);
+    const idle = macIdleSeconds();
+    if (idle >= AWAY_AFTER) pushOnce();
+    // Back at the Mac, a form goes to Claude's own dialog; anything waits at most as long as the hook does.
+    if ((form && idle < 3) || Date.now() - started > 570_000) end(null);
   }, 2000);
-  res.on('close', () => { if (!res.writableEnded) end(null); });   // the hook gave up (Claude moved on)
+  res.on('close', () => { if (!res.writableEnded) end(null); });   // the hook was stopped (answered on the Mac)
   indexCache.at = 0; emit('sessions', {});
 }
 function desktopBusy() {
@@ -1512,6 +1551,8 @@ code{word-break:break-all;font-size:12px;color:#a29f94;display:block;max-width:3
     }
   }
 
+  // Everything waiting on an answer right now, so a phone coming back drops boxes answered elsewhere.
+  if (p === '/api/approvals' && req.method === 'GET') return send(res, 200, { approvals: [...approvals.values()].map((a) => a.payload) });
   m = p.match(/^\/api\/approvals\/(\d+)$/);
   if (m && req.method === 'POST') {
     const a = approvals.get(m[1]);
