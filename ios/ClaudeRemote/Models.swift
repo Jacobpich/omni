@@ -416,6 +416,8 @@ struct AssistantInfo: Codable, Identifiable, Hashable {
     var status: String?       // chat assistants: "ready" / "offline"
     var models: [String]?     // chat assistants: the models its endpoint offers
     var error: String?
+    /// Aster only: her voice line answers, so she can be called (the same call as from a Forge chat).
+    var voice: Bool?
 
     var isChat: Bool { kind == "chat" || kind == "aster" }
     /// Forge's Aster: one ongoing conversation kept on the Mac (texts, calls and jobs).

@@ -269,6 +269,8 @@ private struct ChatContent: View {
             if let i = args.firstIndex(of: "-demoVideo"), i + 1 < args.count, images.isEmpty {
                 await addVideo(URL(fileURLWithPath: args[i + 1]))
             }
+            // Testing: `-call` calls Aster from a Forge chat, as its phone button does.
+            if args.contains("-call"), chat.appId == "forge" { calling = true }
         }
         .onChange(of: app.showTools) { _, _ in chat.rebuild() }
         .photosPicker(isPresented: $showLibrary, selection: $picks, maxSelectionCount: 6, matching: .any(of: [.images, .videos]))

@@ -266,6 +266,9 @@ struct AssistantChatView: View {
     @State private var task: Task<Void, Never>?
     /// What Aster is doing while she answers ("Git status", "Looked at TextEdit").
     @State private var step: String?
+    /// On a call to Aster (the same call screen as a Forge chat's).
+    @State private var calling = false
+    @State private var listRefreshed = false
     @FocusState private var focused: Bool
 
     private var a: AssistantInfo? { app.assistant(id) }
@@ -297,7 +300,7 @@ struct AssistantChatView: View {
         .safeAreaInset(edge: .bottom) { composer }
         // Same bar as every other assistant: back on the left, its logo (settings and options) on the right.
         .safeAreaInset(edge: .top, spacing: 0) {
-            AssistantTopBar(title: a?.name ?? "Assistant", back: { dismiss() }) {
+            AssistantTopBar(title: a?.name ?? "Assistant", call: a?.isAster == true && a?.voice == true ? { calling = true } : nil, back: { dismiss() }) {
                 if let a { AssistantIcon(a: a, size: 30) } else { Image(systemName: "cpu") }
             } menu: {
                 // Which of the endpoint's models answers (saved for this assistant).
@@ -318,8 +321,20 @@ struct AssistantChatView: View {
         .edgeSwipeBack { dismiss() }
         .navigationTitle(a?.name ?? "Assistant")
         .toolbar(.hidden, for: .navigationBar)
+        .fullScreenCover(isPresented: $calling) { VoiceCallView() }
+        // What was said on the call joins the conversation on the Mac when it ends: show it.
+        .onChange(of: calling) { _, on in
+            guard !on else { return }
+            Task {
+                await loadHistory(quiet: true)
+                try? await Task.sleep(for: .seconds(2))
+                await loadHistory(quiet: true)
+            }
+        }
         .task {
             if app.assistants.isEmpty { await app.loadAssistants() }
+            // Testing: `-assistant aster -call` calls her as soon as the page opens.
+            if ProcessInfo.processInfo.arguments.contains("-call"), a?.isAster == true { calling = true }
             await loadHistory()
             // Aster's conversation also gets calls, jobs finishing and texts from Forge's own apps: keep it current.
             while a?.isAster == true, !Task.isCancelled {
@@ -336,6 +351,11 @@ struct AssistantChatView: View {
             let h: AssistantHistory = try await api.get("/api/assistants/\(id)/history")
             if h.messages != messages { messages = h.messages }
             if quiet, error != nil, !streaming { error = nil }
+            // Aster answers now, but the list was loaded while she didn't: load it again once, for the call button.
+            if a?.isAster == true, a?.voice != true, !listRefreshed {
+                listRefreshed = true
+                await app.loadAssistants()
+            }
         } catch {
             if !quiet { self.error = error.localizedDescription }
         }

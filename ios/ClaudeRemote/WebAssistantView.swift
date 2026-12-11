@@ -80,6 +80,8 @@ struct AssistantTopBar<Logo: View, Items: View>: View {
     let title: String
     var titleIcon: UIImage? = nil
     var background: Color? = nil
+    /// A phone button beside the logo (Aster: call her).
+    var call: (() -> Void)? = nil
     let back: () -> Void
     @ViewBuilder var logo: () -> Logo
     @ViewBuilder var menu: () -> Items
@@ -103,6 +105,15 @@ struct AssistantTopBar<Logo: View, Items: View>: View {
                 .accessibilityLabel("Back")
                 .accessibilityIdentifier("assistant-back")
                 Spacer()
+                if let call {
+                    Button(action: call) {
+                        Image(systemName: "phone").font(.system(size: 18, weight: .medium))
+                            .frame(width: 40, height: 40).contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Call")
+                    .accessibilityIdentifier("assistant-call")
+                }
                 Menu { menu() } label: {
                     logo()
                         .frame(width: 30, height: 30)
