@@ -48,23 +48,106 @@ struct SessionListView: View {
 
     private func isNeeds(_ s: ChatSummary) -> Bool { if case .needsYou = app.state(s) { return true }; return false }
 
-    /// A row plus how deep it is nested (Claude chats started by another chat sit under it).
-    struct Row: Identifiable { let s: ChatSummary; let depth: Int; var id: String { s.id } }
+    /// One line of the list: a chat, nested `depth` deep under the chat that started it, or (with `fold`) the
+    /// "3 sub-chats" line under a chat that shows or hides its sub-chats.
+    struct Row: Identifiable {
+        let s: ChatSummary
+        var depth = 0
+        var fold: Fold? = nil
+        var parentTitle: String? = nil   // a sub-chat listed away from the chat that started it
+        var showFolder = true
+        var divider = true               // the dotted line under it
+        var foldBelow = false            // its "sub-chats" line comes right after it
+        var id: String { fold == nil ? s.id : "fold:" + s.id }
+    }
+    struct Fold { let count: Int; let unread: Int; let open: Bool }
+    struct ChatGroup: Identifiable { let id: String; let title: String; var rows: [Row] }
 
-    /// Needs you, then Running, then one "Chats" list of everything else, newest first, on every tab.
-    private var groups: [(String, [Row])] {
-        var list = filtered.sorted { ($0.lastActivity ?? 0) > ($1.lastActivity ?? 0) }
-        var head: [(String, [Row])] = []
-        if filter != "archived" {
-            let needs = list.filter(isNeeds)
-            let working = list.filter { app.state($0) == .working }
-            if !needs.isEmpty { head.append((Self.needsTitle, needs.map { Row(s: $0, depth: 0) })) }
-            if !working.isEmpty { head.append((Self.workingTitle, working.map { Row(s: $0, depth: 0) })) }
-            let pulled = Set((needs + working).map(\.id))
-            list.removeAll { pulled.contains($0.id) }
+    /// Needs you, then Running, then one "Chats" list of everything else, newest first, on every tab. A chat that
+    /// another chat started or forked sits under it, behind a "3 sub-chats" line (tap it to show them), and a chat's
+    /// place counts its sub-chats' activity, so a busy sub-chat brings the chat that started it up. A sub-chat that
+    /// needs you or is running shows on its own at the top, saying which chat started it.
+    private var groups: [ChatGroup] {
+        let list = filtered
+        let byId = Dictionary(list.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
+        // The chat that started this one, when it's in the list too.
+        func parent(_ s: ChatSummary) -> ChatSummary? { s.parentId.flatMap { $0 == s.id ? nil : byId[$0] } }
+        var kids: [String: [ChatSummary]] = [:]
+        for s in list { if let p = parent(s) { kids[p.id, default: []].append(s) } }
+
+        // Newest activity anywhere in a chat's family, the sub-chats up top included.
+        var latestCache: [String: Double] = [:]
+        var visiting = Set<String>()
+        func latest(_ s: ChatSummary) -> Double {
+            if let v = latestCache[s.id] { return v }
+            guard visiting.insert(s.id).inserted else { return s.lastActivity ?? 0 }
+            let v = (kids[s.id] ?? []).reduce(s.lastActivity ?? 0) { max($0, latest($1)) }
+            latestCache[s.id] = v
+            return v
         }
-        if list.isEmpty { return head }
-        return head + [(filter == "archived" ? "Archived" : Self.chatsTitle, list.map { Row(s: $0, depth: 0) })]
+        func newestFirst(_ a: [ChatSummary]) -> [ChatSummary] { a.sorted { latest($0) > latest($1) } }
+
+        // Chats that need you or are running go to the top, each on its own line.
+        var needs: [ChatSummary] = [], working: [ChatSummary] = []
+        if filter != "archived" {
+            needs = list.filter(isNeeds)
+            working = list.filter { app.state($0) == .working }
+        }
+        let pulled = Set((needs + working).map(\.id))
+        // Every other chat sits under the chat that started it, wherever that one is listed.
+        func below(_ s: ChatSummary) -> [ChatSummary] { (kids[s.id] ?? []).filter { !pulled.contains($0.id) } }
+        var roots = list.filter { !pulled.contains($0.id) && parent($0) == nil }
+        var reached = Set<String>()
+        func reach(_ s: ChatSummary) { guard reached.insert(s.id).inserted else { return }; below(s).forEach(reach) }
+        (needs + working + roots).forEach(reach)
+        // Chats whose parents loop back to each other (never expected) would vanish; list them on their own.
+        for s in list where !reached.contains(s.id) { roots.append(s); reach(s) }
+
+        func unreadBelow(_ s: ChatSummary, _ seen: Set<String>) -> Int {
+            below(s).filter { !seen.contains($0.id) }
+                .reduce(0) { $0 + (app.isUnread($1) ? 1 : 0) + unreadBelow($1, seen.union([$1.id])) }
+        }
+        // The open chat's parents stay unfolded, so it's never hidden (the Mac outlines it in the sidebar).
+        var openPath = Set<String>()
+        var cur = app.path.last.flatMap { byId[$0] }
+        while let c = cur, !pulled.contains(c.id), let p = parent(c), openPath.insert(p.id).inserted { cur = p }
+
+        func rows(_ top: [ChatSummary]) -> [Row] {
+            var out: [Row] = []
+            func add(_ s: ChatSummary, _ depth: Int, _ seen: Set<String>, parentFolder: String?) {
+                // On its own, a sub-chat says which chat started it; nested, it names its folder only if it differs.
+                let from = depth == 0 ? s.parentId.flatMap { $0 == s.id ? nil : app.session($0)?.displayTitle } : nil
+                out.append(Row(s: s, depth: depth, parentTitle: from, showFolder: depth == 0 || s.folderName != parentFolder))
+                let seen = seen.union([s.id])
+                let children = newestFirst(below(s).filter { !seen.contains($0.id) })
+                guard !children.isEmpty else { return }
+                let open = !search.isEmpty || app.expandedChats.contains(s.id) || openPath.contains(s.id)
+                out.append(Row(s: s, depth: depth, fold: Fold(count: children.count, unread: unreadBelow(s, seen), open: open)))
+                if open { for c in children { add(c, depth + 1, seen, parentFolder: s.folderName) } }
+            }
+            for s in newestFirst(top) { add(s, 0, [], parentFolder: nil) }
+            return out
+        }
+
+        var out: [ChatGroup] = []
+        if !needs.isEmpty { out.append(ChatGroup(id: Self.needsTitle, title: Self.needsTitle, rows: rows(needs))) }
+        if !working.isEmpty { out.append(ChatGroup(id: Self.workingTitle, title: Self.workingTitle, rows: rows(working))) }
+        if !roots.isEmpty {
+            let title = filter == "archived" ? "Archived" : Self.chatsTitle
+            out.append(ChatGroup(id: title, title: title, rows: rows(roots)))
+        }
+        return out.map { withDividers($0) }
+    }
+
+    /// The dotted line goes under every row but a group's last, and not between a chat and its "sub-chats" line.
+    private func withDividers(_ g: ChatGroup) -> ChatGroup {
+        var g = g
+        for i in g.rows.indices {
+            let next = i + 1 < g.rows.count ? g.rows[i + 1] : nil
+            g.rows[i].divider = next != nil && next?.fold == nil
+            g.rows[i].foldBelow = next?.fold != nil
+        }
+        return g
     }
 
     static let needsTitle = "Needs you"
@@ -218,6 +301,128 @@ struct SessionListView: View {
         }
     }
 
+    /// A faint dotted line between chats, indented to the row's text.
+    private func rowDivider(_ r: Row) -> some View {
+        DottedLine()
+            .stroke(Color.primary.opacity(0.16), style: StrokeStyle(lineWidth: 1, lineCap: .round, dash: [1, 4]))
+            .frame(height: 1)
+            .padding(.leading, 56 + CGFloat(r.depth) * 18).padding(.trailing, 8)
+            .opacity(r.divider ? 1 : 0)
+    }
+
+    private var rowInsets: EdgeInsets {
+        #if targetEnvironment(macCatalyst)
+        EdgeInsets(top: 0, leading: Self.macInset, bottom: 0, trailing: Self.macInset)
+        #else
+        EdgeInsets(top: 0, leading: 12, bottom: 0, trailing: 12)
+        #endif
+    }
+
+    private func chatRow(_ r: Row) -> some View {
+        let st = app.state(r.s)
+        let unread = app.isUnread(r.s)
+        return Button { open(r.s.id) } label: {
+            SessionRow(s: r.s, state: st, unread: unread, draft: app.drafts[r.s.id],
+                       showFolder: r.showFolder, parentTitle: r.parentTitle, foldBelow: r.foldBelow)
+                .padding(.leading, CGFloat(r.depth) * 18)
+                .contentShape(Rectangle())
+        }
+        .overlay(alignment: .bottom) { rowDivider(r) }
+        #if targetEnvironment(macCatalyst)
+        // The chat open on the right gets a soft grey outline, like Claude's sidebar.
+        .background {
+            if app.path.last == r.s.id {
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    .fill(Color.primary.opacity(0.05))
+                    .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        .strokeBorder(Color.primary.opacity(0.22), lineWidth: 1))
+            }
+        }
+        #endif
+        .buttonStyle(RowPressStyle())
+        .listRowSeparator(.hidden)
+        .listRowBackground(Color.clear)
+        .listRowInsets(rowInsets)
+        .swipeActions(edge: .leading) {
+            if unread {
+                Button { app.markSeen(r.s.id) } label: { Label("Read", systemImage: "envelope.open.fill") }.tint(.blue)
+            } else if st.rank >= 2 {
+                Button { app.markUnread(r.s.id) } label: { Label("Unread", systemImage: "envelope.badge.fill") }.tint(.blue)
+            }
+        }
+        .swipeActions(edge: .trailing) {
+            Button(role: .destructive) { Task { await app.deleteChat(r.s.id) } } label: { Label("Delete", systemImage: "trash.fill") }.tint(.red)
+            Button { newTitle = r.s.displayTitle; renaming = r.s } label: { Label("Rename", systemImage: "pencil") }.tint(.orange)
+        }
+        .contextMenu {
+            // Waiting on you? Answer right from the list: hold the chat, then Approve, Always or Deny.
+            ForEach(app.approvals.values.filter { $0.sessionId == r.s.id }.sorted { $0.id < $1.id }) { a in
+                if a.needsScreen {
+                    Button(a.boxKind == "plan" ? "Open to review the plan" : "Open to answer", systemImage: "arrow.up.right") { open(r.s.id) }
+                } else {
+                    Section([a.title ?? "\(appName(a.app)) wants to use \(a.tool)", a.summary?.split(separator: "\n").last.map { String($0.prefix(120)) }].compactMap { $0 }.joined(separator: "\n")) {
+                        Button("Approve", systemImage: "checkmark.circle") { Task { await app.answer(a, decision: "allow") } }
+                        if isClaudeApp(a.app) {
+                            Button("Approve + Auto from now on", systemImage: "bolt.fill") { Task { await app.answer(a, decision: "auto") } }
+                        }
+                        if a.canAlways == true {
+                            Button(a.alwaysLabel ?? "Always allow", systemImage: "checkmark.seal") { Task { await app.answer(a, decision: "always") } }
+                        }
+                        Button("Deny", systemImage: "xmark.circle", role: .destructive) { Task { await app.answer(a, decision: "deny") } }
+                    }
+                }
+            }
+            Button("Rename", systemImage: "pencil") { newTitle = r.s.displayTitle; renaming = r.s }
+            if unread {
+                Button("Mark as read", systemImage: "envelope.open") { app.markSeen(r.s.id) }
+            } else if st.rank >= 2 {
+                Button("Mark as unread", systemImage: "envelope.badge") { app.markUnread(r.s.id) }
+            }
+            Button("Copy chat ID", systemImage: "doc.on.doc") {
+                UIPasteboard.general.string = r.s.id.replacingOccurrences(of: #"^(codex|forge):"#, with: "", options: .regularExpression)
+            }
+            Divider()
+            Button("Delete", systemImage: "trash", role: .destructive) { Task { await app.deleteChat(r.s.id) } }
+        }
+    }
+
+    /// "3 sub-chats" under a chat that started others: tap to show or hide them. While searching they all show.
+    private func foldRow(_ r: Row, _ f: Fold) -> some View {
+        Button {
+            withAnimation(.snappy(duration: 0.25)) {
+                if f.open { app.expandedChats.remove(r.s.id) } else { app.expandedChats.insert(r.s.id) }
+            }
+        } label: {
+            HStack(spacing: 6) {
+                Image(systemName: "chevron.right")
+                    .font(.caption2.weight(.bold))
+                    .rotationEffect(.degrees(f.open ? 90 : 0))
+                Text(f.count == 1 ? "1 sub-chat" : "\(f.count) sub-chats")
+                if f.unread > 0 && !f.open {
+                    Text("· \(f.unread) new").foregroundStyle(Color.finished)
+                }
+                Spacer(minLength: 0)
+            }
+            .font(.subheadline)
+            .foregroundStyle(.secondary)
+            .padding(.leading, 56 + CGFloat(r.depth) * 18)
+            // Right under its chat, as one block with it.
+            .padding(.top, 2)
+            .padding(.bottom, 12)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .disabled(!search.isEmpty)
+        .overlay(alignment: .bottom) { rowDivider(r) }
+        .listRowSeparator(.hidden)
+        .listRowBackground(Color.clear)
+        .listRowInsets(rowInsets)
+        .accessibilityLabel(f.count == 1 ? "1 sub-chat" : "\(f.count) sub-chats")
+        .accessibilityValue(f.unread > 0 ? "\(f.unread) new" : "")
+        .accessibilityHint(f.open ? "Hides them" : "Shows them")
+    }
+
     private var chatList: some View {
         List {
             if app.loggedIn == false {
@@ -239,6 +444,7 @@ struct SessionListView: View {
                     Spacer()
                     Button("Show recent") { app.listFilter = "all" }.buttonStyle(.borderless)
                 }
+                .frame(minHeight: 44)
                 .font(.footnote)
                 .foregroundStyle(.secondary)
                 .listRowSeparator(.hidden)
@@ -252,11 +458,11 @@ struct SessionListView: View {
                         Button { open(a.sessionId) } label: {
                             Label {
                                 VStack(alignment: .leading) {
-                                    Text("Needs your OK").font(.subheadline.bold())
+                                    Text(a.needsScreen ? app.approvalText(a) : "Needs your OK").font(.subheadline.bold())
                                     Text(app.session(a.sessionId)?.displayTitle ?? "A chat").font(.caption).foregroundStyle(.secondary)
                                 }
                             } icon: { Image(systemName: "hand.raised.fill").foregroundStyle(.orange) }
-                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
                             .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
@@ -265,99 +471,23 @@ struct SessionListView: View {
                     }
                 }
             }
-            ForEach(groups, id: \.0) { name, rows in
+            ForEach(groups) { g in
                 Section {
                     #if targetEnvironment(macCatalyst)
-                    sectionHeader(name, count: rows.count)
+                    sectionHeader(g.title, count: g.rows.filter { $0.fold == nil && $0.depth == 0 }.count)
                     #endif
-                    if rows.isEmpty {
+                    if g.rows.isEmpty {
                         Text("No chats").font(.subheadline).foregroundStyle(.secondary)
+                            .padding(.vertical, 12)
                             .listRowSeparator(.hidden)
                             .listRowBackground(Color.clear)
                     }
-                    ForEach(rows) { r in
-                        let st = app.state(r.s)
-                        let last = r.id == rows.last?.id
-                        let unread = app.isUnread(r.s)
-                        Button { open(r.s.id) } label: {
-                            SessionRow(s: r.s, state: st, unread: unread, draft: app.drafts[r.s.id],
-                                       showFolder: true)
-                                .padding(.leading, CGFloat(r.depth) * 18)
-                                .contentShape(Rectangle())
-                        }
-                        // A faint dotted line between chats (not after the last one in a group).
-                        .overlay(alignment: .bottom) {
-                            if !last {
-                                DottedLine()
-                                    .stroke(Color.primary.opacity(0.16), style: StrokeStyle(lineWidth: 1, lineCap: .round, dash: [1, 4]))
-                                    .frame(height: 1)
-                                    .padding(.leading, 56).padding(.trailing, 8)
-                            }
-                        }
-                        #if targetEnvironment(macCatalyst)
-                        // The chat open on the right gets a soft grey outline, like Claude's sidebar.
-                        .background {
-                            if app.path.last == r.s.id {
-                                RoundedRectangle(cornerRadius: 12, style: .continuous)
-                                    .fill(Color.primary.opacity(0.05))
-                                    .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous)
-                                        .strokeBorder(Color.primary.opacity(0.22), lineWidth: 1))
-                            }
-                        }
-                        #endif
-                        .buttonStyle(RowPressStyle())
-                        .listRowSeparator(.hidden)
-                        .listRowBackground(Color.clear)
-                        #if targetEnvironment(macCatalyst)
-                        .listRowInsets(EdgeInsets(top: 0, leading: Self.macInset, bottom: 0, trailing: Self.macInset))
-                        #else
-                        .listRowInsets(EdgeInsets(top: 0, leading: 12, bottom: 0, trailing: 12))
-                        #endif
-                        .swipeActions(edge: .leading) {
-                            if unread {
-                                Button { app.markSeen(r.s.id) } label: { Label("Read", systemImage: "envelope.open.fill") }.tint(.blue)
-                            } else if st.rank >= 2 {
-                                Button { app.markUnread(r.s.id) } label: { Label("Unread", systemImage: "envelope.badge.fill") }.tint(.blue)
-                            }
-                        }
-                        .swipeActions(edge: .trailing) {
-                            Button(role: .destructive) { Task { await app.deleteChat(r.s.id) } } label: { Label("Delete", systemImage: "trash.fill") }.tint(.red)
-                            Button { newTitle = r.s.displayTitle; renaming = r.s } label: { Label("Rename", systemImage: "pencil") }.tint(.orange)
-                        }
-                        .contextMenu {
-                            // Waiting on you? Answer right from the list: hold the chat, then Approve, Always or Deny.
-                            ForEach(app.approvals.values.filter { $0.sessionId == r.s.id }.sorted { $0.id < $1.id }) { a in
-                                if a.tool == "AskUserQuestion" || a.tool == "ExitPlanMode" {
-                                    Button(a.tool == "ExitPlanMode" ? "Open to review the plan" : "Open to answer", systemImage: "arrow.up.right") { open(r.s.id) }
-                                } else {
-                                    Section([a.title ?? "\(appName(a.app)) wants to use \(a.tool)", a.summary?.split(separator: "\n").last.map { String($0.prefix(120)) }].compactMap { $0 }.joined(separator: "\n")) {
-                                        Button("Approve", systemImage: "checkmark.circle") { Task { await app.answer(a, decision: "allow") } }
-                                        if a.app == "claude" {
-                                            Button("Approve + Auto from now on", systemImage: "bolt.fill") { Task { await app.answer(a, decision: "auto") } }
-                                        }
-                                        if a.canAlways == true {
-                                            Button("Always allow", systemImage: "checkmark.seal") { Task { await app.answer(a, decision: "always") } }
-                                        }
-                                        Button("Deny", systemImage: "xmark.circle", role: .destructive) { Task { await app.answer(a, decision: "deny") } }
-                                    }
-                                }
-                            }
-                            Button("Rename", systemImage: "pencil") { newTitle = r.s.displayTitle; renaming = r.s }
-                            if unread {
-                                Button("Mark as read", systemImage: "envelope.open") { app.markSeen(r.s.id) }
-                            } else if st.rank >= 2 {
-                                Button("Mark as unread", systemImage: "envelope.badge") { app.markUnread(r.s.id) }
-                            }
-                            Button("Copy chat ID", systemImage: "doc.on.doc") {
-                                UIPasteboard.general.string = r.s.id.replacingOccurrences(of: #"^(codex|forge):"#, with: "", options: .regularExpression)
-                            }
-                            Divider()
-                            Button("Delete", systemImage: "trash", role: .destructive) { Task { await app.deleteChat(r.s.id) } }
-                        }
+                    ForEach(g.rows) { r in
+                        if let f = r.fold { foldRow(r, f) } else { chatRow(r) }
                     }
                 } header: {
                     #if !targetEnvironment(macCatalyst)
-                    sectionHeader(name, count: rows.count)
+                    sectionHeader(g.title, count: g.rows.filter { $0.fold == nil && $0.depth == 0 }.count)
                     #endif
                 }
             }
@@ -369,6 +499,7 @@ struct SessionListView: View {
             }
         }
         .listStyle(.plain)
+        .environment(\.defaultMinListRowHeight, 0)   // the sub-chats line is shorter than a row
         .scrollContentBackground(.hidden)
         #if targetEnvironment(macCatalyst)
         .contentMargins(.horizontal, 6, for: .scrollContent)
@@ -416,16 +547,18 @@ struct SessionListView: View {
                     .frame(height: 42)
                     .glassCapsule()
                     .transition(.opacity.combined(with: .scale(scale: 0.95, anchor: .trailing)))
+                    // Glass goes on the button, not in its label: glass in the label takes the tap.
                     Button { closeSearch() } label: {
                         Image(systemName: "xmark").font(.system(size: 15, weight: .semibold))
                             .foregroundStyle(.primary)
                             .frame(width: 42, height: 42)
-                            .glassCircle()
+                            .contentShape(Circle())
                     }
                     .buttonStyle(.plain)
+                    .glassCircle()
                     .accessibilityLabel("Close search")
                 } else {
-                    AppTabBar(selection: Binding(get: { app.appFilter }, set: { app.appFilter = $0 }), badge: badge, usage: app.usage)
+                    AppTabBar(selection: Binding(get: { app.appFilter }, set: { app.appFilter = $0 }), badge: badge, usage: app.usage, ids: app.appIds)
                         .padding(2)
                         .glassCapsule()
                         .transition(.opacity)
@@ -437,9 +570,10 @@ struct SessionListView: View {
                             .font(.system(size: 16, weight: .semibold))
                             .foregroundStyle(search.isEmpty ? Color.primary : Color.accentColor)
                             .frame(width: 46, height: 46)
-                            .glassCircle()
+                            .contentShape(Circle())
                     }
                     .buttonStyle(.plain)
+                    .glassCircle()
                     .accessibilityLabel("Search chats")
                 }
             }
@@ -473,7 +607,17 @@ private struct ListSheets: ViewModifier {
                 Button("Cancel", role: .cancel) { renaming = nil }
                 Button("Save") { if let c = renaming { Task { await app.renameChat(c.id, newTitle) } }; renaming = nil }
             }
-            .sheet(isPresented: $showNew) { NewChatView() }
+            #if targetEnvironment(macCatalyst)
+            // Mac: a new chat starts on the right side of the window (where a chat opens), not in a sheet.
+            .onChange(of: showNew) { _, on in
+                guard on else { return }
+                showNew = false
+                app.path = []
+                app.newChatRequest += 1
+            }
+            #else
+            .fullScreenCover(isPresented: $showNew) { NewChatView() }
+            #endif
             .sheet(isPresented: $addingAssistant) { AssistantCatalog() }
             .sheet(item: $editingAssistant) { a in AssistantEditor(existing: a) }
             .sheet(isPresented: $showSettings) { SettingsView() }
@@ -505,6 +649,8 @@ struct SessionRow: View {
     var unread = false
     var draft: String? = nil
     var showFolder = true
+    var parentTitle: String? = nil   // a sub-chat listed away from the chat that started it
+    var foldBelow = false            // its "sub-chats" line sits right under it
 
     private var bold: Bool {
         if case .needsYou = state { return true }
@@ -518,7 +664,7 @@ struct SessionRow: View {
             let onMac = s.live?.owner != "remote" && s.isWaiting
             return (onMac ? "\(why) \(whereText(s.live?.owner))" : why, .needsYou)
         case .working:
-            var t = "Running \(whereText(s.live?.owner))"
+            var t = s.live?.status == "background" ? (s.live?.background ?? BackgroundWork()).label : "Running \(whereText(s.live?.owner))"
             if let d = shortDuration(since: s.live?.since) { t += " · \(d)" }
             return (t, .working)
         case .active, .idle:
@@ -531,9 +677,11 @@ struct SessionRow: View {
         }
     }
 
+    /// The project, and for a sub-chat away from its parent, which chat started it.
     private var meta: String? {
-        guard showFolder, let f = s.folderName else { return nil }
-        return f
+        let folder = showFolder ? s.folderName : nil
+        guard let p = parentTitle else { return folder }
+        return folder.map { "\($0) · sub-chat of \(p)" } ?? "Sub-chat of \(p)"
     }
 
     var body: some View {
@@ -569,7 +717,7 @@ struct SessionRow: View {
                         .lineLimit(2)
                 }
                 if let meta {
-                    Label(meta, systemImage: "folder")
+                    Label(meta, systemImage: parentTitle == nil ? "folder" : "arrow.turn.down.right")
                         .labelStyle(SmallIconLabel())
                         .font(.caption)
                         .foregroundStyle(.tertiary)
@@ -577,7 +725,8 @@ struct SessionRow: View {
                 }
             }
         }
-        .padding(.vertical, 13)
+        .padding(.top, 13)
+        .padding(.bottom, foldBelow ? 2 : 13)
         .padding(.horizontal, 8)
         .accessibilityElement(children: .combine)
     }

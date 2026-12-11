@@ -1,4 +1,5 @@
 import Foundation
+import Observation
 
 // MARK: - Loose JSON (tool inputs can be anything)
 
@@ -29,6 +30,8 @@ enum JSONValue: Codable, Hashable {
     var string: String? { if case .string(let s) = self { return s }; return nil }
     var bool: Bool? { if case .bool(let b) = self { return b }; return nil }
     var array: [JSONValue]? { if case .array(let a) = self { return a }; return nil }
+    var object: [String: JSONValue]? { if case .object(let o) = self { return o }; return nil }
+    var number: Double? { if case .number(let n) = self { return n }; return nil }
 }
 
 // MARK: - Chats
@@ -39,6 +42,7 @@ struct LiveState: Codable, Hashable {
     var pid: Int?
     var detail: String?    // Claude: what it's waiting for ("dialog open", "input needed"…)
     var since: Double?     // when the status last changed (ms)
+    var background: BackgroundWork?   // status "background": the main agent is done, these still run
 }
 
 struct ChatSummary: Codable, Identifiable, Hashable {
@@ -49,12 +53,15 @@ struct ChatSummary: Codable, Identifiable, Hashable {
     var archived: Bool?
     var source: String?
     var model: String?
+    var chosenModel: String?  // the model picked for this chat under the message box (kept on the Mac)
     var permissionMode: String?
     var live: LiveState?
     var provider: String?
     var modelProvider: String?
-    var project: String?      // the app's own project name (Claude: folder; Codex and Forge: sidebar project)
-    var parentId: String?     // Claude: the chat that started this one (nested under it, as on the Mac)
+    var project: String?      // the app's own project name (Claude: the chat's folder; Codex and Forge: sidebar project)
+    var repo: String?         // the chat's project: its git repo or folder (Codex: its sidebar project)
+    var projectPath: String?  // that project's folder, which tells apart two projects with the same name
+    var parentId: String?     // the chat that started or forked this one (nested under it)
     var preview: String?      // Claude desktop: one-line summary of the last turn
     var outcome: String?      // Claude desktop: how the last turn ended ("completed", "needs_input", "blocked"…)
     var needsAction: String?  // Claude desktop: what it needs from you, if anything
@@ -67,7 +74,7 @@ struct ChatSummary: Codable, Identifiable, Hashable {
     var shortPath: String { (cwd ?? "").replacingOccurrences(of: #"^/Users/[^/]+"#, with: "~", options: .regularExpression) }
     /// Never in the future: the Mac's clock can be a moment ahead of the phone's ("in 0s").
     var lastDate: Date? { lastActivity.map { min(Date(), Date(timeIntervalSince1970: $0 / 1000)) } }
-    var isWorking: Bool { ["running", "starting"].contains(live?.status ?? "") }
+    var isWorking: Bool { ["running", "starting", "background"].contains(live?.status ?? "") }
     var isWaiting: Bool { live?.status == "needs_you" }
     /// When the chat last finished something worth reading (ms).
     var finishedAt: Double { max(turnEndAt ?? 0, lastActivity ?? 0) }
@@ -120,12 +127,15 @@ struct Item: Codable, Hashable, Identifiable {
     var summary: String?
     var toolUseId: String?
     var isError: Bool?
+    /// Pictures: what a tool step returned (on its result), what you attached, or what a model made (kind "image").
+    var imageRefs: [ImageRef]?
     var pending = false       // our own message, still on its way to the Mac
+    var echo = false          // our own message, shown until the Mac's copy of it arrives
 
     var id: UUID { localId }
 
     enum CodingKeys: String, CodingKey {
-        case kind, uuid, text, images, name, summary, toolUseId, isError
+        case kind, uuid, text, images, name, summary, toolUseId, isError, imageRefs
         case toolId = "id"
     }
 }
@@ -136,6 +146,7 @@ struct RunnerInfo: Codable, Hashable {
     var permissionMode: String?
     var model: String?
     var partial: String?
+    var background: BackgroundWork?
 }
 
 struct TranscriptResponse: Codable {
@@ -144,7 +155,22 @@ struct TranscriptResponse: Codable {
     var total: Int?
     var offset: Int?
     var runner: RunnerInfo?
+    var waiting: [WaitingMessage]?
+    var agents: [SubAgent]?
 }
+
+/// A message sent while the chat was working on the Mac; the Mac sends it when that turn ends.
+/// `failed`: it couldn't be sent (`error` says why). It's out of the queue, kept to Retry or dismiss.
+struct WaitingMessage: Codable, Identifiable, Hashable {
+    var qid: String
+    var text: String
+    var images: Int?
+    var error: String?
+    var failed: Bool?
+    var id: String { qid }
+    var didFail: Bool { failed ?? (error != nil) }
+}
+struct WaitingEvent: Codable { var id: String; var items: [WaitingMessage] }
 
 struct TranscriptEvent: Codable {
     var id: String
@@ -158,12 +184,14 @@ struct StateEvent: Codable {
     var state: String
     var model: String?
     var permissionMode: String?
+    var background: BackgroundWork?
 }
 
 struct PartialEvent: Codable { var id: String; var text: String }
 struct ResultEvent: Codable { var id: String; var isError: Bool?; var text: String? }
 struct ErrorEvent: Codable { var id: String?; var message: String }
 
+/// Something a chat is waiting on you for: a permission, a question, a plan, or a tool's form.
 struct Approval: Codable, Identifiable, Hashable {
     var id: String
     var sessionId: String
@@ -173,13 +201,29 @@ struct Approval: Codable, Identifiable, Hashable {
     var blockedPath: String?
     var canAlways: Bool?
     var summary: String?
+    /// "permission", "question", "plan" or "form" (older Macs leave it out).
+    var kind: String?
+    /// More ways to answer than Allow / Always / Deny, e.g. "Always allow commands starting with git status".
+    var choices: [ApprovalChoice]?
+    /// What Always means here when it isn't always (Codex and Forge: "Allow for this chat").
+    var alwaysLabel: String?
 }
 
-extension Approval { var app: String { appForId(sessionId) } }
+struct ApprovalChoice: Codable, Hashable { var id: String; var label: String; var deny: Bool? }
+
+extension Approval {
+    var app: String { appForId(sessionId) }
+    /// The kind of box, also for older Macs that only send the tool.
+    var boxKind: String { kind ?? (tool == "AskUserQuestion" ? "question" : tool == "ExitPlanMode" ? "plan" : "permission") }
+    /// Questions, plans and forms need the whole box: they're opened, not answered from a menu or notification.
+    var needsScreen: Bool { boxKind != "permission" }
+}
+
+struct ApprovalsResponse: Codable { var approvals: [Approval] }
 
 struct ApprovalDone: Codable { var id: String; var sessionId: String? }
 
-struct SendResponse: Codable { var id: String; var forked: Bool?; var duplicate: Bool? }
+struct SendResponse: Codable { var id: String; var forked: Bool?; var duplicate: Bool?; var waiting: Bool? }
 struct NewChatResponse: Codable { var id: String }
 struct FoldersResponse: Codable { var folders: [String]; var home: String? }
 struct BrowseResponse: Codable { var dir: String; var parent: String; var dirs: [String] }
@@ -196,10 +240,25 @@ struct ProviderInfo: Codable, Identifiable, Hashable {
     var defaultMode: String?
     var defaultModel: String?
     var projects: [ProjectInfo]?
+    /// "claude" for every Claude account (a Mac can have several, e.g. Personal and Work).
+    var kind: String?
+    /// A short name for tight spots, e.g. "Work".
+    var short: String?
+    /// Forge only: the Mac's Forge voice line answers, so Forge chats can call Aster.
+    var voice: Bool?
+    /// Effort levels a new chat can pick (Claude), beside the model. Nil or empty: the app has none to pick.
+    var efforts: [Choice]?
 }
 struct ProjectInfo: Codable, Hashable { var label: String; var path: String? }
 struct ProvidersResponse: Codable { var providers: [ProviderInfo] }
 struct OKResponse: Codable { var ok: Bool? }
+/// Settings the Mac keeps (GET/POST /api/settings). Off unless turned on.
+struct MacSettings: Codable {
+    /// Prompts from the Mac's Claude app and Terminal come to the phone even while someone's at the Mac.
+    var macPromptsAtMac: Bool?
+    /// Claude Code guesses your next message after each reply (an extra request on the plan per turn).
+    var suggestions: Bool?
+}
 
 struct LoginState: Codable { var running: Bool?; var url: String?; var output: String? }
 struct AuthResponse: Codable {
@@ -235,27 +294,61 @@ let claudeFallback = ProviderInfo(
     modes: PermissionMode.allCases.map { Choice(id: $0.rawValue, label: $0.label) },
     defaultMode: "default", defaultModel: nil, projects: nil)
 
-/// Chat ids from the other apps carry a prefix: "codex:<id>", "forge:<id>".
+/// The apps the Mac offers, in its order, from /api/providers. A Mac can run Claude Code under more than one
+/// account (say Personal and Work): each is its own app, "claude" and then "claude-…". Until the Mac answers
+/// (or with an older Mac), the usual three. Observable, so icons and names redraw when the list arrives.
+@Observable final class AppCatalog {
+    static let shared = AppCatalog()
+    var ids = ["claude", "codex", "forge"]
+    var names: [String: String] = [:]
+    var shorts: [String: String] = [:]
+
+    static func update(_ providers: [ProviderInfo]) {
+        guard !providers.isEmpty else { return }
+        let c = shared
+        let ids = providers.map(\.id)
+        let names = Dictionary(providers.map { ($0.id, $0.name) }, uniquingKeysWith: { a, _ in a })
+        let shorts = Dictionary(providers.compactMap { p in p.short.map { (p.id, $0) } }, uniquingKeysWith: { a, _ in a })
+        if c.ids != ids { c.ids = ids }
+        if c.names != names { c.names = names }
+        if c.shorts != shorts { c.shorts = shorts }
+    }
+    static var ids: [String] { shared.ids }
+    /// More than one Claude account on this Mac.
+    static var severalClaudes: Bool { shared.ids.filter(isClaudeApp).count > 1 }
+}
+
+var appIds: [String] { AppCatalog.ids }
+
+/// Any Claude account ("claude", "claude-work"…).
+func isClaudeApp(_ app: String) -> Bool { app == "claude" || app.hasPrefix("claude-") }
+
+/// Chat ids from the other apps carry a prefix: "codex:<id>", "forge:<id>", "claude-work:<id>".
+/// The first Claude account's chats have none.
 func appForId(_ id: String) -> String {
-    if id.hasPrefix("codex:") { return "codex" }
-    if id.hasPrefix("forge:") { return "forge" }
+    if let i = id.firstIndex(of: ":") {
+        let p = String(id[..<i])
+        if p == "codex" || p == "forge" || p.hasPrefix("claude-") { return p }
+    }
     return "claude"
 }
 
 func appName(_ app: String) -> String {
+    if let n = AppCatalog.shared.names[app] { return n }
     switch app {
-    case "codex": "Codex"
-    case "forge": "Forge"
-    default: "Claude"
+    case "codex": return "Codex"
+    case "forge": return "Forge"
+    default: return "Claude"
     }
 }
 
-let appIds = ["claude", "codex", "forge"]
+/// The app's short name ("Work"), or its name.
+func appShortName(_ app: String) -> String { AppCatalog.shared.shorts[app] ?? appName(app) }
 
 /// Where a chat was started, as a short tag.
 func sourceTag(_ s: ChatSummary) -> String? {
     switch s.app {
-    case "claude": return s.source == "desktop" ? "Desktop" : s.source == "remote" ? "Remote" : "CLI"
+    case let a where isClaudeApp(a): return s.source == "desktop" ? "Desktop" : s.source == "remote" ? "Remote" : "CLI"
     case "codex", "forge":
         switch s.source {
         case "app": return s.app == "forge" ? "Forge app" : "Codex app"
@@ -273,6 +366,7 @@ func statusLabel(_ live: LiveState?) -> String {
     case "running": "Working"
     case "needs_you": "Needs you"
     case "starting": "Starting"
+    case "background": (live?.background ?? BackgroundWork()).label
     case nil: ""
     default: "Active"
     }
@@ -343,6 +437,8 @@ struct AssistantInfo: Codable, Identifiable, Hashable {
     var status: String?       // chat assistants: "ready" / "offline"
     var models: [String]?     // chat assistants: the models its endpoint offers
     var error: String?
+    /// Aster only: her voice line answers, so she can be called (the same call as from a Forge chat).
+    var voice: Bool?
 
     var isChat: Bool { kind == "chat" || kind == "aster" }
     /// Forge's Aster: one ongoing conversation kept on the Mac (texts, calls and jobs).

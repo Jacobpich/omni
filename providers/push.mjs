@@ -174,8 +174,9 @@ export class ChatWatcher {
       this.prev.set(c.id, st);
       if (!this.seeded) { if (st === 'running' || st === 'starting') this.ran.set(c.id, true); continue; }
       const name = c.title || 'A chat';
-      const app = c.provider === 'codex' || c.id.startsWith('codex:') ? 'Codex' : c.provider === 'forge' || c.id.startsWith('forge:') ? 'Forge' : 'Claude Code';
-      if (st === 'running' || st === 'starting') { this.ran.set(c.id, true); this.ending.delete(c.id); continue; }
+      const app = c.providerName || (c.provider === 'codex' || c.id.startsWith('codex:') ? 'Codex' : c.provider === 'forge' || c.id.startsWith('forge:') ? 'Forge' : 'Claude Code');
+      // Waiting on its background agents still counts as running: one "finished" when all of it is done.
+      if (st === 'running' || st === 'starting' || st === 'background') { this.ran.set(c.id, true); this.ending.delete(c.id); continue; }
       if (st === 'needs_you') {
         this.ending.delete(c.id);
         // An approval already sent its own push (with Approve/Deny); don't cover it with a plain one.

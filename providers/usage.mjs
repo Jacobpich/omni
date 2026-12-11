@@ -11,7 +11,7 @@ const pct = (v) => (typeof v === 'number' && isFinite(v) ? Math.max(0, Math.min(
 
 // Claude: asked of Claude Code itself (the SDK's /usage request), so Omni never touches the Claude login.
 // Starts Claude Code without a prompt, reads the plan windows, and closes it — no tokens are spent.
-async function claude(bin) {
+async function claude(bin, acct) {
   const { query } = await import('@anthropic-ai/claude-agent-sdk');
   let release;
   const idle = { [Symbol.asyncIterator]() { return { next: () => new Promise((r) => { release = r; }) }; } };
@@ -19,6 +19,8 @@ async function claude(bin) {
   const timer = setTimeout(() => ac.abort(), 20000);
   const env = { ...process.env };
   for (const k of Object.keys(env)) if (k === 'CLAUDECODE' || k.startsWith('CLAUDE_CODE_')) delete env[k];
+  // Each Claude account has its own folder and sign-in (see claudeAccounts in server.mjs).
+  if (acct?.custom) env.CLAUDE_CONFIG_DIR = acct.dir; else if (acct) delete env.CLAUDE_CONFIG_DIR;
   const q = query({ prompt: idle, options: { cwd: os.tmpdir(), persistSession: false, abortController: ac, env, ...(bin ? { pathToClaudeCodeExecutable: bin } : {}) } });
   try {
     const u = await q.usage_EXPERIMENTAL_MAY_CHANGE_DO_NOT_RELY_ON_THIS_API_YET({ skipBehaviors: true });
@@ -52,16 +54,25 @@ async function codex() {
 }
 
 export class Usage {
-  constructor({ claudeBin } = {}) { this.claudeBin = claudeBin; this.last = {}; this.at = 0; this.busy = null; }
+  /// claudeAccounts: [{ id, custom, dir }] with separate Claude accounts on; each one's numbers are under its id
+  /// ("claude", "claude-work"…). Without it, there's one Claude, run with the server's own environment.
+  constructor({ claudeBin, claudeAccounts } = {}) {
+    this.claudeBin = claudeBin; this.accounts = claudeAccounts?.length ? claudeAccounts : [{ id: 'claude' }];
+    this.last = {}; this.at = 0; this.busy = null;
+  }
 
   /// Cached for 5 minutes; a failed read keeps the last good numbers.
   async get(fresh = false) {
     if (!fresh && Date.now() - this.at < 5 * 60e3) return this.last;
     if (!this.busy) {
       this.busy = (async () => {
-        const [c, x] = await Promise.allSettled([claude(this.claudeBin?.()), codex()]);
+        const bin = this.claudeBin?.();
+        const [x, ...cs] = await Promise.allSettled([codex(), ...this.accounts.map((a) => claude(bin, a.dir ? a : null))]);
         const next = { ...this.last };
-        if (c.status === 'fulfilled') { if (c.value) next.claude = c.value; else delete next.claude; }
+        cs.forEach((c, i) => {
+          const id = this.accounts[i].id;
+          if (c.status === 'fulfilled') { if (c.value) next[id] = c.value; else delete next[id]; }
+        });
         if (x.status === 'fulfilled') { if (x.value) next.codex = x.value; else delete next.codex; }
         this.last = next; this.at = Date.now();
         return next;

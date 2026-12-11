@@ -32,6 +32,11 @@ Put **Omni** in Applications and open it.
 
 The chat list sits on the left and the open chat on the right. Return sends, Shift-Return starts a new line, and ⌘N starts a new chat.
 
+The chat list puts chats that need you and running chats on top, then every other chat, newest first. A chat that another chat started or forked (the Claude app's "start session" and hand-offs, a Codex fork) is folded under it as a sub-chat: click "3 sub-chats" to show them, newest first. A chat's place counts its sub-chats, so a busy sub-chat brings it up; a sub-chat that needs you or is running shows at the top instead, saying which chat started it.
+
+### Several Claude accounts
+If this Mac runs Claude Code under more than one account (each with its own `CLAUDE_CONFIG_DIR`, say Personal and Work), turn on **Separate Claude accounts** in Omni Connect › Settings › AI tools and add each account's folder. Each one then gets its own tab, chats, sign-in and usage on the phone. It's off unless you turn it on; Apply restarts the server.
+
 ### Notifications
 To get notifications on the lock screen, the Mac needs the Apple Push key of whoever publishes your copy of the iPhone app: a file named `AuthKey_XXXXXXXXXX.p8`, plus that developer's Team ID. Add them in Omni Connect › Settings › Notifications. Each Mac sends its own notifications straight to Apple.
 
@@ -56,10 +61,11 @@ The app bundles Node and the server, but **not** Claude Code: it uses the Claude
 `Local.xcconfig` is ignored by git, so your team and IDs stay out of the repo.
 
 ## What you can do
-- See all chats from Claude Code, Codex and OpenCode, grouped by Active now / Today / This week, with search and filters.
+- See all chats from Claude Code, Codex and OpenCode, newest first, with sub-chats folded under the chat that started them, plus search and filters.
 - Read any chat live, including ones running on the Mac right now.
 - Send messages and photos, start new chats in any folder, and pick the model and permission mode.
-- Approve or deny tool use, answer questions, and approve plans from the phone.
+- Approve or deny tool use, answer questions, approve plans and fill in what an MCP tool asks for, from the phone. Waiting chats show in the list's Needs you group.
+- With Settings › Notifications › Also prompts from the Mac's Claude app on, prompts from Claude chats in the Mac app or a terminal show in Omni too (Omni adds a hook to Claude Code's settings).
 - Stop a running turn. Chat with local models and web assistants.
 
 ## Run the server without the Mac app
@@ -77,6 +83,8 @@ Environment variables: `OMNI_DATA_DIR` (data folder), `OMNI_EDITION` (`connect` 
 - **Codex** (`providers/codex.mjs`) reads chats with `codex app-server` and runs a chat with an app-server of its own. Codex lets only one program write to a chat at a time: if the Codex app or a terminal has it open, close it there or use **Send as a copy**.
 - **OpenCode** (`providers/opencode.mjs`) talks to the OpenCode background service and starts it if needed. OpenCode chats are shared live between the OpenCode app and the phone.
 - To turn one off, set `"codex": false` or `"opencode": false` in the data folder's `config.json` and restart.
+- **Calls to Aster** (`providers/voice.mjs`): if the Mac runs Forge's voice line (`forge-voice`), Forge chats get a phone button. The phone opens `/api/voice/forge` with its Omni key, and the server passes the call through to the voice line with Forge's own token (`~/.forge/ws-token`). The button shows only while the voice line answers `GET /health`. It looks on the Mac's Tailscale address, then 127.0.0.1; set `"forgeVoiceHost"` in `config.json` to use another.
+- **Installing from the Apps page** (`providers/apps.mjs`): iOS installs only from HTTPS, so Tailscale Serve has to forward the app hub's `/apps` folder. Run once on the Mac: `tailscale serve --bg --set-path /clauderemote/apps http://127.0.0.1:8798/apps` (8798 is Omni Connect's port). Forward only `/apps`, not the whole server: Serve's requests come from 127.0.0.1, which the Mac-only pages trust. The server checks that an address really reaches it before it hands out install links; until one does, each app's page opens straight from the server and shows that command. Set `"publicURL"` in `config.json` to use another HTTPS address.
 
 ## Security
 - The server listens only on 127.0.0.1 and the Mac's Tailscale address, never on your Wi-Fi network.

@@ -10,6 +10,10 @@ import { promisify } from 'node:util';
 
 const run = promisify(execFile);
 const HOME = os.homedir();
+// Where each Claude account keeps its transcripts, and the prefix its chat ids carry in Omni (server.mjs sets these).
+let claudeProjectDirs = [{ prefix: '', dir: path.join(HOME, '.claude/projects') }];
+export function setClaudeProjectDirs(list) { if (Array.isArray(list) && list.length) claudeProjectDirs = list; }
+
 const URL_RE = /https:\/\/[a-z0-9-]+(?:\.[a-z0-9-]+)*\.ts\.net(?::\d+)?[^\s"'`<>()\[\]\\*]*/gi;
 
 export class LinkFinder {
@@ -35,15 +39,17 @@ export class LinkFinder {
   async scan() {
     const before = JSON.stringify([this.files, Object.keys(this.hits).length]);
     // Claude: one transcript per chat; the file name is the chat id.
-    for (const dir of await ls(path.join(HOME, '.claude/projects'))) {
-      const d = path.join(HOME, '.claude/projects', dir);
-      for (const f of await ls(d)) {
-        if (!f.endsWith('.jsonl')) continue;
-        const id = f.slice(0, -6);
-        await this.readNew(path.join(d, f), (j) => {
-          if (j.type !== 'assistant' || !Array.isArray(j.message?.content)) return;
-          for (const c of j.message.content) if (c.type === 'text') this.add(j.sessionId || id, c.text, Date.parse(j.timestamp));
-        });
+    for (const { prefix, dir: root } of claudeProjectDirs) {
+      for (const dir of await ls(root)) {
+        const d = path.join(root, dir);
+        for (const f of await ls(d)) {
+          if (!f.endsWith('.jsonl')) continue;
+          const id = f.slice(0, -6);
+          await this.readNew(path.join(d, f), (j) => {
+            if (j.type !== 'assistant' || !Array.isArray(j.message?.content)) return;
+            for (const c of j.message.content) if (c.type === 'text') this.add(prefix + (j.sessionId || id), c.text, Date.parse(j.timestamp));
+          });
+        }
       }
     }
     // Codex and Forge (a Codex build): rollout files named ...-<thread id>.jsonl (older compressed ones are skipped).

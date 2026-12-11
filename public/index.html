@@ -73,6 +73,9 @@
         <label id="modeLabel">Permissions
           <select id="modeSel"></select>
         </label>
+        <label id="modelLabel">Model
+          <select id="modelSel"></select>
+        </label>
         <button id="renameBtn">Rename</button>
         <button id="copyIdBtn">Copy session ID</button>
         <button id="releaseBtn">Release to Mac app</button>
@@ -91,6 +94,14 @@
     </div>
   </main>
 </div>
+
+<aside id="agentPanel" class="agent-panel hidden" aria-label="Agent">
+  <header class="bar">
+    <div class="chat-title"><div id="agentTitle" class="title"></div><div id="agentSub" class="sub"></div></div>
+    <button id="agentClose" class="icon-btn" aria-label="Close">✕</button>
+  </header>
+  <div id="agentBody" class="transcript"></div>
+</aside>
 
 <div id="sheet" class="sheet hidden">
   <div class="sheet-card" id="sheetCard"></div>

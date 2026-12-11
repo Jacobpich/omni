@@ -55,6 +55,29 @@ struct Assistant: Decodable, Identifiable {
 
 struct PairCode: Decodable { let code: String; let expiresAt: Double; let url: String?; let link: String }
 
+/// One Claude Code sign-in on this Mac: its folder (CLAUDE_CONFIG_DIR) and, if it has one, its Claude app's folder.
+struct ClaudeAccount: Codable, Equatable {
+    var name: String
+    var short: String?
+    var dir: String
+    var appDir: String?
+}
+
+/// A Claude Code folder the server found on this Mac, with a name to start from.
+struct FoundClaude: Decodable, Hashable {
+    let dir: String
+    let appDir: String?
+    let name: String?
+    let short: String?
+}
+
+/// "Separate Claude accounts" as saved in config.json; the server goes by it from its next start.
+struct ClaudeAccountsSetting: Decodable {
+    let on: Bool
+    let accounts: [ClaudeAccount]
+    let found: [FoundClaude]?
+}
+
 struct APIError: LocalizedError {
     let message: String
     var errorDescription: String? { message }
@@ -121,4 +144,19 @@ struct AdminAPI {
     }
 
     func removeAssistant(_ id: String) async throws { _ = try await request("api/assistants/\(id)/delete", method: "POST") }
+
+    func claudeAccounts() async throws -> ClaudeAccountsSetting {
+        try decode(ClaudeAccountsSetting.self, try await request("api/admin/claude-accounts"))
+    }
+
+    /// Saves the setting; the server checks it and answers with what it saved.
+    func setClaudeAccounts(on: Bool, accounts: [ClaudeAccount]) async throws -> ClaudeAccountsSetting {
+        let list: [[String: Any]] = accounts.map { a in
+            var d: [String: Any] = ["name": a.name, "dir": a.dir]
+            if let s = a.short, !s.isEmpty { d["short"] = s }
+            if let s = a.appDir, !s.isEmpty { d["appDir"] = s }
+            return d
+        }
+        return try decode(ClaudeAccountsSetting.self, try await request("api/admin/claude-accounts", method: "POST", body: ["on": on, "accounts": list]))
+    }
 }

@@ -13,32 +13,47 @@ extension Color {
         switch id {
         case "codex": Color(red: 0.42, green: 0.48, blue: 1.0)
         case "forge": Color(red: 0.96, green: 0.65, blue: 0.14)
+        case let a where a.hasPrefix("claude-"): Color(red: 0.30, green: 0.62, blue: 0.58)   // a second Claude account
         default: Color(red: 0.85, green: 0.47, blue: 0.34)
         }
     }
 }
 
-/// The app's own icon (Claude, Codex, Forge), or a grid for "all".
+/// The app's own icon (Claude, Codex, Forge), or a grid for "all". With more than one Claude account on the
+/// Mac, each Claude icon carries its account's first letter ("P", "W") so the tabs tell them apart.
 struct AppIcon: View {
     let app: String
     var size: CGFloat = 24
+    /// Off for things that only borrow an app's look (an assistant shown with Claude's icon).
+    var showsAccount = true
 
     var body: some View {
         Group {
-            if appIds.contains(app) {
-                Image("App-\(app)")
+            if appIds.contains(app) || isClaudeApp(app) {
+                Image(isClaudeApp(app) ? "App-claude" : "App-\(app)")
                     .resizable()
                     .interpolation(.high)
                     .scaledToFill()
                     .frame(width: size, height: size)
                     .clipShape(RoundedRectangle(cornerRadius: size * 0.24, style: .continuous))
+                    .overlay(alignment: .bottomTrailing) {
+                        if showsAccount && isClaudeApp(app) && AppCatalog.severalClaudes, let letter = appShortName(app).first {
+                            Text(String(letter).uppercased())
+                                .font(.system(size: max(7, size * 0.36), weight: .heavy))
+                                .foregroundStyle(.white)
+                                .frame(width: max(10, size * 0.5), height: max(10, size * 0.5))
+                                .background(Color.app(app), in: Circle())
+                                .overlay(Circle().stroke(Color(.systemBackground), lineWidth: max(1, size * 0.05)))
+                                .offset(x: size * 0.14, y: size * 0.14)
+                        }
+                    }
             } else {
                 Image(systemName: "square.grid.2x2.fill")
                     .font(.system(size: size * 0.72, weight: .semibold))
                     .frame(width: size, height: size)
             }
         }
-        .accessibilityLabel(appIds.contains(app) ? appName(app) : "All apps")
+        .accessibilityLabel(appIds.contains(app) || isClaudeApp(app) ? appName(app) : "All apps")
     }
 }
 
@@ -60,11 +75,12 @@ struct AppTabBar: View {
     @Binding var selection: String
     let badge: (String) -> (Int, Color)
     var usage: [String: AppUsage] = [:]
+    var ids: [String] = appIds
     @Namespace private var ns
 
     var body: some View {
         HStack(spacing: 2) {
-            ForEach(["all"] + appIds, id: \.self) { id in
+            ForEach(["all"] + ids, id: \.self) { id in
                 let on = selection == id
                 Button {
                     withAnimation(.snappy(duration: 0.25)) { selection = id }

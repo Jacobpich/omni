@@ -33,6 +33,8 @@ final class AppModel {
     var usage: [String: AppUsage] = (try? JSONDecoder().decode([String: AppUsage].self, from: UserDefaults.standard.data(forKey: "usage") ?? Data())) ?? [:]
     private var usageAt = Date.distantPast
     var debugShowNew = false   // `-new` launch argument (testing): opens the New chat sheet
+    /// Mac: bumped by New chat (⌘N); the new-chat view on the right takes the cursor.
+    var newChatRequest = 0
     /// Which app's chats the list shows: "all", "claude", "codex" or "forge".
     var appFilter: String = UserDefaults.standard.string(forKey: "appFilter") ?? "all" {
         didSet { UserDefaults.standard.set(appFilter, forKey: "appFilter") }
@@ -86,6 +88,8 @@ final class AppModel {
     var listFilter: String = UserDefaults.standard.string(forKey: "listFilter") ?? "all" {
         didSet { UserDefaults.standard.set(listFilter, forKey: "listFilter") }
     }
+    /// Chats whose sub-chats are shown in the list (they're folded away until you tap "3 sub-chats").
+    var expandedChats: Set<String> = []
 
     /// Show each command, file read and search in chats. Off: only the conversation, plus one line saying what it's doing.
     var showTools: Bool = UserDefaults.standard.bool(forKey: "showTools") {
@@ -266,12 +270,17 @@ final class AppModel {
         Task { await refresh(); await checkAuth(); await loadProviders(); await setupNotifications() }
         Task { await loadApps(); await loadApps(phone: true) }   // cached list first, then what the phone has now
         streamTask = Task { [weak self] in
-            var delay: UInt64 = 1
+            var delay: UInt64 = 1, reconnect = false
             while !Task.isCancelled {
                 do {
                     for try await (event, data) in api.events(session: nil) {
                         guard let self else { return }
-                        if !self.connected { self.connected = true; delay = 1; await self.refresh() }
+                        if !self.connected {
+                            self.connected = true; delay = 1; await self.refresh(); await self.syncApprovals()
+                            // Back after a drop: the Mac's server may have restarted with other apps (say a Claude account turned on).
+                            if reconnect { await self.loadProviders() }
+                            reconnect = true
+                        }
                         self.handleGlobal(event, data)
                     }
                 } catch {}
@@ -285,6 +294,7 @@ final class AppModel {
             while !Task.isCancelled {
                 try? await Task.sleep(nanoseconds: 15_000_000_000)
                 await self?.refresh()
+                await self?.syncApprovals()
             }
         }
     }
@@ -314,6 +324,15 @@ final class AppModel {
     func addApproval(_ a: Approval) {
         if approvals[a.id] == nil { UINotificationFeedbackGenerator().notificationOccurred(.warning) }
         approvals[a.id] = a
+    }
+
+    /// Drops boxes that were answered somewhere else (the Mac, another phone) while this one wasn't listening.
+    func syncApprovals() async {
+        guard let api else { return }
+        let before = Set(approvals.keys)
+        guard let r: ApprovalsResponse = try? await api.get("/api/approvals") else { return }   // an older Mac
+        let waiting = Set(r.approvals.map(\.id))
+        for id in before.subtracting(waiting) { approvals[id] = nil }
     }
 
     func refresh() async {
@@ -398,11 +417,19 @@ final class AppModel {
     /// Models and modes for Claude, Codex and Forge, as this Mac has them set up.
     func loadProviders() async {
         guard let api else { return }
-        if let r: ProvidersResponse = try? await api.get("/api/providers") { providers = r.providers }
+        if let r: ProvidersResponse = try? await api.get("/api/providers") {
+            AppCatalog.update(r.providers)
+            providers = r.providers
+            // A tab for an app this Mac no longer has (a removed Claude account) falls back to all chats.
+            if appFilter != "all" && !appIds.contains(appFilter) { appFilter = "all" }
+        }
     }
 
+    /// The apps' tabs, in the Mac's order. Reading `providers` keeps views up to date when the list arrives.
+    var appIds: [String] { providers.isEmpty ? AppCatalog.ids : providers.map(\.id) }
+
     func provider(_ id: String) -> ProviderInfo? {
-        providers.first { $0.id == id } ?? (id == "claude" ? claudeFallback : nil)
+        providers.first { $0.id == id } ?? (isClaudeApp(id) ? claudeFallback : nil)
     }
 
     func checkAuth() async {
@@ -410,11 +437,15 @@ final class AppModel {
         if let a: AuthResponse = try? await api.get("/api/auth") { loggedIn = a.loggedIn }
     }
 
-    func answer(_ a: Approval, decision: String, message: String? = nil, answers: [String: String]? = nil) async {
+    /// `answerLists` has each pick of a question on its own (Codex and Forge want them that way); `content` is a form's values.
+    func answer(_ a: Approval, decision: String, message: String? = nil, answers: [String: String]? = nil,
+                answerLists: [String: [String]]? = nil, content: [String: JSONValue]? = nil) async {
         guard let api else { return }
         var body: [String: Any] = ["decision": decision]
         if let message, !message.isEmpty { body["message"] = message }
         if let answers { body["answers"] = answers }
+        if let answerLists { body["answerLists"] = answerLists }
+        if let content, let d = try? JSONEncoder().encode(content), let o = try? JSONSerialization.jsonObject(with: d) { body["content"] = o }
         approvals[a.id] = nil
         do { let _: OKResponse = try await api.post("/api/approvals/\(a.id)", body) }
         catch { lastError = error.localizedDescription }
@@ -440,9 +471,10 @@ final class AppModel {
     }
 
     func approvalText(_ a: Approval) -> String {
-        switch a.tool {
-        case "AskUserQuestion": return "Has a question for you"
-        case "ExitPlanMode": return "Plan ready for your OK"
+        switch a.boxKind {
+        case "question": return "Has a question for you"
+        case "plan": return "Plan ready for your OK"
+        case "form": return a.title ?? "Needs your answer"
         default: return a.title ?? "Wants to use \(a.tool)"
         }
     }
@@ -489,6 +521,19 @@ final class AppModel {
         if let r: PushStatus = try? await api.get("/api/push") { push = r }
         struct HookState: Codable { var enabled: Bool }
         approveFromMac = (try? await api.get("/api/push/approvals", as: HookState.self))?.enabled
+        macSettings = try? await api.get("/api/settings", as: MacSettings.self)
+    }
+
+    /// Settings kept on the Mac (nil: this Mac's Omni is too old to have them).
+    var macSettings: MacSettings?
+
+    func setMacSetting(_ key: String, _ on: Bool) async {
+        guard let api else { return }
+        let before = macSettings
+        if key == "macPromptsAtMac" { macSettings?.macPromptsAtMac = on }
+        if key == "suggestions" { macSettings?.suggestions = on }
+        do { macSettings = try await api.post("/api/settings", [key: on], as: MacSettings.self) }
+        catch { macSettings = before; lastError = error.localizedDescription }
     }
 
     /// Whether prompts from the Claude app and Terminal on the Mac come to the phone while nobody's at the Mac

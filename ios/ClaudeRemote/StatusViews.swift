@@ -159,24 +159,22 @@ func toolGroupLabel(_ names: [String?]) -> String {
 }
 
 
-/// Short names and looks for permission modes, for the chip under the message box.
-func modeShort(_ id: String, _ label: String) -> String {
-    switch id {
-    case "default": return "Ask first"
-    case "acceptEdits": return "Auto-edit"
-    case "plan": return "Plan"
-    case "auto": return "Auto"
-    case "bypassPermissions": return "Bypass"
-    case "dontAsk": return "Don't ask"
-    default: return label
+/// How a permission mode looks under the message box: a shield whose color says how freely the chat acts, as in
+/// the Codex app. Orange asks first, red asks nothing. Codex and Forge use other ids ("auto" there asks first).
+func modeLook(_ id: String, app: String) -> (icon: String, color: Color) {
+    if !isClaudeApp(app) {
+        switch id {
+        case "auto": return ("exclamationmark.shield", .orange)
+        case "read-only": return ("lock.shield", .blue)
+        case "full-access": return ("shield.slash", .red)
+        default: return ("shield", .secondary)   // the app's own config decides
+        }
     }
-}
-func modeLook(_ id: String) -> (icon: String, color: Color) {
     switch id {
-    case "acceptEdits": return ("pencil", .primary)
+    case "acceptEdits": return ("checkmark.shield", .primary)
     case "plan": return ("list.bullet.clipboard", .blue)
-    case "auto": return ("bolt.fill", .green)
-    case "bypassPermissions", "dontAsk": return ("exclamationmark.shield.fill", .orange)
-    default: return ("hand.raised", .secondary)
+    case "auto": return ("bolt.shield", .green)
+    case "bypassPermissions", "dontAsk": return ("shield.slash", .red)
+    default: return ("exclamationmark.shield", .orange)
     }
 }

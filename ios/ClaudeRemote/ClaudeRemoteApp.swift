@@ -66,8 +66,8 @@ struct RootView: View {
                     .navigationSplitViewColumnWidth(min: 380, ideal: 420, max: 600)
             } detail: {
                 NavigationStack(path: $app.path) {
-                    ContentUnavailableView("Pick a chat", systemImage: "bubble.left.and.bubble.right",
-                                           description: Text("Or start a new one with ⌘N."))
+                    // With no chat open, the right side is a new chat, ready to type into.
+                    NewChatView(embedded: true)
                         // Only one chat is ever open on the right, so there's nothing to go back to.
                         .navigationDestination(for: String.self) { id in destination(id).navigationBarBackButtonHidden(true) }
                 }

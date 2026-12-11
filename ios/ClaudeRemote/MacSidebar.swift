@@ -56,25 +56,50 @@ struct MacSidebarHeader: View {
     }
 
     private var searchRow: some View {
-        HStack(spacing: 10) {
-            Image(systemName: "magnifyingglass").frame(width: 22).foregroundStyle(.secondary)
-            TextField("Search chats", text: $search)
-                .textFieldStyle(.plain)
-                .focused(searching)
-                .autocorrectionDisabled()
-                .onKeyPress(.escape) { search = ""; searching.wrappedValue = false; return .handled }
-            if !search.isEmpty {
-                Button { search = "" } label: { Image(systemName: "xmark.circle.fill") }
-                    .buttonStyle(.plain).foregroundStyle(.secondary)
-                    .accessibilityLabel("Clear search")
-            } else {
-                Text("⌘F").font(.caption).foregroundStyle(.tertiary)
+        HStack(spacing: 4) {
+            HStack(spacing: 10) {
+                Image(systemName: "magnifyingglass").frame(width: 22).foregroundStyle(.secondary)
+                TextField("Search chats", text: $search)
+                    .textFieldStyle(.plain)
+                    .focused(searching)
+                    .autocorrectionDisabled()
+                    .onKeyPress(.escape) { search = ""; searching.wrappedValue = false; return .handled }
+                if !search.isEmpty {
+                    Button { search = "" } label: { Image(systemName: "xmark.circle.fill") }
+                        .buttonStyle(.plain).foregroundStyle(.secondary)
+                        .accessibilityLabel("Clear search")
+                } else {
+                    Text("⌘F").font(.caption).foregroundStyle(.tertiary)
+                }
             }
+            .font(.body)
+            .padding(.horizontal, 10).frame(height: 34)
+            .background(Color.primary.opacity(searching.wrappedValue ? 0.08 : 0.04), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+            listMenu
         }
-        .font(.body)
-        .padding(.horizontal, 10).frame(height: 34)
-        .background(Color.primary.opacity(searching.wrappedValue ? 0.08 : 0.04), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
         .padding(.vertical, 2)
+    }
+
+    /// Which chats the list shows; also in Settings.
+    private var listMenu: some View {
+        Menu {
+            Picker("Show", selection: Binding(get: { app.listFilter }, set: { app.listFilter = $0 })) {
+                Text("Recent chats").tag("all")
+                Text("Running or needs you").tag("active")
+                Text("Archived chats").tag("archived")
+            }
+            .pickerStyle(.inline)
+        } label: {
+            Image(systemName: app.listFilter == "all" ? "line.3.horizontal.decrease" : "line.3.horizontal.decrease.circle.fill")
+                .foregroundStyle(app.listFilter == "all" ? Color.secondary : Color.accentColor)
+                .frame(width: 34, height: 34)
+                .contentShape(Rectangle())
+        }
+        .menuIndicator(.hidden)
+        .buttonStyle(.plain)
+        .fixedSize()
+        .help("Filter chats")
+        .accessibilityLabel("Filter chats")
     }
 
     /// Which app's chats to show, one roomy row each: icon, name, this week's plan usage, and a count of
@@ -82,7 +107,7 @@ struct MacSidebarHeader: View {
     private var appRows: some View {
         VStack(alignment: .leading, spacing: 2) {
             Text("APPS").font(.caption2.weight(.semibold)).foregroundStyle(.secondary).padding(.leading, 10).padding(.bottom, 2)
-            ForEach(["all"] + appIds, id: \.self) { id in
+            ForEach(["all"] + app.appIds, id: \.self) { id in
                 let on = app.appFilter == id
                 let (n, color) = badge(id)
                 let week = app.usage[id]?.week?.used

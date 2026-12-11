@@ -31,23 +31,50 @@ async function api(path, opts = {}) {
 // ---------- state ----------
 const S = {
   sessions: [], filter: 'all', app: localStorage.getItem('cr_app') || 'all', search: '', current: null, items: [], showFrom: 0,
+  // Chats whose sub-chats are shown (they're folded away until you click "3 sub-chats").
+  expanded: new Set(),
   runner: null, partial: '', approvals: new Map(), es: null, globalEs: null, attachments: [], auth: null,
   providers: null,
 };
 
 // ---------- apps (Claude / Codex / Forge) ----------
 const APP_NAMES = { claude: 'Claude', codex: 'Codex', forge: 'Forge' };
+// A Mac can run Claude Code under more than one account (Personal, Work…): each is its own app, "claude"
+// and then "claude-…", and their chat ids start with "claude-…:".
+const isClaude = (a) => a === 'claude' || String(a || '').startsWith('claude-');
+const severalClaudes = () => (S.providers || []).filter((p) => isClaude(p.id)).length > 1;
+/// CSS class for an app's color: the first Claude account is "claude", the others "claude2".
+const appClass = (a) => (isClaude(a) && a !== 'claude' ? 'claude2' : a);
 const FALLBACK_PROVIDERS = [{
   id: 'claude', name: 'Claude', available: true, defaultMode: 'default',
   models: [{ id: '', label: 'Default' }, { id: 'claude-opus-5-5', label: 'Opus 5.5' }, { id: 'claude-sonnet-5-5', label: 'Sonnet 5.5' }, { id: 'claude-haiku-5-5', label: 'Haiku 5.5' }, { id: 'claude-fable-5-2', label: 'Fable 5.2' }],
   modes: [{ id: 'default', label: 'Ask before acting' }, { id: 'acceptEdits', label: 'Auto-accept edits' }, { id: 'plan', label: 'Plan only' }, { id: 'auto', label: 'Auto' }, { id: 'bypassPermissions', label: 'Bypass all (careful)' }],
 }];
-const appOf = (s) => s?.provider || (String(s?.id || '').match(/^(codex|forge):/)?.[1]) || 'claude';
+const appOf = (s) => s?.provider || (String(s?.id || '').match(/^(codex|forge|claude-[\w-]+):/)?.[1]) || 'claude';
 const appName = (s) => APP_NAMES[typeof s === 'string' ? s : appOf(s)] || 'Claude';
-const providerInfo = (id) => (S.providers || FALLBACK_PROVIDERS).find((p) => p.id === id) || (id === 'claude' ? FALLBACK_PROVIDERS[0] : null);
+/// Each app's replies in its own typeface (style.css, "face-…"): every Claude account's in a serif, Codex's in
+/// the system sans, Forge's as Forge's own app sets them. The class goes on the chat, or the sub-agent panel.
+const FACES = ['face-claude', 'face-codex', 'face-forge'];
+function setFace(el, app) {
+  el.classList.remove(...FACES);
+  el.classList.add(isClaude(app) ? 'face-claude' : app === 'forge' ? 'face-forge' : 'face-codex');
+}
+const providerInfo = (id) => (S.providers || FALLBACK_PROVIDERS).find((p) => p.id === id) || (isClaude(id) ? FALLBACK_PROVIDERS[0] : null);
 const enc = (id) => encodeURIComponent(id);
 async function loadProviders() {
   try { S.providers = (await api('/api/providers')).providers; } catch { if (!S.providers) S.providers = null; }
+  if (S.providers) {
+    for (const p of S.providers) APP_NAMES[p.id] = p.name;
+    // One tab per app the Mac has, in its order (two Claude accounts make two tabs).
+    const tabs = $('#appTabs');
+    const want = ['all', ...S.providers.map((p) => p.id)];
+    if ([...tabs.querySelectorAll('button')].map((b) => b.dataset.p).join() !== want.join()) {
+      tabs.innerHTML = want.map((id) => id === 'all' ? '<button data-p="all">All</button>'
+        : `<button data-p="${esc(id)}"><span class="pdot ${appClass(id)}"></span>${esc(S.providers.find((p) => p.id === id)?.short || APP_NAMES[id])}</button>`).join('');
+      if (!want.includes(S.app)) { S.app = 'all'; localStorage.setItem('cr_app', S.app); }
+      if (typeof renderList === 'function') renderList();
+    }
+  }
   return S.providers || FALLBACK_PROVIDERS;
 }
 
@@ -125,11 +152,17 @@ function ago(t) {
   return new Date(t).toLocaleDateString(undefined, { month: 'short', day: 'numeric' });
 }
 const shortPath = (p) => (p || '').replace(/^\/Users\/[^/]+/, '~');
-const statusLabel = (live) => !live ? '' : live.status === 'running' ? 'Working' : live.status === 'needs_you' ? 'Needs you' : live.status === 'starting' ? 'Starting' : 'Open';
+const statusLabel = (live) => !live ? '' : live.status === 'running' ? 'Working' : live.status === 'needs_you' ? 'Needs you' : live.status === 'starting' ? 'Starting' : live.status === 'background' ? bgLabel(live.background) : 'Open';
+/** "Waiting on 3 agents": the main agent is done and only background work runs. */
+function bgLabel(bg) {
+  const n = (k, one) => `${k} ${one}${k === 1 ? '' : 's'}`;
+  const parts = [bg?.agents && n(bg.agents, 'agent'), bg?.tasks && n(bg.tasks, 'task')].filter(Boolean);
+  return parts.length ? `Waiting on ${parts.join(' and ')}` : 'Waiting on background work';
+}
 const ownerLabel = (o) => ({ desktop: 'Mac app', cli: 'Terminal', remote: 'Remote', 'codex-app': 'Codex app', 'forge-app': 'Forge', shared: 'Mac' }[o] || '');
 function sourceTag(s) {
   const a = appOf(s);
-  if (a === 'claude') return s.source === 'desktop' ? 'Desktop' : s.source === 'remote' ? 'Remote' : 'CLI';
+  if (isClaude(a)) return s.source === 'desktop' ? 'Desktop' : s.source === 'remote' ? 'Remote' : 'CLI';
   if (a === 'codex') return { app: 'Codex app', cli: 'CLI', exec: 'Exec', remote: 'Remote' }[s.source] || '';
   if (a === 'forge') return { app: 'Forge app', cli: 'CLI', exec: 'Exec', remote: 'Remote' }[s.source] || '';
   return '';
@@ -169,7 +202,7 @@ function filtered() {
     if (S.filter === 'active' && !s.live) return false;
     if (q && !(`${s.title} ${s.cwd} ${s.model || ''}`.toLowerCase().includes(q))) return false;
     return true;
-  }).sort((a, b) => (S.app === 'all' ? (!!b.live - !!a.live) : 0) || ((b.lastActivity || 0) - (a.lastActivity || 0)));
+  }).sort((a, b) => (b.lastActivity || 0) - (a.lastActivity || 0));
 }
 function renderTabs() {
   const counts = { all: 0, claude: 0, codex: 0, forge: 0 };
@@ -186,72 +219,101 @@ function renderTabs() {
     if (!n) { n = document.createElement('span'); n.className = 'n'; b.appendChild(n); }
     n.textContent = busy[p] ? String(busy[p]) : '';
     n.title = busy[p] ? `${busy[p]} working or waiting` : '';
-    const off = p !== 'all' && p !== 'claude' && S.providers && !providerInfo(p)?.available;
+    const off = p !== 'all' && !isClaude(p) && S.providers && !providerInfo(p)?.available;
     b.title = off ? `${APP_NAMES[p]} isn't reachable right now` : `${counts[p] || 0} chats`;
     b.style.opacity = off ? '.5' : '';
   });
 }
 /**
- * Sections for the list. "All" groups by time; each app's own tab groups the way that app does on the Mac:
- * Claude by project folder with started chats nested under their parent, Codex by its sidebar projects,
- * Forge by project, like Codex (it's a Codex build).
+ * Sections for the list, the same on every tab: Needs you, then Running, then every other chat under Chats, newest
+ * first. A chat another chat started or forked sits under it, folded behind a "3 sub-chats" row, and a chat's place
+ * counts its sub-chats' activity, so a busy sub-chat brings the chat that started it up. A sub-chat that needs you
+ * or is running shows on its own at the top, saying which chat started it.
  */
 function listGroups(list) {
-  const now = Date.now();
-  const byTime = (items, live) => {
-    const out = new Map();
-    const day0 = new Date(); day0.setHours(0, 0, 0, 0);
-    for (const s of items) {
-      const t = s.lastActivity || 0;
-      const g = live && s.live ? 'Active now' : t >= day0.getTime() ? 'Today' : t >= day0.getTime() - 86400e3 ? 'Yesterday' : now - t < 7 * 86400e3 ? 'This week' : 'Earlier';
-      if (!out.has(g)) out.set(g, []);
-      out.get(g).push(s);
-    }
-    return [...out].map(([name, items]) => ({ name, items }));
+  const byId = new Map(list.map((x) => [x.id, x]));
+  // The chat that started this one, when it's in the list too.
+  const parentOf = (x) => (x.parentId && x.parentId !== x.id && byId.get(x.parentId)) || null;
+  const kids = new Map();
+  for (const x of list) { const p = parentOf(x); if (p) { if (!kids.has(p.id)) kids.set(p.id, []); kids.get(p.id).push(x); } }
+  // Newest activity anywhere in a chat's family, the sub-chats up top included.
+  const cache = new Map(), visiting = new Set();
+  const latest = (x) => {
+    if (cache.has(x.id)) return cache.get(x.id);
+    if (visiting.has(x.id)) return x.lastActivity || 0;
+    visiting.add(x.id);
+    const v = Math.max(x.lastActivity || 0, ...(kids.get(x.id) || []).map(latest));
+    cache.set(x.id, v);
+    return v;
   };
-  const byKey = (items, key, other) => {
-    const out = new Map();
-    for (const s of items) {
-      const k = key(s) || other;
-      if (!out.has(k)) out.set(k, []);
-      out.get(k).push(s);
+  const newestFirst = (a) => a.slice().sort((p, q) => latest(q) - latest(p));
+
+  // Chats that need you or are running go to the top, each on its own line.
+  const asking = new Set([...S.approvals.values()].map((a) => a.sessionId));
+  const needs = [], running = [];
+  if (S.filter !== 'archived') {
+    for (const x of list) {
+      if (asking.has(x.id) || x.live?.status === 'needs_you') needs.push(x);
+      else if (['running', 'starting', 'background'].includes(x.live?.status)) running.push(x);
     }
-    const groups = [...out].map(([name, items]) => ({ name, items, at: Math.max(...items.map((x) => x.lastActivity || 0)) }));
-    groups.sort((a, b) => (a.name === other) - (b.name === other) || b.at - a.at);
-    return groups;
+  }
+  const pulled = new Set([...needs, ...running].map((x) => x.id));
+  // Every other chat sits under the chat that started it, wherever that one is listed.
+  const below = (x) => (kids.get(x.id) || []).filter((k) => !pulled.has(k.id));
+  const roots = list.filter((x) => !pulled.has(x.id) && !parentOf(x));
+  const reached = new Set();
+  const reach = (x) => { if (reached.has(x.id)) return; reached.add(x.id); below(x).forEach(reach); };
+  [...needs, ...running, ...roots].forEach(reach);
+  // Chats whose parents loop back to each other (never expected) would vanish; list them on their own.
+  for (const x of list) if (!reached.has(x.id)) { roots.push(x); reach(x); }
+  // The open chat's parents stay unfolded.
+  const openPath = new Set();
+  for (let c = S.current && byId.get(S.current.id); c && !pulled.has(c.id) && parentOf(c) && !openPath.has(parentOf(c).id); c = parentOf(c)) openPath.add(parentOf(c).id);
+
+  const rows = (top) => {
+    const out = [];
+    const add = (x, depth, seen, parentDir) => {
+      // On its own, a sub-chat says which chat started it; nested, it names its folder only if it differs.
+      out.push({ ...x, depth, from: depth ? null : parentTitle(x), showDir: !depth || shortPath(x.cwd) !== parentDir });
+      seen = new Set([...seen, x.id]);
+      const children = newestFirst(below(x).filter((c) => !seen.has(c.id)));
+      if (!children.length) return;
+      const open = !!S.search || S.expanded.has(x.id) || openPath.has(x.id);
+      out.push({ fold: true, id: x.id, depth, count: children.length, open });
+      if (open) for (const c of children) add(c, depth + 1, seen, shortPath(x.cwd));
+    };
+    for (const x of newestFirst(top)) add(x, 0, new Set(), null);
+    return out;
   };
-  if (S.app === 'claude') {
-    // Chats a chat started sit right under it (in its project), as in the desktop sidebar.
-    const ids = new Set(list.map((x) => x.id));
-    const kids = new Map();
-    for (const x of list) if (x.parentId && ids.has(x.parentId)) { if (!kids.has(x.parentId)) kids.set(x.parentId, []); kids.get(x.parentId).push(x); }
-    const roots = list.filter((x) => !(x.parentId && ids.has(x.parentId)));
-    return byKey(roots, (s) => s.project, 'Other').map((g) => {
-      const out = [];
-      const add = (x, depth) => { out.push({ ...x, depth }); for (const k of kids.get(x.id) || []) add(k, depth + 1); };
-      for (const x of g.items) add(x, 0);
-      return { name: g.name, items: out };
-    });
-  }
-  if (S.app === 'codex' || S.app === 'forge') {
-    const groups = byKey(list, (s) => s.project, 'Other chats');
-    if (S.filter === 'all' && !S.search) {
-      // Projects with no chats still show, like the Codex app's sidebar.
-      for (const p of providerInfo(S.app)?.projects || []) if (!groups.some((g) => g.name === p.label)) groups.splice(groups.findIndex((g) => g.name === 'Other chats') >>> 0, 0, { name: p.label, items: [] });
-    }
-    return groups;
-  }
-  return byTime(list, true);
+  return [
+    needs.length && { name: 'Needs you', items: rows(needs) },
+    running.length && { name: 'Running', items: rows(running) },
+    roots.length && { name: S.filter === 'archived' ? 'Archived' : 'Chats', items: rows(roots) },
+  ].filter(Boolean);
+}
+/** The title of the chat that started this one, if it's known. */
+function parentTitle(s) {
+  const p = s.parentId && S.sessions.find((x) => x.id === s.parentId);
+  return p ? p.title || 'Untitled' : null;
+}
+function foldHTML(f) {
+  const n = f.count === 1 ? '1 sub-chat' : `${f.count} sub-chats`;
+  return `<li class="fold${f.open ? ' open' : ''}" data-fold="${esc(f.id)}" style="padding-left:${28 + 18 * f.depth}px"${S.search ? ' aria-disabled="true"' : ''}>
+      <span class="chev">›</span><span>${n}</span>
+    </li>`;
 }
 function rowHTML(s) {
+  if (s.fold) return foldHTML(s);
   const st = s.live ? s.live.status : 'none';
   const a = appOf(s), src = sourceTag(s), own = s.live ? ownerLabel(s.live.owner) : '';
-  const where = S.app === 'claude' || S.app === 'codex' || S.app === 'forge' ? '' : esc(shortPath(s.cwd));
+  // A sub-chat on its own line says which chat started it.
+  const dir = s.showDir ? shortPath(s.cwd) : '';
+  const where = [s.from && `↳ ${esc(s.from)}`, dir && esc(dir)].filter(Boolean).join(' · ');
   return `<li data-id="${esc(s.id)}" class="${S.current?.id === s.id ? 'sel' : ''}"${s.depth ? ` style="padding-left:${10 + 18 * s.depth}px"` : ''}>
       <div class="s-title">${s.depth ? '<span class="nest">↳</span>' : ''}<span class="dot ${st}"></span><span>${esc(s.title)}</span></div>
       <div class="s-time">${ago(s.lastActivity)}</div>
-      <div class="s-sub">${S.app === 'all' ? `<span class="ptag ${a}">${appName(a)}</span>` : ''}${src ? `<span class="tag">${src}</span>` : ''}
-        ${s.live ? `<span>${statusLabel(s.live)}${own ? ' · ' + own : ''}</span>${where || (a !== 'claude' && s.model) ? ' ·' : ''}` : ''}${where ? `<span>${where}</span>` : ''}${a !== 'claude' && s.model ? `${where ? ' · ' : ''}<span>${esc(s.model)}</span>` : ''}</div>
+      <div class="s-sub">${S.app === 'all' ? `<span class="ptag ${appClass(a)}">${appName(a)}</span>` : ''}${src ? `<span class="tag">${src}</span>` : ''}
+        ${s.live ? `<span>${statusLabel(s.live)}${own ? ' · ' + own : ''}</span>${where || (!isClaude(a) && s.model) ? ' ·' : ''}` : ''}${where ? `<span>${where}</span>` : ''}${!isClaude(a) && s.model ? `${where ? ' · ' : ''}<span>${esc(s.model)}</span>` : ''}</div>
     </li>`;
 }
 function renderList() {
@@ -261,16 +323,22 @@ function renderList() {
   let html = '';
   for (const g of listGroups(list)) {
     html += `<li class="group-h">${esc(g.name)}</li>`;
-    if (!g.items.length) html += `<li class="empty-row">No chats</li>`;
     for (const s of g.items) html += rowHTML(s);
   }
-  if (!list.length && !html.includes('empty-row')) {
+  if (!list.length) {
     const p = S.app !== 'all' ? providerInfo(S.app) : null;
     html = `<li class="group-h">${p && p.available === false ? `${APP_NAMES[S.app]} isn't reachable: ${esc(p.error || 'not running')}` : `No ${S.app !== 'all' ? APP_NAMES[S.app] + ' ' : ''}chats${S.search ? ' match' : ''}`}</li>`;
   }
   ul.innerHTML = html;
 }
 $('#sessionList').onclick = (e) => {
+  const fold = e.target.closest('li[data-fold]');
+  if (fold) {
+    if (S.search) return;   // while searching every sub-chat shows
+    const id = fold.dataset.fold;
+    if (S.expanded.has(id)) S.expanded.delete(id); else S.expanded.add(id);
+    return renderList();
+  }
   const li = e.target.closest('li[data-id]');
   if (li) openSession(li.dataset.id);
 };
@@ -294,11 +362,12 @@ async function openSession(id, { push = true } = {}) {
   S.current = s; S.items = []; S.partial = ''; S.runner = null; S.showFrom = 0; S.pendingMode = null;
   $('#emptyChat').classList.add('hidden');
   $('#chat').classList.remove('hidden');
+  setFace($('#chat'), appOf(s));
   $('#app').classList.add('in-chat');
   $('#chatMenu').classList.add('hidden');
   hideNotice();
   if (push && location.hash !== '#c=' + enc(id)) history.pushState({ id }, '', '#c=' + enc(id));
-  $('#input').placeholder = `Message ${appName(s)}…`;
+  setSuggestion(null);
   renderModeOptions();
   renderChatHeader();
   renderList();
@@ -315,10 +384,36 @@ async function refreshTranscript(scrollBottom) {
   S.items = d.items;
   if (d.session) S.current = { ...S.current, ...d.session };
   S.runner = d.runner;
+  S.agents = new Map((d.agents || []).map((a) => [a.id, a]));
+  S.waiting = d.waiting || [];
+  renderWaiting();
   if (d.runner?.partial) S.partial = d.runner.partial;
   S.showFrom = Math.max(0, S.items.length - 250);
   renderChatHeader();
   renderTranscript(scrollBottom);
+  fetchSuggestion();
+}
+
+// ---------- Claude Code's guess at your next message ----------
+// Gray in the empty box; Tab (or a swipe right on a phone) puts it in. Only Claude Code sends these.
+function setSuggestion(text) {
+  S.suggestion = text || null;
+  $('#input').placeholder = S.suggestion || `Message ${appName(S.current)}…`;
+  $('#input').classList.toggle('suggesting', !!S.suggestion);
+}
+const isWorking = () => ['running', 'starting', 'needs_you'].includes(S.runner?.state);
+async function fetchSuggestion() {
+  const id = S.current?.id;
+  if (!id || !isClaude(appOf(S.current)) || isWorking() || S.items[S.items.length - 1]?.kind !== 'assistant') return;
+  try {
+    const d = await api(`/api/sessions/${enc(id)}/suggestion`);
+    if (S.current?.id === id && d.text && !isWorking()) setSuggestion(d.text);
+  } catch {}
+}
+function acceptSuggestion() {
+  if (!S.suggestion || input.value) return false;
+  input.value = S.suggestion; autosize(); input.focus();
+  return true;
 }
 function closeChat() {
   S.current = null;
@@ -335,8 +430,8 @@ function currentState() {
   const live = S.current?.live;
   if (S.runner && S.runner.state !== 'closed') {
     // A chat shared with a service that runs it (runner.shared): we never own it.
-    if (S.runner.shared) return S.runner.state === 'idle' ? (live || null) : { owner: 'shared', status: S.runner.state };
-    return { owner: 'remote', status: S.runner.state };
+    if (S.runner.shared) return S.runner.state === 'idle' ? (live || null) : { owner: 'shared', status: S.runner.state, background: S.runner.background };
+    return { owner: 'remote', status: S.runner.state, background: S.runner.background };
   }
   return live || null;
 }
@@ -346,7 +441,7 @@ function renderChatHeader() {
   const st = currentState();
   const bits = [];
   const a = appOf(s);
-  if (a !== 'claude') bits.push(`<span class="ptag ${a}">${appName(a)}</span>`);
+  if (!isClaude(a) || severalClaudes()) bits.push(`<span class="ptag ${appClass(a)}">${appName(a)}</span>`);
   if (st) bits.push(`<span class="dot ${st.status}"></span>${statusLabel(st)}${st.owner !== 'remote' && ownerLabel(st.owner) ? ' in ' + ownerLabel(st.owner) : ''}`);
   bits.push(esc(shortPath(s.cwd)));
   if (S.runner?.model || s.model) bits.push(esc(S.runner?.model || s.model));
@@ -360,6 +455,54 @@ function renderChatHeader() {
   $('#releaseBtn').textContent = a === 'codex' ? 'Let go (so the Codex app can write)' : a === 'forge' ? 'Let go (so the Forge app can write)' : 'Release to Mac app';
   const want = S.runner?.permissionMode || s.permissionMode || providerInfo(a)?.defaultMode || 'default';
   if ([...$('#modeSel').options].some((o) => o.value === want)) $('#modeSel').value = want;
+  // The model menu shows the chat's model; one that isn't in the list (or none known yet) shows as itself.
+  const models = switchableModels(a), cur = currentModel(s), pick = modelChoice(cur, models);
+  const sel = $('#modelSel');
+  sel.querySelector('option[data-other]')?.remove();
+  if (!pick && models.length) sel.insertAdjacentHTML('afterbegin', `<option data-other value="" disabled>${esc(cur ? cur.replace(/^claude-/, '') : 'Default')}</option>`);
+  sel.value = pick ? pick.id : '';
+}
+
+// ---------- the chat's model (beside Permissions in the ⋯ menu) ----------
+/** The models a chat can switch to: the app's list without "Default" and Codex profiles (picked only when a chat starts). */
+const switchableModels = (a) => (providerInfo(a)?.models || []).filter((m) => m.id && !m.id.startsWith('profile:'));
+/** The list entry for a model the Mac named: the same id, a dated one, one with a context suffix ("[1m]"), or an alias ("haiku"). */
+function modelChoice(id, models) {
+  const m = String(id || '').toLowerCase().replace(/\[.*\]$/, '');
+  if (!m) return null;
+  return models.find((x) => x.id.toLowerCase() === m) || models.find((x) => m.startsWith(x.id.toLowerCase() + '-'))
+    || models.find((x) => x.id.toLowerCase().split('-').includes(m)) || null;
+}
+/** The model the next reply uses: the one picked for the chat, else the one it runs on, else the app's default. */
+const currentModel = (s) => s.chosenModel || S.runner?.model || s.model || providerInfo(appOf(s))?.defaultModel || '';
+
+// ---------- pictures ----------
+// Items carry picture references ({ url, width, height }); the bytes come from the Mac when they scroll into view.
+// The key goes along in the address, as <img> can't send it as a header.
+const picSrc = (ref) => ref.url + (TOKEN ? `${ref.url.includes('?') ? '&' : '?'}token=${encodeURIComponent(TOKEN)}` : '');
+/** A picture's size in the chat: its own shape, no taller than `h` or wider than `w`, and never blown up. */
+function picSize(ref, h, w) {
+  const a = ref.width > 0 && ref.height > 0 ? ref.width / ref.height : 0;
+  if (!a) return `height:${h}px;width:auto;max-width:${w}px`;
+  h = Math.min(h, ref.height); w = Math.min(w, ref.width);
+  const width = Math.min(w, Math.max(h * 0.35, h * a));
+  return `width:${Math.round(width)}px;height:${Math.round(Math.min(h, width / a))}px`;
+}
+/** A row of thumbnails (what a tool returned); click one to see it large. */
+function picsHTML(refs, cls = '') {
+  return `<div class="pics ${cls}">${refs.map((r) => `<img class="pic" src="${esc(picSrc(r))}" alt="Picture" loading="lazy" decoding="async" style="${picSize(r, 150, 300)}">`).join('')}</div>`;
+}
+/** Pictures you attached: square, one large or several smaller. */
+function sentPicsHTML(refs) {
+  const side = refs.length === 1 ? 180 : 96;
+  return `<div class="pics sent">${refs.map((r) => `<img class="pic" src="${esc(picSrc(r))}" alt="Photo" loading="lazy" decoding="async" style="width:${side}px;height:${side}px">`).join('')}</div>`;
+}
+/** Pictures a model made: as wide as the reply, no taller than 560 px. */
+function madePicsHTML(refs) {
+  return `<div class="msg made">${refs.map((r) => {
+    const a = r.width > 0 && r.height > 0 ? r.width / r.height : 1;
+    return `<img class="pic" src="${esc(picSrc(r))}" alt="Picture" loading="lazy" decoding="async" style="aspect-ratio:${a};max-width:min(100%, ${Math.round(560 * a)}px)">`;
+  }).join('')}</div>`;
 }
 
 function toolResultsMap(items) {
@@ -369,18 +512,28 @@ function toolResultsMap(items) {
 }
 function itemHTML(it, results) {
   switch (it.kind) {
-    case 'user':
-      return `<div class="msg user"><div class="bubble">${esc(it.text)}${it.images ? `${it.text ? '\n' : ''}🖼 ${it.images} image${it.images > 1 ? 's' : ''}` : ''}</div></div>`;
+    case 'user': {
+      // Pictures you attached show above the message; until the Mac has them, a count stands in.
+      const pics = it.imageRefs?.length ? sentPicsHTML(it.imageRefs) : '';
+      const count = !pics && it.images ? `${it.text ? '\n' : ''}🖼 ${it.images} image${it.images > 1 ? 's' : ''}` : '';
+      const bubble = it.text || count ? `<div class="bubble">${esc(it.text)}${count}</div>` : '';
+      return `<div class="msg user">${pics}${bubble}</div>`;
+    }
+    case 'image':
+      return it.imageRefs?.length ? madePicsHTML(it.imageRefs) : '';
     case 'assistant':
       return `<div class="msg assistant"><div class="md">${md(it.text)}</div></div>`;
     case 'system':
       return `<div class="msg system">${esc(it.text)}</div>`;
+    case 'agent':
+      return agentHTML(it, S.agents);
     case 'tool': {
       const r = results.get(it.id);
       const first = (it.summary || '').split('\n')[0];
       const stat = r ? (r.isError ? '<span class="tstat err">failed</span>' : '<span class="tstat">✓</span>') : '<span class="tstat">…</span>';
+      // What the step returned as pictures stays in view under it, open or not.
       return `<details class="tool"><summary><span class="tname">${esc(it.name.replace(/^mcp__[^_]+(?:_[^_]+)*?__/, ''))}</span><span class="tsum">${esc(first)}</span>${stat}</summary>
-        <pre>${esc(it.summary)}</pre>${r && r.text ? `<pre class="res">${esc(r.text)}</pre>` : ''}</details>`;
+        <pre>${esc(it.summary)}</pre>${r && r.text ? `<pre class="res">${esc(r.text)}</pre>` : ''}</details>${r?.imageRefs?.length ? picsHTML(r.imageRefs, 'step') : ''}`;
     }
     default: return '';
   }
@@ -415,8 +568,10 @@ function toolGroupLabel(names) {
 function toolGroupHTML(tools, results) {
   const failed = tools.some((t) => results.get(t.id)?.isError);
   const label = toolGroupLabel(tools.map((t) => t.name));
+  // Folded, the latest pictures the steps returned show under it (open, each step shows its own).
+  const latest = tools.flatMap((t) => results.get(t.id)?.imageRefs || []).slice(-3);
   return `<details class="toolgroup"><summary>${esc(label)}${failed ? ' <span class="warn">⚠</span>' : ''} <span class="chev">›</span></summary>
-    <div class="steps">${tools.map((t) => itemHTML(t, results)).join('')}</div></details>`;
+    <div class="steps">${tools.map((t) => itemHTML(t, results)).join('')}</div></details>${latest.length ? picsHTML(latest, 'latest') : ''}`;
 }
 function renderTranscript(scrollBottom) {
   const el = $('#transcript');
@@ -435,6 +590,7 @@ function renderTranscript(scrollBottom) {
   flush();
   if (S.partial) html += `<div class="msg assistant"><div class="md">${md(S.partial)}</div></div>`;
   const st = currentState();
+  if (st && st.status === 'background') html += `<div class="typing">⧗ ${esc(bgLabel(st.background))}</div>`;
   if (st && (st.status === 'running' || st.status === 'starting')) html += `<div class="typing"><span class="dots"><span></span><span></span><span></span></span>${st.owner === 'remote' || st.owner === 'shared' ? `${appName(S.current)} is working` : 'Working on the Mac'}</div>`;
   if (!S.items.length && !S.partial && !st) html = '<div class="msg system">No messages yet.</div>';
   const open = new Set([...el.querySelectorAll('details[open]')].map((d) => d.dataset.k));
@@ -445,6 +601,48 @@ function renderTranscript(scrollBottom) {
   if (scrollBottom || nearBottom) el.scrollTop = el.scrollHeight;
   renderApprovals();
 }
+
+// A picture clicked in the chat opens large; arrows move through its row, Escape or a click outside closes it.
+function openLightbox(img) {
+  const row = [...(img.closest('.pics, .made')?.querySelectorAll('img.pic') || [img])];
+  let i = Math.max(0, row.indexOf(img));
+  let lb = $('#lightbox');
+  if (!lb) {
+    lb = document.createElement('div');
+    lb.id = 'lightbox';
+    lb.className = 'lightbox';
+    lb.innerHTML = '<img alt="Picture"><div class="lb-bar"><span class="lb-n"></span><a class="lb-open" target="_blank" rel="noopener">Open original</a><button class="lb-close" aria-label="Close">✕</button></div>';
+    document.body.appendChild(lb);
+    lb.addEventListener('click', (e) => { if (e.target === lb || e.target.closest('.lb-close')) closeLightbox(); });
+  }
+  const show = () => {
+    const src = row[i].getAttribute('src');
+    lb.querySelector('img').src = src;
+    lb.querySelector('.lb-open').href = src;
+    lb.querySelector('.lb-n').textContent = row.length > 1 ? `${i + 1} of ${row.length}` : '';
+  };
+  if (lb.onkey) document.removeEventListener('keydown', lb.onkey);
+  lb.onkey = (e) => {
+    if (e.key === 'Escape') closeLightbox();
+    else if (e.key === 'ArrowRight' && i < row.length - 1) { i++; show(); }
+    else if (e.key === 'ArrowLeft' && i > 0) { i--; show(); }
+  };
+  document.addEventListener('keydown', lb.onkey);
+  show();
+  lb.classList.add('open');
+}
+function closeLightbox() {
+  const lb = $('#lightbox');
+  if (!lb) return;
+  lb.classList.remove('open');
+  document.removeEventListener('keydown', lb.onkey);
+  lb.onkey = null;
+  lb.querySelector('img').removeAttribute('src');
+}
+$('#transcript').addEventListener('click', (e) => {
+  const img = e.target.closest('img.pic');
+  if (img) { e.preventDefault(); openLightbox(img); }
+});
 
 // ---------- live events ----------
 function connectSession(id) {
@@ -459,7 +657,23 @@ function connectSession(id) {
     else { refreshTranscript(false); return; }
     if (S.showFrom > S.items.length) S.showFrom = Math.max(0, S.items.length - 250);
     if (d.items.some((x) => x.kind === 'assistant')) S.partial = '';
+    if (d.items.some((x) => x.kind === 'user')) setSuggestion(null);
     renderTranscript(false);
+  });
+  es.addEventListener('agents', (e) => {
+    const d = JSON.parse(e.data);
+    if (d.id !== S.current?.id) return;
+    S.agents = new Map((d.agents || []).map((a) => [a.id, a]));
+    renderTranscript(false);
+  });
+  es.addEventListener('waiting', (e) => {
+    const d = JSON.parse(e.data);
+    if (d.id !== S.current?.id) return;
+    S.waiting = d.items || []; renderWaiting();
+  });
+  es.addEventListener('suggestion', (e) => {
+    const d = JSON.parse(e.data);
+    if (d.id === S.current?.id && !isWorking()) setSuggestion(d.text);
   });
   es.addEventListener('partial', (e) => {
     const d = JSON.parse(e.data);
@@ -469,8 +683,9 @@ function connectSession(id) {
   es.addEventListener('state', (e) => {
     const d = JSON.parse(e.data);
     if (d.id !== S.current?.id) return;
-    S.runner = { ...(S.runner || {}), state: d.state, ...(d.model ? { model: d.model } : {}), ...(d.permissionMode ? { permissionMode: d.permissionMode } : {}) };
+    S.runner = { ...(S.runner || {}), state: d.state, background: d.background, ...(d.model ? { model: d.model } : {}), ...(d.permissionMode ? { permissionMode: d.permissionMode } : {}) };
     if (d.state === 'closed') { S.runner = null; loadSessions(true); }
+    if (isWorking()) setSuggestion(null); else setTimeout(fetchSuggestion, 400);
     renderChatHeader(); renderTranscript(false);
   });
   es.addEventListener('result', (e) => {
@@ -496,7 +711,22 @@ function connectGlobal() {
   es.addEventListener('sessions', () => { clearTimeout(t); t = setTimeout(() => loadSessions(true), 400); });
   hookApprovalEvents(es);
   es.onerror = () => { $('#hostName').textContent = 'Reconnecting…'; };
-  es.onopen = () => { api('/api/info').then((d) => { $('#hostName').textContent = d.host.replace(/\.local$/, ''); }).catch(() => {}); };
+  let opened = false;
+  es.onopen = () => {
+    api('/api/info').then((d) => { $('#hostName').textContent = d.host.replace(/\.local$/, ''); }).catch(() => {});
+    // Back after a drop: the Mac's server may have restarted with other apps (say a Claude account turned on).
+    if (opened) loadProviders().then(() => { renderList(); if (S.current) { renderModeOptions(); renderChatHeader(); } });
+    opened = true;
+    syncApprovals();
+  };
+}
+/// Drops boxes answered somewhere else (the Mac, a phone) while this page wasn't listening.
+async function syncApprovals() {
+  const before = new Set(S.approvals.keys());
+  let d; try { d = await api('/api/approvals', { quiet: true }); } catch { return; }   // an older Mac
+  const waiting = new Set((d.approvals || []).map((a) => a.id));
+  for (const id of before) if (!waiting.has(id)) S.approvals.delete(id);
+  renderApprovals();
 }
 function hookApprovalEvents(es) {
   es.addEventListener('approval', (e) => {
@@ -533,42 +763,119 @@ function renderApprovals() {
   } else ban.classList.add('hidden');
   document.title = S.approvals.size ? `(${S.approvals.size}) Omni` : 'Omni';
 }
+// The kind of box: 'permission', 'question', 'plan' or 'form' (older Macs send only the tool).
+const boxKind = (a) => a.kind || (a.tool === 'AskUserQuestion' ? 'question' : a.tool === 'ExitPlanMode' ? 'plan' : 'permission');
 function approvalHTML(a) {
-  if (a.tool === 'AskUserQuestion' && Array.isArray(a.input?.questions)) {
-    return `<div class="approval" data-id="${a.id}"><h4>${a.title && appOf({ id: a.sessionId }) !== 'claude' ? esc(a.title) : `${appName({ id: a.sessionId })} has a question`}</h4>
+  const kind = boxKind(a), app = appOf({ id: a.sessionId });
+  if (kind === 'question' && Array.isArray(a.input?.questions)) {
+    return `<div class="approval" data-id="${a.id}"><h4>${a.title && !isClaude(app) ? esc(a.title) : `${appName(app)} has a question`}</h4>
       ${a.input.questions.map((q, qi) => `<div class="q" data-q="${qi}" data-multi="${q.multiSelect ? 1 : 0}">
-        <div class="qh">${esc(q.question)}</div>
+        <div class="qh">${esc(q.question)}${q.multiSelect ? ' <small class="muted">Pick any</small>' : ''}</div>
         <div class="opts">${(q.options || []).map((o) => `<button type="button" data-label="${esc(o.label)}">${esc(o.label)}<small>${esc(o.description || '')}</small></button>`).join('')}</div>
-        <input class="other" placeholder="Or type your own answer">
+        <input class="other" type="${q.secret ? 'password' : 'text'}" autocomplete="off" placeholder="${(q.options || []).length ? 'Or type your own answer' : 'Your answer'}">
       </div>`).join('')}
       <div class="btns"><button data-act="deny">Skip</button><button class="primary" data-act="answer">Send answer</button></div></div>`;
   }
-  if (a.tool === 'ExitPlanMode') {
+  if (kind === 'plan') {
     return `<div class="approval" data-id="${a.id}"><h4>Claude's plan is ready</h4>
       <div class="md" style="max-height:300px;overflow:auto;margin-bottom:10px">${md(a.input?.plan || '')}</div>
-      <div class="btns"><button data-act="deny">Keep planning</button><button class="primary" data-act="allow">Approve plan</button></div></div>`;
+      <div class="btns"><button data-act="replan">Keep planning</button><button class="primary" data-act="allow">Approve plan</button></div>
+      ${isClaude(app) ? '<div class="more"><button data-act="acceptEdits">Approve, then auto-accept edits</button></div>' : ''}</div>`;
   }
-  const title = a.title || `${appName({ id: a.sessionId })} wants to use ${a.tool}`;
+  if (kind === 'form') {
+    const i = a.input || {};
+    const page = i.mode === 'url';
+    const link = webPage(i.url);
+    return `<div class="approval" data-id="${a.id}"><h4>${esc(a.title || `${i.server || 'A tool'} is asking`)}</h4>
+      ${i.message ? `<p>${esc(i.message)}</p>` : ''}
+      ${page ? `${link ? `<p class="muted mono">${esc(link.host)}</p>` : `<p class="muted">The tool's link isn't a web page, so it can't be opened from here.</p>`}<div class="btns"><button data-act="cancel">Cancel</button>${link ? '<button class="primary" data-act="open">Open page</button>' : ''}</div>`
+        : `<div class="form">${formFieldsHTML(i.schema)}</div><div class="btns"><button data-act="deny">Decline</button><button class="primary" data-act="form">Send</button></div>`}</div>`;
+  }
+  const title = a.title || `${appName(app)} wants to use ${a.tool}`;
   return `<div class="approval" data-id="${a.id}"><h4>${esc(title)}</h4>
     <pre>${esc(a.summary)}</pre>${a.blockedPath ? `<p class="muted mono">${esc(a.blockedPath)}</p>` : ''}
-    <div class="btns"><button data-act="deny">Deny</button>${a.canAlways ? '<button data-act="always">Always allow</button>' : ''}<button class="primary" data-act="allow">Allow</button></div></div>`;
+    <div class="btns"><button data-act="deny">Deny</button>${a.canAlways ? `<button data-act="always">${esc(a.alwaysLabel || 'Always allow')}</button>` : ''}<button class="primary" data-act="allow">Allow</button></div>
+    ${(a.choices || []).length ? `<div class="more">${a.choices.map((c) => `<button data-act="${esc(c.id)}">${esc(c.label)}</button>`).join('')}</div>` : ''}</div>`;
+}
+/// A page a tool wants opened, only if it's a web page (http or https); never javascript:, file: or an app's link.
+function webPage(u) {
+  try { const url = new URL(String(u || '')); return url.protocol === 'https:' || url.protocol === 'http:' ? url : null; } catch { return null; }
+}
+/// A field's choices as [value, label]: `enum` (with `enumNames`), or `oneOf` / `anyOf` of { const, title }.
+function fieldOptions(s = {}) {
+  if (Array.isArray(s.enum)) return s.enum.map((v, i) => [String(v), String(s.enumNames?.[i] ?? v)]);
+  return (s.oneOf || s.anyOf || []).filter((o) => o && o.const != null).map((o) => [String(o.const), String(o.title ?? o.const)]);
+}
+/// A tool's form (an MCP server asking for details), required fields first.
+function formFieldsHTML(schema) {
+  const req = new Set(schema?.required || []);
+  const props = Object.entries(schema?.properties || {}).sort(([x], [y]) => (req.has(y) - req.has(x)) || x.localeCompare(y));
+  return props.map(([key, s = {}]) => {
+    const k = esc(key), title = esc(s.title || key) + (req.has(key) ? ' *' : '');
+    const desc = s.description ? `<small class="muted">${esc(s.description)}</small>` : '';
+    if (s.type === 'boolean') return `<label class="field check"><input type="checkbox" data-key="${k}" data-type="boolean"${s.default ? ' checked' : ''}> ${title}</label>${desc}`;
+    if (s.type === 'array') {
+      return `<div class="field" data-key="${k}" data-type="array"><div class="qh">${title}</div>${fieldOptions(s.items).map(([v, l]) =>
+        `<label class="check"><input type="checkbox" value="${esc(v)}"${(s.default || []).includes(v) ? ' checked' : ''}> ${esc(l)}</label>`).join('')}${desc}</div>`;
+    }
+    const opts = fieldOptions(s);
+    if (opts.length) {
+      return `<label class="field"><div class="qh">${title}</div><select data-key="${k}" data-type="string"><option value="">Choose…</option>${opts.map(([v, l]) =>
+        `<option value="${esc(v)}"${s.default === v ? ' selected' : ''}>${esc(l)}</option>`).join('')}</select>${desc}</label>`;
+    }
+    const num = s.type === 'number' || s.type === 'integer';
+    const type = num ? 'number' : s.format === 'email' ? 'email' : s.format === 'uri' ? 'url' : s.format === 'date' ? 'date' : 'text';
+    return `<label class="field"><div class="qh">${title}</div><input data-key="${k}" data-type="${esc(s.type || 'string')}" type="${type}"${num ? ` step="${s.type === 'integer' ? 1 : 'any'}"` : ''} value="${esc(s.default ?? '')}">${desc}</label>`;
+  }).join('');
+}
+/// A form's values: switches always, everything else once it's filled in.
+function formContent(card) {
+  const out = {};
+  card.querySelectorAll('.form [data-key]').forEach((el) => {
+    const key = el.dataset.key, type = el.dataset.type;
+    if (type === 'boolean') out[key] = el.checked;
+    else if (type === 'array') { const v = [...el.querySelectorAll('input:checked')].map((x) => x.value); if (v.length) out[key] = v; }
+    else if (type === 'number' || type === 'integer') { const n = parseFloat(el.value); if (Number.isFinite(n)) out[key] = type === 'integer' ? Math.round(n) : n; }
+    else if (el.value.trim()) out[key] = el.value.trim();
+  });
+  return out;
 }
 async function answerApproval(card, act) {
   const id = card.dataset.id;
   const a = S.approvals.get(id);
-  const body = { decision: act === 'answer' ? 'allow' : act };
+  if (!a) return;
+  const app = appName({ id: a.sessionId });
+  const body = { decision: act === 'answer' || act === 'form' || act === 'open' ? 'allow' : act === 'replan' ? 'deny' : act };
   if (act === 'answer') {
-    const answers = {};
+    const answers = {}, answerLists = {};
     card.querySelectorAll('.q').forEach((q) => {
       const qd = a.input.questions[+q.dataset.q];
       const picked = [...q.querySelectorAll('.opts button.on')].map((b) => b.dataset.label);
       const other = q.querySelector('.other').value.trim();
-      answers[qd.question] = other || picked.join(', ') || '[No preference]';
+      // Several picks go back together; your own words replace a single pick.
+      const list = qd.multiSelect ? [...picked, ...(other ? [other] : [])] : other ? [other] : picked;
+      answers[qd.question] = list.join(', ') || '[No preference]';
+      answerLists[qd.question] = list;
     });
-    body.answers = answers;
+    body.answers = answers; body.answerLists = answerLists;
   }
-  if (act === 'deny' && a?.tool !== 'AskUserQuestion' && a?.tool !== 'ExitPlanMode') {
-    const why = prompt(`Tell ${appName({ id: a.sessionId })} what to do instead (optional):`, '');
+  if (act === 'form') {
+    body.content = formContent(card);
+    const missing = (a.input?.schema?.required || []).filter((k) => body.content[k] === undefined);
+    if (missing.length) return alert(`Fill in: ${missing.map((k) => a.input.schema.properties?.[k]?.title || k).join(', ')}`);
+  }
+  if (act === 'open') {
+    const link = webPage(a.input?.url);
+    if (!link) return;
+    window.open(link.href, '_blank', 'noopener,noreferrer');
+  }
+  if (act === 'replan') {
+    const why = prompt('What should change in the plan? (optional)', '');
+    if (why === null) return;
+    body.message = why.trim() || 'Keep planning.';
+  }
+  if (act === 'deny' && boxKind(a) === 'permission') {
+    const why = prompt(`Tell ${app} what to do instead (optional):`, '');
     if (why === null) return;
     if (why) body.message = why;
   }
@@ -592,9 +899,17 @@ const input = $('#input');
 input.addEventListener('input', autosize);
 function autosize() { input.style.height = 'auto'; input.style.height = Math.min(input.scrollHeight, 180) + 'px'; }
 input.addEventListener('keydown', (e) => {
+  if (e.key === 'Tab' && !e.shiftKey && acceptSuggestion()) { e.preventDefault(); return; }
   if (e.key === 'Enter' && !e.shiftKey && !e.isComposing && matchMedia('(hover: hover)').matches) { e.preventDefault(); $('#composer').requestSubmit(); }
 });
 $('#composer').onsubmit = (e) => { e.preventDefault(); sendMessage({}); };
+let swipeFrom = null;
+input.addEventListener('touchstart', (e) => { const t = e.touches[0]; swipeFrom = S.suggestion && !input.value ? { x: t.clientX, y: t.clientY } : null; }, { passive: true });
+input.addEventListener('touchend', (e) => {
+  const t = e.changedTouches[0];
+  if (swipeFrom && t.clientX - swipeFrom.x > 50 && Math.abs(t.clientY - swipeFrom.y) < 40) acceptSuggestion();
+  swipeFrom = null;
+});
 async function sendMessage(extra) {
   const text = input.value.trim();
   if (!text && !S.attachments.length) return;
@@ -605,7 +920,8 @@ async function sendMessage(extra) {
   try {
     const d = await api(`/api/sessions/${enc(id)}/send`, { body: { text, images, clientId: S.pendingClientId || (S.pendingClientId = crypto.randomUUID?.() || String(Math.random())), ...(S.pendingMode ? { permissionMode: S.pendingMode } : {}), ...extra } });
     S.pendingClientId = null;
-    input.value = ''; autosize(); S.attachments = []; renderAttachments(); hideNotice();
+    input.value = ''; autosize(); S.attachments = []; renderAttachments(); hideNotice(); setSuggestion(null);
+    if (d.waiting) { refreshTranscript(false); return; }   // busy on the Mac: it waits there (see renderWaiting)
     S.items.push({ kind: 'user', text, images: images.length });
     if (d.id !== id) { await loadSessions(true); openSession(d.id); return; }
     S.runner = { ...(S.runner || {}), state: 'running' };
@@ -622,6 +938,24 @@ async function sendMessage(extra) {
       $('#forkBtn').onclick = () => sendMessage({ fork: true });
     } else showNotice(esc(e.message), true);
   } finally { $('#sendBtn').disabled = false; }
+}
+// Messages sent while the chat was working on the Mac wait there and go out when that turn ends.
+// One that couldn't be sent is out of the queue: it shows with why, its text kept, to Retry or Dismiss.
+function renderWaiting() {
+  const all = S.waiting || [];
+  if (!all.length) { if ($('#notice').dataset.waiting) { delete $('#notice').dataset.waiting; hideNotice(); } return; }
+  const failed = all.filter((x) => x.failed ?? !!x.error), w = all.filter((x) => !(x.failed ?? !!x.error));
+  showNotice(failed.map((x) => `<div>Couldn't send: ${esc(x.error || 'unknown error')}</div>
+      <div class="btns"><span style="flex:1">${esc(x.text || '(photos)')}</span><button data-cancel="${esc(x.qid)}">Dismiss</button><button class="primary" data-retry="${esc(x.qid)}">Retry</button></div>`).join('') +
+    (w.length ? `${w.length === 1 ? 'Your message' : `${w.length} messages`} will send when ${appName(S.current)} finishes on the Mac:` +
+      w.map((x) => `<div class="btns"><span style="flex:1">${esc(x.text || '(photos)')}</span><button data-cancel="${esc(x.qid)}">Cancel</button></div>`).join('') +
+      `<div class="btns"><button class="primary" id="sendNowBtn">Stop the Mac and send now</button></div>` : ''), failed.length > 0);
+  $('#notice').dataset.waiting = '1';
+  const id = S.current.id;
+  const act = (body) => api(`/api/sessions/${enc(id)}/waiting`, { body }).catch((e) => showNotice(esc(e.message), true));
+  if ($('#sendNowBtn')) $('#sendNowBtn').onclick = () => act({ do: 'now' });
+  for (const b of $('#notice').querySelectorAll('[data-retry]')) b.onclick = () => act({ do: 'retry', qid: b.dataset.retry });
+  for (const b of $('#notice').querySelectorAll('[data-cancel]')) b.onclick = () => api(`/api/sessions/${enc(id)}/waiting`, { body: { do: 'cancel', qid: b.dataset.cancel } }).catch(() => {});
 }
 function showNotice(html, err) { const n = $('#notice'); n.innerHTML = html; n.classList.toggle('err', !!err); n.classList.remove('hidden'); }
 function hideNotice() { $('#notice').classList.add('hidden'); }
@@ -643,6 +977,9 @@ function renderModeOptions() {
   $('#modeLabel').firstChild.textContent = 'Permissions\n';
   $('#modeSel').innerHTML = (p.modes || []).map((m) => `<option value="${esc(m.id)}">${esc(m.label)}</option>`).join('');
   $('#modeLabel').classList.toggle('hidden', !(p.modes || []).length);
+  const models = switchableModels(a);
+  $('#modelSel').innerHTML = models.map((m) => `<option value="${esc(m.id)}">${esc(m.label)}</option>`).join('');
+  $('#modelLabel').classList.toggle('hidden', !models.length);
 }
 $('#modeSel').onchange = async (e) => {
   const mode = e.target.value;
@@ -652,8 +989,16 @@ $('#modeSel').onchange = async (e) => {
   if ((S.runner && S.runner.state !== 'closed' && !S.runner.shared))
     await api(`/api/sessions/${enc(S.current.id)}/mode`, { body: { permissionMode: mode } }).catch(() => {});
 };
+// The Mac keeps the pick for the chat: the next message (from here, the phone or the Mac) uses it.
+$('#modelSel').onchange = async (e) => {
+  const model = e.target.value;
+  if (!model || !S.current) return;
+  S.current.chosenModel = model;
+  renderChatHeader();
+  await api(`/api/sessions/${enc(S.current.id)}/model`, { body: { model } }).catch((err) => showNotice(esc(err.message), true));
+};
 $('#renameBtn').onclick = async () => {
-  const t = prompt(appOf(S.current) === 'claude' ? 'Rename chat (shown in Omni):' : `Rename chat (also renames it in ${appName(S.current)}):`, S.current.title);
+  const t = prompt(isClaude(appOf(S.current)) ? 'Rename chat (shown in Omni):' : `Rename chat (also renames it in ${appName(S.current)}):`, S.current.title);
   if (!t) return;
   await api(`/api/sessions/${enc(S.current.id)}/rename`, { body: { title: t } });
   S.current.title = t; renderChatHeader(); loadSessions(true);
@@ -702,7 +1047,7 @@ $('#newBtn').onclick = async () => {
   let chosen = f.folders[0] || f.home;
   let app = S.app !== 'all' && provs.some((p) => p.id === S.app && p.available) ? S.app : 'claude';
   openSheet(`<h3>New chat</h3>
-    <div class="app-pick" id="nApp">${provs.map((p) => `<button type="button" data-p="${p.id}" ${p.available ? '' : `disabled title="${esc(p.error || 'Not available')}"`}><span class="pdot ${p.id}"></span>${esc(p.name)}</button>`).join('')}</div>
+    <div class="app-pick" id="nApp">${provs.map((p) => `<button type="button" data-p="${p.id}" ${p.available ? '' : `disabled title="${esc(p.error || 'Not available')}"`}><span class="pdot ${appClass(p.id)}"></span>${esc(p.short || p.name)}</button>`).join('')}</div>
     <label>Folder<input id="nFolder" value="${esc(chosen)}" autocapitalize="off" spellcheck="false"></label>
     <div class="folder-list" id="nFolders"></div>
     <div class="row">
@@ -758,12 +1103,14 @@ $('#newBtn').onclick = async () => {
 };
 
 $('#settingsBtn').onclick = async () => {
-  const a = await api('/api/auth').catch(() => ({}));
+  const [a, mac] = await Promise.all([api('/api/auth').catch(() => ({})), api('/api/settings').catch(() => null)]);
   const canNotify = 'Notification' in window;
   openSheet(`<h3>Settings</h3>
     <div><b>Claude account on this Mac:</b> ${a.loggedIn ? `<span style="color:var(--ok)">signed in</span> <span class="muted">(${esc(a.method || '')})</span>` : '<span style="color:var(--warn)">not signed in</span>'}</div>
     ${a.loggedIn ? '' : '<button class="primary" id="sLogin">Sign in to Claude</button>'}
     <div id="sLoginBox"></div>
+    ${mac ? `<label class="check"><input type="checkbox" id="sSuggest"${mac.suggestions ? ' checked' : ''}> Suggest my next message (Claude)</label>
+    <div class="muted">Claude Code guesses what you'll say next after each reply, shown gray in the message box. Each guess is an extra request on your Claude plan. Starts with the next message.</div>` : ''}
     ${canNotify ? `<div><b>Alerts:</b> ${Notification.permission === 'granted' ? 'on' : `<button id="sNotify">Turn on approval alerts</button>`}</div>` : '<div class="muted">Alerts need the HTTPS address (see README) and Add to Home Screen.</div>'}
     <div class="muted">Add this page to your Home Screen for a full-screen app.</div>
     <div class="btns"><button id="sForget">Forget this device</button><button class="primary" id="sClose">Done</button></div>`);
@@ -771,6 +1118,10 @@ $('#settingsBtn').onclick = async () => {
   $('#sForget').onclick = async () => { localStorage.removeItem('cr_token'); await fetch('/api/forget', { method: 'POST', headers: TOKEN ? { 'x-token': TOKEN } : {} }).catch(() => {}); location.reload(); };
   if ($('#sNotify')) $('#sNotify').onclick = async () => { await Notification.requestPermission(); closeSheet(); };
   if ($('#sLogin')) $('#sLogin').onclick = startLogin;
+  if ($('#sSuggest')) $('#sSuggest').onchange = async (e) => {
+    try { e.target.checked = (await api('/api/settings', { body: { suggestions: e.target.checked } })).suggestions; }
+    catch (err) { e.target.checked = !e.target.checked; alert(err.message); }
+  };
 };
 async function startLogin() {
   const box = $('#sLoginBox');
@@ -821,3 +1172,113 @@ document.addEventListener('visibilitychange', () => {
 });
 if ('serviceWorker' in navigator && location.protocol === 'https:') navigator.serviceWorker.register('/sw.js').catch(() => {});
 boot();
+
+// ---------- sub-agents ----------
+// A chat's sub-agents get rows like the iPhone's; clicking one opens its own transcript in a panel, live while it runs.
+function agentElapsed(a, now = Date.now()) {
+  if (!a?.startedAt) return '';
+  const end = a.state === 'running' ? now : a.endedAt;
+  if (!end) return '';
+  const s = Math.max(0, Math.floor((end - a.startedAt) / 1000));
+  return s < 60 ? `${s}s` : s < 3600 ? `${Math.floor(s / 60)}m ${s % 60}s` : `${Math.floor(s / 3600)}h ${Math.floor(s % 3600 / 60)}m`;
+}
+function agentType(t) { const s = String(t || 'agent').replace(/[-_]/g, ' '); return s.charAt(0).toUpperCase() + s.slice(1); }
+function activityText(name) {
+  const n = String(name || '').toLowerCase();
+  const has = (...w) => w.some((x) => n.includes(x));
+  if (has('bash', 'shell', 'exec', 'command', 'terminal')) return 'Running a command';
+  if (has('edit', 'write', 'patch', 'notebook')) return 'Editing files';
+  if (has('grep', 'glob', 'search', 'find', 'list', 'ls')) return 'Searching';
+  if (has('read', 'view', 'cat')) return 'Reading files';
+  if (has('web', 'fetch', 'browser', 'navigate')) return 'Looking on the web';
+  if (has('agent', 'task', 'workflow')) return 'Working with helpers';
+  if (has('todo', 'plan')) return 'Planning';
+  if (has('screenshot', 'computer', 'click', 'simulator')) return 'Using the computer';
+  return 'Working';
+}
+function agentDetail(a) {
+  const steps = a.toolUses ? `${a.toolUses} step${a.toolUses === 1 ? '' : 's'}` : '';
+  const bits = [agentType(a.type)];
+  if (a.state === 'running') bits.push(a.last ? activityText(a.last) : 'Starting', steps);
+  else if (a.state === 'failed') bits.push('Failed');
+  else if (a.state === 'stopped') bits.push('Stopped');
+  else bits.push(steps);
+  return bits.filter(Boolean).join(' · ');
+}
+const AGENT_MARK = { running: '<span class="amark spin" aria-label="Working"></span>', done: '<span class="amark ok" aria-label="Done">✓</span>',
+  failed: '<span class="amark bad" aria-label="Failed">✕</span>', stopped: '<span class="amark" aria-label="Stopped">✕</span>' };
+function agentHTML(it, agents) {
+  const a = agents?.get(it.id) || { id: it.id, description: it.summary };
+  const sum = a.state !== 'running' && a.summary ? `<span class="asum">${esc(a.summary)}</span>` : '';
+  return `<button type="button" class="agent-row" data-agent="${esc(a.agentId || '')}"${a.agentId ? '' : ' disabled'}>
+      ${AGENT_MARK[a.state] || '<span class="amark">○</span>'}
+      <span class="abody"><span class="atop"><span class="aname">${esc(a.description || 'Agent')}</span><span class="atime"${a.state === 'running' && a.startedAt ? ` data-start="${a.startedAt}"` : ''}>${agentElapsed(a)}</span></span>
+      <span class="adetail">${esc(agentDetail(a))}</span>${sum}</span><span class="chev">›</span></button>`;
+}
+// Running agents' times tick along.
+setInterval(() => {
+  for (const el of document.querySelectorAll('.atime[data-start]')) el.textContent = agentElapsed({ state: 'running', startedAt: Number(el.dataset.start) });
+}, 1000);
+
+const P = { chatId: null, agentId: null, items: [], offset: 0, stream: null, agent: null, nested: new Map(), es: null };
+async function openAgent(chatId, agentId) {
+  P.es?.close();
+  Object.assign(P, { chatId, agentId, items: [], offset: 0, stream: null, agent: [...(S.agents?.values() || [])].find((a) => a.agentId === agentId) || null, nested: new Map() });
+  $('#agentPanel').classList.remove('hidden');
+  setFace($('#agentPanel'), appOf((S.sessions || []).find((x) => x.id === chatId) || { id: chatId }));
+  renderAgentPanel(true);
+  let d;
+  try { d = await api(`/api/sessions/${enc(chatId)}/agents/${enc(agentId)}?limit=400`); } catch (e) { $('#agentBody').innerHTML = `<div class="msg system">${esc(e.message || "Couldn't load this agent.")}</div>`; return; }
+  if (P.agentId !== agentId) return;
+  Object.assign(P, { items: d.items, offset: d.offset || 0, stream: d.stream, agent: d.agent || P.agent, nested: new Map((d.agents || []).map((a) => [a.id, a])) });
+  renderAgentPanel(true);
+  const es = new EventSource(`/api/events?session=${enc(chatId)}&agent=${enc(agentId)}${TOKEN ? '&token=' + encodeURIComponent(TOKEN) : ''}`);
+  P.es = es;
+  es.addEventListener('transcript', (e) => {
+    const x = JSON.parse(e.data);
+    if (x.id !== P.stream) return;
+    const rel = x.from - P.offset;
+    if (rel >= 0 && rel <= P.items.length) { P.items.splice(rel, Infinity, ...x.items); renderAgentPanel(false); }
+  });
+  es.addEventListener('agents', (e) => {
+    const x = JSON.parse(e.data);
+    if (x.id === P.chatId) {
+      const a = (x.agents || []).find((y) => y.agentId === P.agentId);
+      if (a) { const was = P.agent; P.agent = { ...a, report: was?.report }; if (was?.state === 'running' && a.state !== 'running') openAgent(P.chatId, P.agentId); else renderAgentPanel(false); }
+    } else if (x.id === P.stream) { P.nested = new Map((x.agents || []).map((a) => [a.id, a])); renderAgentPanel(false); }
+  });
+}
+function closeAgent() { P.es?.close(); P.es = null; P.agentId = null; $('#agentPanel').classList.add('hidden'); }
+function renderAgentPanel(scrollBottom) {
+  const a = P.agent || {};
+  $('#agentTitle').textContent = a.description || 'Agent';
+  $('#agentSub').textContent = [{ running: 'Working', done: 'Done', failed: 'Failed', stopped: 'Stopped' }[a.state] || '', agentType(a.type), a.background ? 'Background' : '', agentElapsed(a)].filter(Boolean).join(' · ');
+  const el = $('#agentBody');
+  const near = el.scrollHeight - el.scrollTop - el.clientHeight < 120;
+  const results = toolResultsMap(P.items);
+  let html = P.offset ? '<div class="msg system">Earlier steps aren\'t shown.</div>' : '';
+  let run = [];
+  const flush = () => { if (run.length) html += toolGroupHTML(run, results); run = []; };
+  for (const it of P.items) {
+    if (it.kind === 'tool') { run.push(it); continue; }
+    if (it.kind === 'tool_result') continue;
+    flush();
+    html += it.kind === 'agent' ? agentHTML(it, P.nested) : itemHTML(it, results);
+  }
+  flush();
+  if (a.state === 'running') html += `<div class="typing"><span class="amark spin"></span>${esc(a.last ? activityText(a.last) : 'Working')}…</div>`;
+  if (a.state && a.state !== 'running' && a.report) html += `<div class="agent-report"><div class="label">Report</div><div class="md">${md(a.report)}</div></div>`;
+  if (!html) html = '<div class="msg system">Loading…</div>';
+  const open = new Set([...el.querySelectorAll('details[open]')].map((d) => d.dataset.k));
+  el.innerHTML = html;
+  el.querySelectorAll('details').forEach((d, n) => { d.dataset.k = n; if (open.has(String(n))) d.open = true; });
+  if (scrollBottom || near) el.scrollTop = el.scrollHeight;
+}
+$('#agentClose').onclick = closeAgent;
+document.addEventListener('keydown', (e) => { if (e.key === 'Escape' && P.agentId) closeAgent(); });
+document.addEventListener('click', (e) => {
+  const row = e.target.closest?.('.agent-row');
+  if (!row || !row.dataset.agent) return;
+  const chatId = row.closest('#agentPanel') ? P.chatId : S.current?.id;
+  if (chatId) openAgent(chatId, row.dataset.agent);
+});

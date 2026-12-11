@@ -8,7 +8,10 @@ import fs from 'node:fs';
 import path from 'node:path';
 import readline from 'node:readline';
 import { spawn, execFile } from 'node:child_process';
-import { Feed, clip, oneLine, genericToolSummary, saveUpload, HttpError, HOME, sleep } from './common.mjs';
+import { Feed, clip, oneLine, genericToolSummary, saveUpload, HttpError, HOME, sleep, projectOf, isScratchFolder, readHead } from './common.mjs';
+import { codexRequest, shellText } from './decisions.mjs';
+import { codexAgents } from './subagents.mjs';
+import { codexImages, imageRefs } from './images.mjs';
 
 const CODEX_HOME = process.env.CODEX_HOME || path.join(HOME, '.codex');
 const FORGE_HOME = process.env.FORGE_HOME || path.join(HOME, '.forge');
@@ -27,13 +30,6 @@ export const FLAVORS = {
     missing: "Forge isn't installed on this Mac (no ~/.forge/bin/forge)." },
 };
 
-/** "/bin/zsh -lc 'ls -la'" -> "ls -la" (what the agent actually asked to run). */
-function shellText(command) {
-  let c = String(command || '').replace(/^\/bin\/(ba|z)?sh -lc /, '');
-  if (c.length > 1 && c[0] === "'" && c.endsWith("'")) c = c.slice(1, -1).replace(/'\\''/g, "'");
-  else if (c.length > 1 && c[0] === '"' && c.endsWith('"')) c = c.slice(1, -1).replace(/\\(["\\$`])/g, '$1');
-  return c;
-}
 const IDLE_CLOSE_MS = 2 * 60 * 1000;
 // The Codex app lists interactive chats only (the app, the IDE extension, `codex` in a terminal); `codex exec`
 // runs and other programs' app-server sessions stay out of its sidebar, so they stay out of ours too.
@@ -131,6 +127,19 @@ function profiles(home = CODEX_HOME) {
   return out;
 }
 
+/**
+ * The models a Codex or Forge chat can use (the model button under the message box, and the new-chat sheet):
+ * "Default", the app-server's model/list, the config's own model when model/list doesn't name it (Forge's
+ * local model), then profiles, which can only be picked when a chat starts.
+ */
+export function modelChoices(base, listed = [], profs = []) {
+  const models = [{ id: '', label: `Default${base.model ? ` (${base.model})` : ''}` }];
+  for (const m of listed) models.push({ id: m.id, label: m.displayName || m.id, group: 'config' });
+  if (base.model && !listed.some((m) => m.id === base.model)) models.push({ id: base.model, label: base.model, group: 'config' });
+  for (const p of profs) models.push({ id: `profile:${p.name}`, label: `${p.name} profile${p.model ? ` — ${p.model}` : ''}${p.provider ? ` (${p.provider})` : ''}`, group: 'profile' });
+  return { models, defaultModel: base.model || listed.find((m) => m.isDefault)?.id || null };
+}
+
 // ---------- projects (the Codex app's sidebar) ----------
 // The Codex app's projects are the folders in config.toml's [projects."<path>"] tables. Their names live in
 // the app's account data; the app hands them to its agent through the `list_projects` tool, so the latest
@@ -171,10 +180,19 @@ function codexProjects(home = CODEX_HOME) {
   projectCaches.set(home, entry);
   return entry.list;
 }
-function projectFor(cwd, home = CODEX_HOME) {
+/** The Codex app's sidebar project a folder is in, if any. */
+function sidebarProject(cwd, home = CODEX_HOME) {
   if (!cwd) return null;
-  const p = codexProjects(home).find((x) => cwd === x.path || cwd.startsWith(x.path.replace(/\/$/, '') + '/'));
-  return p ? p.label : null;
+  return codexProjects(home).find((x) => cwd === x.path || cwd.startsWith(x.path.replace(/\/$/, '') + '/')) || null;
+}
+/**
+ * For grouping chats by project: the sidebar project a folder is in, else its git repo or folder: { name, path }.
+ * The home folder and the app's dated chat folders are on the trusted list but aren't projects.
+ */
+function projectFor(cwd, home = CODEX_HOME) {
+  const p = sidebarProject(cwd, home);
+  const root = p && p.path.replace(/\/$/, '');
+  return root && root !== HOME && !isScratchFolder(root) ? { name: p.label, path: root } : projectOf(cwd);
 }
 export { codexProjects };
 
@@ -264,6 +282,8 @@ export class CodexProvider {
     this.listing = null;
     this.locks = { at: 0, map: new Map(), running: null };
     this.cmdCache = new Map();
+    this.parents = new Map();   // threadId -> the thread it was forked or spawned from (or null)
+    this.extra = new Map();     // threads read on their own (sub-agents' threads), which the chat list leaves out
     this.runners = new Map();   // threadId -> CodexRunner
     this.starting = new Map();
     this.cache = new Map();     // threadId -> { turns: Map, order: [], items, loaded, stamp }
@@ -338,12 +358,33 @@ export class CodexProvider {
     }
     const src = typeof t.source === 'string' ? t.source : Object.keys(t.source || {})[0] || '';
     const source = /^claude[-_]remote$/.test(t.originator || '') ? 'remote' : src === 'vscode' || /desktop/i.test(t.originator || '') ? 'app' : src === 'exec' ? 'exec' : src === 'cli' ? 'cli' : src || this.id;
+    const proj = projectFor(t.cwd, this.home);
     return {
       id: this.prefix + t.id, provider: this.id, title: t.name || oneLine(t.preview, 120) || 'New chat', cwd: t.cwd,
       lastActivity: (t.updatedAt || t.createdAt || 0) * 1000, createdAt: (t.createdAt || 0) * 1000,
       archived: this.archived.has(t.id), source, model: t.model || null, modelProvider: t.modelProvider,
-      permissionMode: r?.mode || 'default', live, project: projectFor(t.cwd, this.home),
+      // `project` as it has always been (the sidebar project's name); `repo` and `projectPath` for By project.
+      permissionMode: r?.mode || 'default', live, project: sidebarProject(t.cwd, this.home)?.label || null, repo: proj?.name || null, projectPath: proj?.path || null,
+      parentId: this.parentOf(t),
     };
+  }
+
+  /**
+   * The chat a thread was forked or spawned from. thread/list leaves forkedFromId empty, so this falls back
+   * to the first line of the thread's file, which names it; read once per thread.
+   */
+  parentOf(t) {
+    const direct = t.forkedFromId || t.parentThreadId;
+    if (direct) return this.prefix + direct;
+    if (!this.parents.has(t.id)) {
+      if (!t.path) return null;
+      const head = readHead(t.path).split('\n')[0];
+      if (!head && fs.existsSync(t.path)) return null;   // not written yet
+      const m = head.match(/"forked_from_id":"([0-9a-f-]{36})"/) || head.match(/"parent_thread_id":"([0-9a-f-]{36})"/);
+      this.parents.set(t.id, m && m[1] !== t.id ? m[1] : null);
+    }
+    const p = this.parents.get(t.id);
+    return p ? this.prefix + p : null;
   }
 
   /** Which chats another program (Codex app, terminal) is holding, from the lock files. */
@@ -380,10 +421,11 @@ export class CodexProvider {
 
   async thread(tid) {
     if (!this.threads.has(tid)) await this.list().catch(() => {});
-    let t = this.threads.get(tid) || this.runners.get(tid)?.thread;
+    let t = this.threads.get(tid) || this.runners.get(tid)?.thread || this.extra.get(tid);
     if (!t) {
       try { t = (await (await this.readerRpc()).call('thread/read', { threadId: tid }))?.thread; } catch {}
-      if (t) this.threads.set(tid, t);
+      if (t?.parentThreadId) { this.extra.set(tid, t); if (this.extra.size > 50) this.extra.delete(this.extra.keys().next().value); }
+      else if (t) this.threads.set(tid, t);
     }
     return t;
   }
@@ -400,7 +442,7 @@ export class CodexProvider {
     let c = this.cache.get(tid);
     if (c?.loaded) return c;
     if (c?.loading) return c.loading;
-    c = { turns: new Map(), order: [], items: [], loaded: false };
+    c = { turns: new Map(), order: [], items: [], loaded: false, chatId: this.prefix + tid };
     this.cache.set(tid, c);
     if (this.cache.size > 30) this.cache.delete(this.cache.keys().next().value);
     c.loading = (async () => {
@@ -423,7 +465,20 @@ export class CodexProvider {
     })();
     try { return await c.loading; } catch (e) { this.cache.delete(tid); throw e; } finally { c.loading = null; }
   }
-  rebuild(c) { c.items = c.order.flatMap((id) => normalizeTurn(c.turns.get(id))); }
+  rebuild(c) {
+    c.items = c.order.flatMap((id) => normalizeTurn(c.turns.get(id), c.chatId));
+    c.agents = codexAgents(c.order.map((id) => c.turns.get(id)));
+  }
+
+  /** Picture `n` of a thread item (see providers/images.mjs), from the chat's loaded history. */
+  async image(tid, itemId, n) {
+    const c = await this.load(tid);
+    for (let i = c.order.length - 1; i >= 0; i--) {
+      const it = (c.turns.get(c.order[i])?.items || []).find((x) => x.id === itemId);
+      if (it) return codexImages(it)[n] || null;
+    }
+    return null;
+  }
 
   /** Re-reads the newest turns (cheap) and merges them in. */
   async refreshRecent(tid) {
@@ -436,7 +491,7 @@ export class CodexProvider {
       c.turns.set(turn.id, turn);
     }
     this.rebuild(c);
-    const t = this.threads.get(tid) || this.runners.get(tid)?.thread;
+    const t = this.threads.get(tid) || this.runners.get(tid)?.thread || this.extra.get(tid);
     if (t) c.stamp = this.stamp(t);
     return c.items;
   }
@@ -447,7 +502,7 @@ export class CodexProvider {
     if (f.refreshT) return;
     f.refreshT = setTimeout(async () => {
       f.refreshT = null;
-      try { f.feed.update(await this.refreshRecent(tid)); } catch (e) { console.error(`${this.id} refresh`, tid, e.message); }
+      try { f.feed.update(await this.refreshRecent(tid)); this.emitAgents(tid, f); } catch (e) { console.error(`${this.id} refresh`, tid, e.message); }
     }, ms);
   }
 
@@ -460,7 +515,7 @@ export class CodexProvider {
     // Chats driven elsewhere (Codex app, terminal) are followed through their saved history.
     f.timer = setInterval(async () => {
       if (this.rpcFor(tid)) return; // our own runner reports changes as they happen
-      const t = this.threads.get(tid);
+      const t = this.threads.get(tid) || this.extra.get(tid);
       const c = this.cache.get(tid);
       if (!t || !c?.loaded) return;
       const s = this.stamp(t);
@@ -491,7 +546,26 @@ export class CodexProvider {
     return {
       session: this.summary(t, await this.lockMap()), items: offset ? all.slice(offset) : all, total: all.length, offset,
       runner: r && !r.closed ? { state: r.pending.size ? 'needs_you' : r.state, model: r.model, permissionMode: r.mode, partial: r.partial } : null,
+      agents: c.agents || [], activity: null,
     };
+  }
+
+  /** A sub-agent's thread, read only, with what its row in the parent chat shows. */
+  async readAgent(parent, agentTid, limit) {
+    const pc = this.cache.get(parent)?.loaded ? this.cache.get(parent) : await this.load(parent).catch(() => null);
+    const agent = (pc?.agents || []).find((a) => a.agentId === agentTid);
+    if (!agent) throw new HttpError(404, { error: 'No such agent' });
+    const r = await this.read(agentTid, limit);
+    return { agent, items: r.items, total: r.total, offset: r.offset, stream: this.prefix + agentTid, agents: r.agents };
+  }
+
+  /** The parent chat's agent rows follow its sub-agents as they start and finish. */
+  emitAgents(tid, f) {
+    const agents = this.cache.get(tid)?.agents || [];
+    const key = JSON.stringify(agents.map((a) => [a.state, a.summary]));
+    if (!agents.length || key === f.agentsKey) return;
+    f.agentsKey = key;
+    this.ctx.emit('agents', { id: this.prefix + tid, agents, activity: null }, this.prefix + tid);
   }
 
   // ---------- running chats ----------
@@ -550,7 +624,7 @@ export class CodexProvider {
     }
     const r = await this.getRunner(tid, b);
     if (b.permissionMode && b.permissionMode !== r.mode) r.mode = b.permissionMode;
-    // A model picked in the phone's ⋯ menu (profiles can only be chosen when a chat starts).
+    // The model picked for this chat; turn/start carries it (profiles can only be chosen when a chat starts).
     if (b.model && !b.model.startsWith('profile:')) r.model = b.model;
     await r.send(b.text || '', images, b.clientId);
     return { id: this.prefix + tid };
@@ -576,6 +650,13 @@ export class CodexProvider {
     r.mode = mode;
     this.ctx.emit('state', { id: this.prefix + tid, state: r.state, permissionMode: mode }, this.prefix + tid);
   }
+  /// A model picked for an open chat: each turn/start names the model, so the next turn uses it.
+  async setModel(tid, model) {
+    const r = this.runners.get(tid);
+    if (!r || r.closed || !model || model.startsWith('profile:')) return;
+    r.model = model;
+    this.ctx.emit('state', { id: this.prefix + tid, state: r.pending.size ? 'needs_you' : r.state, model, permissionMode: r.mode }, this.prefix + tid);
+  }
   async release(tid) { this.runners.get(tid)?.close(); }
   async rename(tid, title) {
     const rpc = this.rpcFor(tid) || await this.readerRpc();
@@ -589,15 +670,14 @@ export class CodexProvider {
   async info() {
     if (!this.bin) return { id: this.id, name: this.name, available: false, error: this.error, models: [], modes: [] };
     if (!this.infoCache || Date.now() - this.infoCache.at > 120000) {
+      this.base = tomlTop(path.join(this.home, 'config.toml'));
       let models = [];
       // Forge runs only the local model in its config.toml; the built-in catalog is OpenAI's cloud models.
       if (this.flavor.id === 'codex') try { models = ((await (await this.readerRpc()).call('model/list', {}))?.data || []).filter((m) => !m.hidden); } catch {}
-      const list = [{ id: '', label: `Default${this.base.model ? ` (${this.base.model})` : ''}` }];
-      for (const m of models) list.push({ id: m.id, label: m.displayName || m.id, group: 'config' });
-      for (const p of profiles(this.home)) list.push({ id: `profile:${p.name}`, label: `${p.name} profile${p.model ? ` — ${p.model}` : ''}${p.provider ? ` (${p.provider})` : ''}`, group: 'profile' });
-      this.infoCache = { at: Date.now(), value: { id: this.id, name: this.name, available: true, models: list, modes: this.flavor.id === 'codex' ? MODES : MODES.map((m) => m.id === 'default' ? { ...m, label: `${this.name} default (your config)` } : m), defaultMode: 'default' } };
+      this.infoCache = { at: Date.now(), value: { id: this.id, name: this.name, available: true, ...modelChoices(this.base, models, profiles(this.home)), modes: this.flavor.id === 'codex' ? MODES : MODES.map((m) => m.id === 'default' ? { ...m, label: `${this.name} default (your config)` } : m), defaultMode: 'default' } };
     }
-    return { ...this.infoCache.value, projects: codexProjects(this.home).map((p) => ({ label: p.label, path: p.path })) };
+    const projects = codexProjects(this.home).filter((p) => p.path.replace(/\/$/, '') !== HOME && !isScratchFolder(p.path));
+    return { ...this.infoCache.value, projects: projects.map((p) => ({ label: p.label, path: p.path })) };
   }
 }
 
@@ -616,6 +696,7 @@ class CodexRunner {
     this.closed = false;
     this.ready = false;
     this.pending = new Map();  // rpc request id -> approval id
+    this.requestTurn = new Map();  // rpc request id -> its turn, so a finished turn clears what it left waiting
     this.partial = '';
     this.partialItem = null;
     this.turnId = null;
@@ -704,6 +785,7 @@ class CodexRunner {
         this.turnId = null;
         this.clearPartial();
         const t = p.turn || {};
+        for (const [rid, turn] of this.requestTurn) if (turn === t.id) this.finishRequest(rid);
         if (t.status === 'failed') this.ctx.emit('result', { id: this.key, isError: true, text: t.error?.message || 'The turn failed.' }, this.key);
         this.setState('idle');
         this.pv.scheduleRefresh(this.threadId, 50);
@@ -751,66 +833,26 @@ class CodexRunner {
 
   onRequest(id, method, p) {
     this.lastActive = Date.now();
-    const add = (payload, answer) => {
-      const aid = this.ctx.addApproval({ sessionId: this.key, provider: this.pv.id, ...payload }, async (b) => {
-        if (!this.pending.has(id)) return;
-        this.rpc.respond(id, answer(b));
-        this.finishRequest(id);
-        if (b.decision === 'deny' && b.message) this.send(b.message).catch(() => {});
-      });
-      this.pending.set(id, aid);
-      this.ctx.emit('state', { id: this.key, state: 'needs_you' }, this.key);
-      this.pv.listAt = 0; this.ctx.invalidate();
-    };
-    const decide = (b) => ({ decision: b.decision === 'deny' ? 'decline' : b.decision === 'always' ? 'acceptForSession' : 'accept' });
-    switch (method) {
-      case 'item/commandExecution/requestApproval': {
-        const cmd = shellText(p.command);
-        const lines = [`$ ${cmd}`];
-        if (p.cwd) lines.push(`in ${p.cwd}`);
-        if (p.reason) lines.push(p.reason);
-        return add({ tool: 'Bash', title: p.networkApprovalContext ? `${this.pv.name} wants network access` : `${this.pv.name} wants to run a command`, summary: clip(lines.join('\n\n'), 4000), canAlways: true, input: { command: cmd } }, decide);
-      }
-      case 'item/fileChange/requestApproval': {
-        const item = this.items.get(p.itemId);
-        const changes = (item?.changes || []).map((c) => `${c.kind?.type || 'update'} ${c.path}\n${c.diff || ''}`).join('\n\n');
-        return add({ tool: 'Edit', title: `${this.pv.name} wants to change files`, summary: clip([changes, p.reason, p.grantRoot ? `Write access to ${p.grantRoot}` : ''].filter(Boolean).join('\n\n') || 'File changes', 4000), canAlways: true, input: {} }, decide);
-      }
-      case 'item/tool/requestUserInput': {
-        const qs = p.questions || [];
-        const questions = qs.map((q) => ({ question: q.question, header: q.header, multiSelect: false, options: (q.options || []).map((o) => ({ label: o.label, description: o.description || '' })) }));
-        return add({ tool: 'AskUserQuestion', title: `${this.pv.name} has a question`, input: { questions } }, (b) => {
-          const answers = {};
-          if (b.decision !== 'deny') qs.forEach((q, i) => {
-            const a = String(b.answers?.[questions[i].question] ?? '').trim();
-            if (a && a !== '[No preference]') answers[q.id] = { answers: [a] };
-          });
-          return { answers };
-        });
-      }
-      case 'item/permissions/requestApproval': {
-        const perms = p.permissions || {};
-        const summary = [p.reason, perms.fileSystem ? `Files: ${JSON.stringify(perms.fileSystem)}` : '', perms.network ? `Network: ${JSON.stringify(perms.network)}` : ''].filter(Boolean).join('\n\n');
-        return add({ tool: 'Permissions', title: `${this.pv.name} wants more access`, summary: clip(summary || 'Extra permissions', 4000), canAlways: true, input: perms }, (b) => {
-          if (b.decision === 'deny') return { permissions: {}, scope: 'turn' };
-          const granted = {};
-          if (perms.fileSystem) granted.fileSystem = perms.fileSystem;
-          if (perms.network) granted.network = perms.network;
-          return { permissions: granted, scope: b.decision === 'always' ? 'session' : 'turn' };
-        });
-      }
-      case 'mcpServer/elicitation/request':
-        return add({ tool: 'MCP', title: `${p.serverName || 'A tool'} is asking`, summary: clip(p.message || '', 4000), canAlways: false, input: {} },
-          (b) => b.decision === 'deny' ? { action: 'decline', content: null, _meta: null } : { action: 'accept', content: {}, _meta: null });
-      default:
-        this.rpc.respondError(id, `${method} isn't supported by Claude Remote`);
-    }
+    // Approvals, questions and forms all become boxes on the phone (providers/decisions.mjs).
+    const req = codexRequest(method, p, { name: this.pv.name, items: this.items });
+    if (!req) return this.rpc.respondError(id, `${method} isn't supported by Claude Remote`);
+    const aid = this.ctx.addApproval({ sessionId: this.key, provider: this.pv.id, ...req.payload }, async (b) => {
+      if (!this.pending.has(id)) return;
+      this.rpc.respond(id, req.reply(b));
+      this.finishRequest(id);
+      if (b.decision === 'deny' && b.message) this.send(b.message).catch(() => {});
+    });
+    this.pending.set(id, aid);
+    if (p.turnId) this.requestTurn.set(id, p.turnId);
+    this.ctx.emit('state', { id: this.key, state: 'needs_you' }, this.key);
+    this.pv.listAt = 0; this.ctx.invalidate();
   }
 
   finishRequest(rpcId) {
     const aid = this.pending.get(rpcId);
     if (aid == null) return;
     this.pending.delete(rpcId);
+    this.requestTurn.delete(rpcId);
     this.ctx.finishApproval(aid);
     this.ctx.emit('state', { id: this.key, state: this.pending.size ? 'needs_you' : this.state }, this.key);
     this.pv.listAt = 0; this.ctx.invalidate();
@@ -849,9 +891,21 @@ function textOf(content) {
   }).filter(Boolean).join('\n');
 }
 
-export function normalizeTurn(turn) {
+/**
+ * A Codex or Forge turn as chat items. `chatId` lets items point at their pictures: a tool's result carries
+ * `imageRefs` for what it looked at, your message for what you attached, and a picture a model made is its
+ * own `image` item, shown full width as part of the reply.
+ */
+export function normalizeTurn(turn, chatId = null) {
   if (!turn) return [];
   const items = [];
+  // Pictures in this item: what it looked at (on its tool result) or what it made (an `image` item after it).
+  const seen = (it) => (chatId ? imageRefs(codexImages(it), chatId, it.id, (s) => !s.made) : []);
+  const made = (it) => {
+    const refs = chatId ? imageRefs(codexImages(it), chatId, it.id, (s) => s.made) : [];
+    if (refs.length) items.push({ kind: 'image', uuid: `${it.id}:image`, imageRefs: refs });
+  };
+  const withRefs = (item, refs) => (refs.length ? { ...item, imageRefs: refs } : item);
   for (const it of turn.items || []) {
     const uuid = it.id;
     switch (it.type) {
@@ -862,7 +916,7 @@ export function normalizeTurn(turn) {
           else if (c.type === 'image' || c.type === 'localImage') images++;
           else if (c.type === 'mention' || c.type === 'skill') text += (text ? ' ' : '') + `@${c.name}`;
         }
-        if (text || images) items.push({ kind: 'user', uuid, text, images });
+        if (text || images) items.push(withRefs({ kind: 'user', uuid, text, images }, seen(it)));
         break;
       }
       case 'agentMessage':
@@ -888,12 +942,15 @@ export function normalizeTurn(turn) {
       }
       case 'mcpToolCall': {
         items.push({ kind: 'tool', uuid, id: it.id, name: `${it.server}.${it.tool}`, summary: clip(genericToolSummary(it.tool, it.arguments), 1500) });
-        if (it.status && it.status !== 'inProgress') items.push({ kind: 'tool_result', uuid, toolUseId: it.id, isError: it.status === 'failed', text: clip(it.error?.message || textOf(it.result?.content), 3000) });
+        if (it.status && it.status !== 'inProgress') {
+          items.push(withRefs({ kind: 'tool_result', uuid, toolUseId: it.id, isError: it.status === 'failed', text: clip(it.error?.message || textOf(it.result?.content), 3000) }, seen(it)));
+          made(it);
+        }
         break;
       }
       case 'dynamicToolCall': {
         items.push({ kind: 'tool', uuid, id: it.id, name: it.tool, summary: clip(genericToolSummary(it.tool, it.arguments), 1500) });
-        if (it.status && it.status !== 'inProgress') items.push({ kind: 'tool_result', uuid, toolUseId: it.id, isError: it.success === false, text: clip(textOf(it.contentItems), 3000) });
+        if (it.status && it.status !== 'inProgress') items.push(withRefs({ kind: 'tool_result', uuid, toolUseId: it.id, isError: it.success === false, text: clip(textOf(it.contentItems), 3000) }, seen(it)));
         break;
       }
       case 'webSearch':
@@ -902,11 +959,20 @@ export function normalizeTurn(turn) {
         break;
       case 'imageView':
         items.push({ kind: 'tool', uuid, id: it.id, name: 'ViewImage', summary: it.path || '' });
-        items.push({ kind: 'tool_result', uuid, toolUseId: it.id, isError: false, text: '' });
+        items.push(withRefs({ kind: 'tool_result', uuid, toolUseId: it.id, isError: false, text: '' }, seen(it)));
+        break;
+      case 'imageGeneration':
+        // A picture Codex made: part of the reply, full width.
+        if (it.status !== 'failed') made(it);
         break;
       case 'collabAgentToolCall':
+        // A spawned agent gets a row of its own (keyed by its thread); other calls to agents are tool steps.
+        if (it.tool === 'spawnAgent' && it.receiverThreadIds?.length) { for (const tid of it.receiverThreadIds) items.push({ kind: 'agent', uuid: `${uuid}:${tid}`, id: tid, name: 'Agent', summary: oneLine(it.prompt || 'Agent', 100) }); break; }
         items.push({ kind: 'tool', uuid, id: it.id, name: 'Agent', summary: clip(it.prompt || String(it.tool || ''), 1500) });
         if (it.status && it.status !== 'inProgress') items.push({ kind: 'tool_result', uuid, toolUseId: it.id, isError: it.status === 'failed', text: '' });
+        break;
+      case 'subAgentActivity':
+        if (it.kind === 'started' && it.agentThreadId) items.push({ kind: 'agent', uuid, id: it.agentThreadId, name: 'Agent', summary: it.agentPath || 'Agent' });
         break;
       case 'contextCompaction':
         items.push({ kind: 'system', uuid, text: 'Conversation compacted' });
