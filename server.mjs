@@ -27,6 +27,7 @@ import { findClaudeFolders } from './providers/claude-folders.mjs';
 import { Suggestions, textKey } from './providers/suggest.mjs';
 import { kindOf, claudeDecision, claudeForm, formResult } from './providers/decisions.mjs';
 import { ForgeVoice, refuseUpgrade } from './providers/voice.mjs';
+import { claudeImages, imageRefs, readImage } from './providers/images.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const HOME = os.homedir();
@@ -484,7 +485,9 @@ function resultText(content) {
   if (Array.isArray(content)) return content.map(c => c.type === 'text' ? c.text : c.type === 'image' ? '[image]' : '').join('\n');
   return '';
 }
-function normalize(messages) {
+/// Transcript messages as chat items. Pictures become references (providers/images.mjs): a tool's result
+/// carries `imageRefs` for the images it returned, and your message for the ones you attached.
+function normalize(messages, chatId) {
   const items = [];
   for (const m of messages) {
     const msg = m.message || {};
@@ -498,14 +501,18 @@ function normalize(messages) {
     if (m.type === 'user') {
       const texts = [];
       let images = 0;
+      const pics = chatId && m.uuid ? claudeImages(m) : [];
+      const refs = (owner) => (pics.length ? imageRefs(pics, chatId, m.uuid, (p) => p.owner === owner) : []);
       for (const c of content) {
         if (c.type === 'text') { const t = cleanUserText(c.text); if (t) texts.push(t); }
         else if (c.type === 'image') images++;
         else if (c.type === 'tool_result') {
-          items.push({ kind: 'tool_result', uuid: m.uuid, toolUseId: c.tool_use_id, isError: !!c.is_error, text: clip(resultText(c.content), 3000) });
+          const r = refs(c.tool_use_id);
+          items.push({ kind: 'tool_result', uuid: m.uuid, toolUseId: c.tool_use_id, isError: !!c.is_error, text: clip(resultText(c.content), 3000), ...(r.length ? { imageRefs: r } : {}) });
         }
       }
-      if (texts.length || images) items.push({ kind: 'user', uuid: m.uuid, text: texts.join('\n\n'), images });
+      const mine = images ? refs('user') : [];
+      if (texts.length || images) items.push({ kind: 'user', uuid: m.uuid, text: texts.join('\n\n'), images, ...(mine.length ? { imageRefs: mine } : {}) });
     } else if (m.type === 'assistant') {
       for (const c of content) {
         if (c.type === 'text' && c.text?.trim()) items.push({ kind: 'assistant', uuid: m.uuid, text: c.text });
@@ -516,8 +523,12 @@ function normalize(messages) {
   return items;
 }
 
-// Incremental JSONL reader: only new bytes are parsed after the first read.
-const tcache = new Map(); // id -> { file, offset, rest: Buffer, items, toolIdx }
+// Incremental JSONL reader: only new bytes are parsed after the first read. Lines are picked out of the raw
+// bytes, so lines no chat item comes from are never decoded; lines holding pictures are remembered by where they
+// sit in the file, so a picture is read back from there instead of being kept in memory.
+const tcache = new Map(); // id -> { file, offset, rest: Buffer, items, pictures: Map(message uuid -> [position, length]) }
+const LINE_KEYS = ['"type":"user"', '"type":"assistant"', 'compact_boundary', '"queued_command"'].map((k) => Buffer.from(k));
+const IMAGE_KEY = Buffer.from('"type":"image"');
 function entryToMessage(d) {
   if (!d || d.isSidechain || d.isMeta || d.isCompactSummary) return null;
   // Slash commands run on the chat (e.g. a model switch from the phone) show as a small note, not as your message.
@@ -543,29 +554,54 @@ function readTranscriptSync(id) {
   if (!c || !c.file) {
     const file = transcriptFile(id);
     if (!file) return [];
-    c = { file, offset: 0, rest: Buffer.alloc(0), items: [] };
+    c = { file, offset: 0, rest: Buffer.alloc(0), items: [], pictures: new Map() };
     tcache.set(id, c);
     if (tcache.size > 40) tcache.delete(tcache.keys().next().value);
   }
   let st; try { st = fs.statSync(c.file); } catch { return c.items; }
-  if (st.size < c.offset) { c.offset = 0; c.rest = Buffer.alloc(0); c.items = []; }
+  if (st.size < c.offset) { c.offset = 0; c.rest = Buffer.alloc(0); c.items = []; c.pictures = new Map(); }
   if (st.size > c.offset) {
     const buf = Buffer.alloc(st.size - c.offset);
     const fd = fs.openSync(c.file, 'r');
     try { fs.readSync(fd, buf, 0, buf.length, c.offset); } finally { fs.closeSync(fd); }
+    const base = c.offset - c.rest.length;   // where `all` starts in the file
     c.offset = st.size;
     const all = c.rest.length ? Buffer.concat([c.rest, buf]) : buf;
     const lastNL = all.lastIndexOf(10);
     if (lastNL === -1) { c.rest = all; return c.items; }
     c.rest = all.subarray(lastNL + 1);
     const msgs = [];
-    for (const line of all.subarray(0, lastNL).toString('utf8').split('\n')) {
-      if (!line || (!line.includes('"type":"user"') && !line.includes('"type":"assistant"') && !line.includes('compact_boundary') && !line.includes('"queued_command"'))) continue;
-      try { const m = entryToMessage(JSON.parse(line)); if (m) msgs.push(m); } catch {}
+    for (let start = 0; start < lastNL;) {
+      let nl = all.indexOf(10, start);
+      if (nl === -1 || nl > lastNL) nl = lastNL;
+      const line = all.subarray(start, nl);
+      if (line.length && LINE_KEYS.some((k) => line.includes(k))) {
+        try {
+          const m = entryToMessage(JSON.parse(line.toString('utf8')));
+          if (m) {
+            msgs.push(m);
+            if (m.uuid && line.includes(IMAGE_KEY)) c.pictures.set(m.uuid, [base + start, nl - start]);
+          }
+        } catch {}
+      }
+      start = nl + 1;
     }
-    if (msgs.length) c.items.push(...normalize(msgs));
+    if (msgs.length) c.items.push(...normalize(msgs, id));
   }
   return c.items;
+}
+/// Picture `n` of a transcript message (its place in claudeImages), read back from the transcript.
+async function claudeImage(id, uuid, n) {
+  readTranscriptSync(id);
+  const c = tcache.get(id);
+  const at = c?.pictures?.get(uuid);
+  if (!at) return null;
+  const buf = Buffer.alloc(at[1]);
+  const fh = await fsp.open(c.file, 'r');
+  try { await fh.read(buf, 0, at[1], at[0]); } finally { await fh.close(); }
+  let m = null;
+  try { m = entryToMessage(JSON.parse(buf.toString('utf8'))); } catch { return null; }
+  return m?.uuid === uuid ? claudeImages(m)[n] || null : null;
 }
 async function readTranscript(id) { return readTranscriptSync(id); }
 
@@ -1158,6 +1194,18 @@ function send(res, code, body, type = 'application/json') {
   res.writeHead(code, { 'content-type': type, 'cache-control': 'no-store' });
   res.end(type === 'application/json' ? JSON.stringify(body) : body);
 }
+/// A picture's bytes. One kept in a chat's history never changes, so it's cached for good; one read from a file
+/// (an image Codex looked at, which may be written again) is kept a few minutes, then checked by its size and date.
+function sendImage(req, res, img) {
+  const headers = { 'content-type': img.type, 'content-length': img.buf.length, 'x-content-type-options': 'nosniff' };
+  if (img.file) {
+    const etag = `"${img.file.size.toString(36)}-${Math.floor(img.file.mtimeMs).toString(36)}"`;
+    Object.assign(headers, { etag, 'cache-control': 'private, max-age=300' });
+    if (req.headers['if-none-match'] === etag) { res.writeHead(304, { etag, 'cache-control': headers['cache-control'] }); return res.end(); }
+  } else headers['cache-control'] = 'private, max-age=31536000, immutable';
+  res.writeHead(200, headers);
+  res.end(img.buf);
+}
 async function body(req, limit = 40 * 1024 * 1024) {
   const chunks = []; let n = 0;
   for await (const c of req) { n += c.length; if (n > limit) throw new Error('too large'); chunks.push(c); }
@@ -1423,6 +1471,21 @@ code{word-break:break-all;font-size:12px;color:#a29f94;display:block;max-width:3
       try { return await assistants.chat(aid, String(b.text), res); }
       catch (e) { if (!res.headersSent) return send(res, 400, { error: 'bad_request', message: e.message }); res.end(); return; }
     }
+  }
+
+  // A picture in a chat (providers/images.mjs): /api/sessions/<chat>/image/<item>/<n>.
+  const pm = p.match(/^\/api\/sessions\/([^/]+)\/image\/([^/]+)\/(\d{1,4})$/);
+  if (pm && req.method === 'GET') {
+    let id, item;
+    try { id = decodeURIComponent(pm[1]); item = decodeURIComponent(pm[2]); } catch { return send(res, 400, { error: 'bad address' }); }
+    // Chat ids as the other routes take them: a Claude chat's uuid (with its account), or a Codex or Forge thread.
+    if (!/^(?:(?:claude-[\w-]+:)?[0-9a-f-]{36}|(?:codex|forge):[\w.-]+)$/i.test(id) || !/^[\w.:-]{1,200}$/.test(item)) return send(res, 404, { error: 'not found' });
+    const rt = route(id);
+    if (rt === undefined || (rt === null && !accountOf(id))) return send(res, 404, { error: 'not found' });
+    const src = rt ? await rt.p.image(rt.raw, item, Number(pm[3])) : await claudeImage(id, item, Number(pm[3]));
+    const img = await readImage(src);
+    if (!img) return send(res, 404, { error: 'No such picture' });
+    return sendImage(req, res, img);
   }
 
   if (p === '/api/sessions' && req.method === 'GET') {
