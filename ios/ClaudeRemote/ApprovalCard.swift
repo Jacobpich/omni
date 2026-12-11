@@ -52,13 +52,12 @@ struct ApprovalCard: View {
         Group {
             Label(approval.title ?? "\(appName(approval.app)) wants to use \(approval.tool)", systemImage: "hand.raised.fill")
                 .font(.subheadline.bold())
-            ScrollView {
+            FitOrScroll(maxHeight: 160) {
                 Text(approval.summary ?? "")
                     .font(.system(.caption, design: .monospaced))
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .textSelection(.enabled)
             }
-            .frame(maxHeight: 160)
             .padding(8)
             .background(Color(.secondarySystemBackground), in: RoundedRectangle(cornerRadius: 8))
             // "Allow for this chat" is long: the buttons stack when they don't fit on one line.
@@ -94,8 +93,7 @@ struct ApprovalCard: View {
     private var plan: some View {
         Group {
             Label("Claude's plan is ready", systemImage: "list.bullet.clipboard").font(.subheadline.bold())
-            ScrollView { MarkdownView(text: approval.input?["plan"]?.string ?? "") }
-                .frame(maxHeight: 260)
+            FitOrScroll(maxHeight: 260) { MarkdownView(text: approval.input?["plan"]?.string ?? "") }
             HStack {
                 Button("Keep planning") { denyReason = ""; replanning = true }.buttonStyle(.bordered)
                 Button("Approve plan") { answer("allow") }.buttonStyle(.filled)
@@ -347,5 +345,21 @@ struct ApprovalCard: View {
                         answerLists: [String: [String]]? = nil, content: [String: JSONValue]? = nil) {
         busy = true
         Task { await app.answer(approval, decision: decision, message: message, answers: answers, answerLists: answerLists, content: content) }
+    }
+}
+
+/// Its content at its own height, scrolling only once it's taller than `maxHeight`
+/// (a bare ScrollView always takes the whole `maxHeight`).
+private struct FitOrScroll<Content: View>: View {
+    let maxHeight: CGFloat
+    @ViewBuilder let content: Content
+    @State private var height: CGFloat = 0
+
+    var body: some View {
+        ScrollView {
+            content.onGeometryChange(for: CGFloat.self) { $0.size.height } action: { height = $0 }
+        }
+        .frame(height: min(max(height, 1), maxHeight))
+        .scrollBounceBehavior(.basedOnSize)
     }
 }
