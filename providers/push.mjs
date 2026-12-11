@@ -174,7 +174,7 @@ export class ChatWatcher {
       this.prev.set(c.id, st);
       if (!this.seeded) { if (st === 'running' || st === 'starting') this.ran.set(c.id, true); continue; }
       const name = c.title || 'A chat';
-      const app = c.provider === 'codex' || c.id.startsWith('codex:') ? 'Codex' : c.provider === 'opencode' || c.id.startsWith('opencode:') ? 'OpenCode' : 'Claude Code';
+      const app = c.provider === 'codex' || c.id.startsWith('codex:') ? 'Codex' : c.provider === 'forge' || c.id.startsWith('forge:') ? 'Forge' : 'Claude Code';
       if (st === 'running' || st === 'starting') { this.ran.set(c.id, true); this.ending.delete(c.id); continue; }
       if (st === 'needs_you') {
         this.ending.delete(c.id);

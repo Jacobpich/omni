@@ -1,4 +1,4 @@
-// Shared helpers for the Codex and OpenCode providers.
+// Shared helpers for the Codex and Forge providers.
 import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';

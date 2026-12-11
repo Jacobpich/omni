@@ -69,7 +69,7 @@ export class Assistants {
       base: kind === 'chat' ? trim(String(b.base).trim()) : undefined,
       model: kind === 'chat' ? (String(b.model || '').trim() || undefined) : undefined,
       system: kind === 'chat' ? (String(b.system || '').trim() || undefined) : undefined,
-      icon: (/^(codex|claude|opencode|local)$/.test(String(b.icon || '')) ? b.icon : a.icon) || (kind === 'chat' ? 'local' : undefined),
+      icon: (/^(codex|claude|forge|local)$/.test(String(b.icon || '')) ? b.icon : a.icon) || (kind === 'chat' ? 'local' : undefined),
     });
     if (typeof b.key === 'string' && b.key) a.key = b.key.trim();
     if (b.key === null) delete a.key;

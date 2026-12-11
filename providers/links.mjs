@@ -1,4 +1,4 @@
-// Finds the Tailscale install links chats have posted (Claude, Codex and OpenCode), and when, so the app hub
+// Finds the Tailscale install links chats have posted (Claude, Codex and Forge), and when, so the app hub
 // can sort apps by the most recent link and tell which chat each link came from.
 // Transcripts are read incrementally (only bytes added since the last pass), so this stays cheap.
 import fs from 'node:fs';
@@ -17,7 +17,6 @@ export class LinkFinder {
     this.file = path.join(dataDir, 'apps', 'links.json');
     const s = readJSON(this.file, {});
     this.files = s.files || {};   // transcript path -> bytes already read
-    this.ocAt = s.ocAt || 0;      // OpenCode: newest part time already read
     this.hits = s.hits || {};     // "<chat id> <url>" -> newest time (ms) the chat posted it
     this.at = 0; this.busy = null;
   }
@@ -34,7 +33,7 @@ export class LinkFinder {
   }
 
   async scan() {
-    const before = JSON.stringify([this.files, this.ocAt, Object.keys(this.hits).length]);
+    const before = JSON.stringify([this.files, Object.keys(this.hits).length]);
     // Claude: one transcript per chat; the file name is the chat id.
     for (const dir of await ls(path.join(HOME, '.claude/projects'))) {
       const d = path.join(HOME, '.claude/projects', dir);
@@ -47,33 +46,21 @@ export class LinkFinder {
         });
       }
     }
-    // Codex: rollout files named ...-<thread id>.jsonl (older compressed ones are skipped).
-    for (const f of await walk(path.join(HOME, '.codex/sessions'), 4)) {
-      const m = f.match(/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\.jsonl$/);
-      if (!m) continue;
-      await this.readNew(f, (j) => {
-        const p = j.payload;
-        if (j.type !== 'response_item' || p?.type !== 'message' || p.role !== 'assistant') return;
-        for (const c of p.content || []) if (typeof c.text === 'string') this.add('codex:' + m[1], c.text, Date.parse(j.timestamp));
-      });
+    // Codex and Forge (a Codex build): rollout files named ...-<thread id>.jsonl (older compressed ones are skipped).
+    for (const [prefix, home] of [['codex:', '.codex'], ['forge:', '.forge']]) {
+      for (const f of await walk(path.join(HOME, home, 'sessions'), 4)) {
+        const m = f.match(/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\.jsonl$/);
+        if (!m) continue;
+        await this.readNew(f, (j) => {
+          const p = j.payload;
+          if (j.type !== 'response_item' || p?.type !== 'message' || p.role !== 'assistant') return;
+          for (const c of p.content || []) if (typeof c.text === 'string') this.add(prefix + m[1], c.text, Date.parse(j.timestamp));
+        });
+      }
     }
-    // OpenCode: assistant text parts in its database.
-    const db = path.join(HOME, '.local/share/opencode/opencode.db');
-    if (fs.existsSync(db)) {
-      try {
-        const q = `select p.session_id, p.time_created, p.data from session_part p join session_message m on m.id = p.message_id
-                   where p.type = 'text' and m.type = 'assistant' and p.time_created > ${Number(this.ocAt) || 0} and p.data like '%ts.net%'`;
-        const { stdout } = await run('sqlite3', ['-readonly', '-json', db, q], { timeout: 20000, maxBuffer: 64 << 20 });
-        for (const r of stdout.trim() ? JSON.parse(stdout) : []) {
-          let text = ''; try { text = JSON.parse(r.data).text || ''; } catch {}
-          this.add('opencode:' + r.session_id, text, Number(r.time_created));
-          this.ocAt = Math.max(this.ocAt, Number(r.time_created));
-        }
-      } catch {}
-    }
-    if (JSON.stringify([this.files, this.ocAt, Object.keys(this.hits).length]) !== before || this.dirty) {
+    if (JSON.stringify([this.files, Object.keys(this.hits).length]) !== before || this.dirty) {
       this.dirty = false;
-      writeJSON(this.file, { files: this.files, ocAt: this.ocAt, hits: this.hits });
+      writeJSON(this.file, { files: this.files, hits: this.hits });
     }
   }
 

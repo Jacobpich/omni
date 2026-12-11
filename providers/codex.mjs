@@ -11,8 +11,21 @@ import { spawn, execFile } from 'node:child_process';
 import { Feed, clip, oneLine, genericToolSummary, saveUpload, HttpError, HOME, sleep } from './common.mjs';
 
 const CODEX_HOME = process.env.CODEX_HOME || path.join(HOME, '.codex');
-const LOCK_DIR = path.join(CODEX_HOME, 'thread-writer-locks');
-const PREFIX = 'codex:';
+const FORGE_HOME = process.env.FORGE_HOME || path.join(HOME, '.forge');
+
+// Forge (github.com/drewddudney/local-AI-tools) is a build of Codex that runs on a local model (oMLX).
+// Same app-server protocol, so the same provider drives it with its own home, binary and chat ids.
+function findForge() {
+  const bin = path.join(FORGE_HOME, 'bin', 'forge');
+  return fs.existsSync(bin) ? bin : null;
+}
+export const FLAVORS = {
+  codex: { id: 'codex', name: 'Codex', home: CODEX_HOME, homeEnv: 'CODEX_HOME', findBin: findCodex,
+    appRe: /ChatGPT\.app|Codex\.app/, appName: 'the Codex app', missing: "Codex isn't installed on this Mac." },
+  forge: { id: 'forge', name: 'Forge', home: FORGE_HOME, homeEnv: 'FORGE_HOME', findBin: findForge,
+    appRe: /\/\.forge\/bin\/forge .*app-server --listen|Forge\.app/, appName: 'Forge (its engine or apps)',
+    missing: "Forge isn't installed on this Mac (no ~/.forge/bin/forge)." },
+};
 
 /** "/bin/zsh -lc 'ls -la'" -> "ls -la" (what the agent actually asked to run). */
 function shellText(command) {
@@ -102,17 +115,17 @@ export function parseToml(text) {
   }
   return root;
 }
-function profileConfig(name) {
+function profileConfig(name, home = CODEX_HOME) {
   if (!name || !/^[\w.-]+$/.test(name)) return null;
-  try { return parseToml(fs.readFileSync(path.join(CODEX_HOME, `${name}.config.toml`), 'utf8')); } catch { return null; }
+  try { return parseToml(fs.readFileSync(path.join(home, `${name}.config.toml`), 'utf8')); } catch { return null; }
 }
 
-function profiles() {
+function profiles(home = CODEX_HOME) {
   const out = [];
   let files = [];
-  try { files = fs.readdirSync(CODEX_HOME).filter((f) => f.endsWith('.config.toml') && f !== 'config.toml'); } catch {}
+  try { files = fs.readdirSync(home).filter((f) => f.endsWith('.config.toml') && f !== 'config.toml'); } catch {}
   for (const f of files) {
-    const t = tomlTop(path.join(CODEX_HOME, f));
+    const t = tomlTop(path.join(home, f));
     out.push({ name: f.replace(/\.config\.toml$/, ''), model: t.model || null, provider: t.model_provider || null });
   }
   return out;
@@ -122,11 +135,12 @@ function profiles() {
 // The Codex app's projects are the folders in config.toml's [projects."<path>"] tables. Their names live in
 // the app's account data; the app hands them to its agent through the `list_projects` tool, so the latest
 // such result in the chat logs gives the names. A folder with no known name shows as its own folder name.
-let projectCache = { at: 0, list: [] };
-function codexProjects() {
-  if (Date.now() - projectCache.at < 60e3) return projectCache.list;
+const projectCaches = new Map(); // home -> { at, list }
+function codexProjects(home = CODEX_HOME) {
+  const cached = projectCaches.get(home);
+  if (cached && Date.now() - cached.at < 60e3) return cached.list;
   let roots = [];
-  try { roots = Object.keys(parseToml(fs.readFileSync(path.join(CODEX_HOME, 'config.toml'), 'utf8')).projects || {}); } catch {}
+  try { roots = Object.keys(parseToml(fs.readFileSync(path.join(home, 'config.toml'), 'utf8')).projects || {}); } catch {}
   const labels = new Map();
   const files = [];
   const walk = (dir, depth) => {
@@ -138,8 +152,8 @@ function codexProjects() {
       else if (e.name.endsWith('.jsonl')) { try { files.push([fs.statSync(p).mtimeMs, p]); } catch {} }
     }
   };
-  walk(path.join(CODEX_HOME, 'sessions'), 0);
-  walk(path.join(CODEX_HOME, 'archived_sessions'), 0);
+  walk(path.join(home, 'sessions'), 0);
+  walk(path.join(home, 'archived_sessions'), 0);
   files.sort((a, b) => a[0] - b[0]); // oldest first, so newer names win
   for (const [, f] of files) {
     let text = '';
@@ -150,15 +164,16 @@ function codexProjects() {
     while ((m = re.exec(text))) labels.set(m[2], m[1]);
   }
   const all = new Set([...roots, ...labels.keys()]);
-  projectCache = {
+  const entry = {
     at: Date.now(),
     list: [...all].map((p) => ({ path: p, label: labels.get(p) || path.basename(p) || p })).sort((a, b) => b.path.length - a.path.length),
   };
-  return projectCache.list;
+  projectCaches.set(home, entry);
+  return entry.list;
 }
-function projectFor(cwd) {
+function projectFor(cwd, home = CODEX_HOME) {
   if (!cwd) return null;
-  const p = codexProjects().find((x) => cwd === x.path || cwd.startsWith(x.path.replace(/\/$/, '') + '/'));
+  const p = codexProjects(home).find((x) => cwd === x.path || cwd.startsWith(x.path.replace(/\/$/, '') + '/'));
   return p ? p.label : null;
 }
 export { codexProjects };
@@ -231,13 +246,16 @@ function modePolicy(mode) {
 
 // ---------- the provider ----------
 export class CodexProvider {
-  constructor(ctx) {
+  constructor(ctx, flavor = FLAVORS.codex) {
     this.ctx = ctx;
-    this.id = 'codex';
-    this.name = 'Codex';
-    this.bin = findCodex();
+    this.flavor = flavor;
+    this.id = flavor.id;
+    this.name = flavor.name;
+    this.prefix = flavor.id + ':';
+    this.home = flavor.home;
+    this.bin = flavor.findBin();
     this.available = !!this.bin;
-    this.error = this.bin ? null : 'Codex isn\'t installed on this Mac.';
+    this.error = this.bin ? null : flavor.missing;
     this.reader = null;
     this.readerStarting = null;
     this.threads = new Map();   // threadId -> Thread (from thread/list or thread/read)
@@ -250,12 +268,15 @@ export class CodexProvider {
     this.starting = new Map();
     this.cache = new Map();     // threadId -> { turns: Map, order: [], items, loaded, stamp }
     this.feeds = new Map();     // threadId -> { feed, count, timer, stamp }
-    this.base = tomlTop(path.join(CODEX_HOME, 'config.toml'));
+    this.base = tomlTop(path.join(this.home, 'config.toml'));
   }
 
   env() {
     const env = this.ctx.childEnv();
     delete env.CODEX_SANDBOX; delete env.CODEX_SANDBOX_NETWORK_DISABLED;
+    // Each flavor reads its own home (Forge: FORGE_HOME wins over CODEX_HOME).
+    if (this.flavor.id !== 'codex') delete env.CODEX_HOME;
+    env[this.flavor.homeEnv] = this.home;
     return env;
   }
 
@@ -269,7 +290,7 @@ export class CodexProvider {
         onRequest: (id, method) => r.respondError(id, `${method} is not supported here`),
         onExit: () => { if (this.reader === r) this.reader = null; },
       });
-      try { await r.init(); } catch (e) { r.kill(); this.error = `Codex didn't start: ${e.message}`; this.available = false; throw new HttpError(503, { error: 'unavailable', message: this.error }); }
+      try { await r.init(); } catch (e) { r.kill(); this.error = `${this.name} didn't start: ${e.message}`; this.available = false; throw new HttpError(503, { error: 'unavailable', message: this.error }); }
       this.available = true; this.error = null;
       this.reader = r;
       return r;
@@ -313,15 +334,15 @@ export class CodexProvider {
       const h = locks.get(t.id);
       let recent = false;
       try { recent = t.path && Date.now() - fs.statSync(t.path).mtimeMs < 8000; } catch {}
-      live = { owner: h.app ? 'codex-app' : 'cli', status: recent ? 'running' : 'idle', pid: h.pid };
+      live = { owner: h.app ? `${this.id}-app` : 'cli', status: recent ? 'running' : 'idle', pid: h.pid };
     }
     const src = typeof t.source === 'string' ? t.source : Object.keys(t.source || {})[0] || '';
-    const source = /^claude[-_]remote$/.test(t.originator || '') ? 'remote' : src === 'vscode' || /desktop/i.test(t.originator || '') ? 'app' : src === 'exec' ? 'exec' : src === 'cli' ? 'cli' : src || 'codex';
+    const source = /^claude[-_]remote$/.test(t.originator || '') ? 'remote' : src === 'vscode' || /desktop/i.test(t.originator || '') ? 'app' : src === 'exec' ? 'exec' : src === 'cli' ? 'cli' : src || this.id;
     return {
-      id: PREFIX + t.id, provider: 'codex', title: t.name || oneLine(t.preview, 120) || 'New chat', cwd: t.cwd,
+      id: this.prefix + t.id, provider: this.id, title: t.name || oneLine(t.preview, 120) || 'New chat', cwd: t.cwd,
       lastActivity: (t.updatedAt || t.createdAt || 0) * 1000, createdAt: (t.createdAt || 0) * 1000,
       archived: this.archived.has(t.id), source, model: t.model || null, modelProvider: t.modelProvider,
-      permissionMode: r?.mode || 'default', live, project: projectFor(t.cwd),
+      permissionMode: r?.mode || 'default', live, project: projectFor(t.cwd, this.home),
     };
   }
 
@@ -330,7 +351,7 @@ export class CodexProvider {
     if (Date.now() - this.locks.at < 4000) return this.locks.map;
     if (this.locks.running) return this.locks.running;
     this.locks.running = new Promise((resolve) => {
-      execFile('/usr/sbin/lsof', ['-F', 'pn', '+d', LOCK_DIR], { timeout: 5000 }, async (err, out) => {
+      execFile('/usr/sbin/lsof', ['-F', 'pn', '+d', path.join(this.home, 'thread-writer-locks')], { timeout: 5000 }, async (err, out) => {
         const map = new Map();
         let pid = null;
         for (const line of String(out || '').split('\n')) {
@@ -350,7 +371,7 @@ export class CodexProvider {
   isAppPid(pid) {
     if (this.cmdCache.has(pid)) return Promise.resolve(this.cmdCache.get(pid));
     return new Promise((resolve) => execFile('/bin/ps', ['-o', 'command=', '-p', String(pid)], { timeout: 3000 }, (e, out) => {
-      const app = /ChatGPT\.app|Codex\.app/.test(String(out || ''));
+      const app = this.flavor.appRe.test(String(out || ''));
       this.cmdCache.set(pid, app);
       if (this.cmdCache.size > 200) this.cmdCache.delete(this.cmdCache.keys().next().value);
       resolve(app);
@@ -426,14 +447,14 @@ export class CodexProvider {
     if (f.refreshT) return;
     f.refreshT = setTimeout(async () => {
       f.refreshT = null;
-      try { f.feed.update(await this.refreshRecent(tid)); } catch (e) { console.error('codex refresh', tid, e.message); }
+      try { f.feed.update(await this.refreshRecent(tid)); } catch (e) { console.error(`${this.id} refresh`, tid, e.message); }
     }, ms);
   }
 
   watch(tid) {
     let f = this.feeds.get(tid);
     if (f) { f.count++; return; }
-    f = { feed: new Feed(PREFIX + tid, this.ctx.emit), count: 1, refreshT: null };
+    f = { feed: new Feed(this.prefix + tid, this.ctx.emit), count: 1, refreshT: null };
     this.feeds.set(tid, f);
     this.load(tid).then((c) => f.feed.update(c.items)).catch(() => {});
     // Chats driven elsewhere (Codex app, terminal) are followed through their saved history.
@@ -454,8 +475,8 @@ export class CodexProvider {
   hello(tid) {
     const r = this.runners.get(tid);
     if (!r || r.closed) return [];
-    const out = [['state', { id: PREFIX + tid, state: r.pending.size ? 'needs_you' : r.state, model: r.model, permissionMode: r.mode }]];
-    if (r.partial) out.push(['partial', { id: PREFIX + tid, text: r.partial }]);
+    const out = [['state', { id: this.prefix + tid, state: r.pending.size ? 'needs_you' : r.state, model: r.model, permissionMode: r.mode }]];
+    if (r.partial) out.push(['partial', { id: this.prefix + tid, text: r.partial }]);
     return out;
   }
 
@@ -478,7 +499,7 @@ export class CodexProvider {
     if (choice && choice.startsWith('profile:')) return choice.slice(8);
     // Resuming: a thread made with a profile's provider (e.g. local Ollama) gets that profile back.
     if (t?.modelProvider && t.modelProvider !== (this.base.model_provider || 'openai')) {
-      const p = profiles().find((x) => x.provider === t.modelProvider);
+      const p = profiles(this.home).find((x) => x.provider === t.modelProvider);
       if (p) return p.name;
     }
     return null;
@@ -505,13 +526,13 @@ export class CodexProvider {
         const h = (await this.lockMap()).get(tid);
         throw this.lockedError(h);
       }
-      throw new HttpError(500, { error: `Codex couldn't open the chat: ${e.message}` });
+      throw new HttpError(500, { error: `${this.name} couldn't open the chat: ${e.message}` });
     } finally { this.starting.delete(tid); }
     return r;
   }
   lockedError(h) {
-    const where = h?.app ? 'the Codex app' : h ? 'Codex in a terminal' : 'another Codex window';
-    return new HttpError(409, { error: 'busy', locked: true, message: `${where[0].toUpperCase() + where.slice(1)} on your Mac has this chat open, and Codex lets only one program write to a chat. Close it there (or wait for Codex to let go of it), or send this as a separate copy.` });
+    const where = h?.app ? this.flavor.appName : h ? `${this.name} in a terminal` : `another ${this.name} window`;
+    return new HttpError(409, { error: 'busy', locked: true, message: `${where[0].toUpperCase() + where.slice(1)} on your Mac has this chat open, and ${this.name} lets only one program write to a chat. Close it there (or wait for Codex to let go of it), or send this as a separate copy.` });
   }
 
   async send(tid, b) {
@@ -520,32 +541,32 @@ export class CodexProvider {
       const t = await this.thread(tid);
       if (!t) throw new HttpError(404, { error: 'Unknown chat' });
       const r = new CodexRunner(this, { forkOf: tid, cwd: t.cwd, profile: this.profileFor(b.model, t), mode: b.permissionMode || 'default' });
-      await r.start().catch((e) => { r.close(); throw new HttpError(500, { error: `Codex couldn't copy the chat: ${e.message}` }); });
+      await r.start().catch((e) => { r.close(); throw new HttpError(500, { error: `${this.name} couldn't copy the chat: ${e.message}` }); });
       this.runners.set(r.threadId, r);
       if (t.name) r.rpc.call('thread/name/set', { threadId: r.threadId, name: `${t.name} (copy)`.slice(0, 120) }).catch(() => {});
       await r.send(b.text || '', images, b.clientId);
       this.listAt = 0; this.ctx.invalidate();
-      return { id: PREFIX + r.threadId, forked: true };
+      return { id: this.prefix + r.threadId, forked: true };
     }
     const r = await this.getRunner(tid, b);
     if (b.permissionMode && b.permissionMode !== r.mode) r.mode = b.permissionMode;
     // A model picked in the phone's ⋯ menu (profiles can only be chosen when a chat starts).
     if (b.model && !b.model.startsWith('profile:')) r.model = b.model;
     await r.send(b.text || '', images, b.clientId);
-    return { id: PREFIX + tid };
+    return { id: this.prefix + tid };
   }
 
   async create(b) {
     const cwd = b.cwd || HOME;
     const choice = b.model && !b.model.startsWith('profile:') ? b.model : null;
     const r = new CodexRunner(this, { cwd, profile: this.profileFor(b.model, null), model: choice, mode: b.permissionMode || 'default' });
-    await r.start().catch((e) => { r.close(); throw new HttpError(500, { error: `Codex didn't start: ${e.message}` }); });
+    await r.start().catch((e) => { r.close(); throw new HttpError(500, { error: `${this.name} didn't start: ${e.message}` }); });
     this.runners.set(r.threadId, r);
     const title = oneLine(b.text, 70);
     if (title) r.rpc.call('thread/name/set', { threadId: r.threadId, name: title }).catch(() => {});
     await r.send(b.text || '', (b.images || []).map(saveUpload), b.clientId);
     this.listAt = 0; this.ctx.invalidate();
-    return { id: PREFIX + r.threadId };
+    return { id: this.prefix + r.threadId };
   }
 
   async interrupt(tid) { await this.runners.get(tid)?.interrupt(); }
@@ -553,7 +574,7 @@ export class CodexProvider {
     const r = this.runners.get(tid);
     if (!r) return;
     r.mode = mode;
-    this.ctx.emit('state', { id: PREFIX + tid, state: r.state, permissionMode: mode }, PREFIX + tid);
+    this.ctx.emit('state', { id: this.prefix + tid, state: r.state, permissionMode: mode }, this.prefix + tid);
   }
   async release(tid) { this.runners.get(tid)?.close(); }
   async rename(tid, title) {
@@ -566,16 +587,16 @@ export class CodexProvider {
   closeAll() { for (const r of this.runners.values()) r.close(); this.reader?.kill(); }
 
   async info() {
-    if (!this.bin) return { id: 'codex', name: 'Codex', available: false, error: this.error, models: [], modes: [] };
+    if (!this.bin) return { id: this.id, name: this.name, available: false, error: this.error, models: [], modes: [] };
     if (!this.infoCache || Date.now() - this.infoCache.at > 120000) {
       let models = [];
       try { models = ((await (await this.readerRpc()).call('model/list', {}))?.data || []).filter((m) => !m.hidden); } catch {}
       const list = [{ id: '', label: `Default${this.base.model ? ` (${this.base.model})` : ''}` }];
       for (const m of models) list.push({ id: m.id, label: m.displayName || m.id, group: 'config' });
-      for (const p of profiles()) list.push({ id: `profile:${p.name}`, label: `${p.name} profile${p.model ? ` — ${p.model}` : ''}${p.provider ? ` (${p.provider})` : ''}`, group: 'profile' });
-      this.infoCache = { at: Date.now(), value: { id: 'codex', name: 'Codex', available: true, models: list, modes: MODES, defaultMode: 'default' } };
+      for (const p of profiles(this.home)) list.push({ id: `profile:${p.name}`, label: `${p.name} profile${p.model ? ` — ${p.model}` : ''}${p.provider ? ` (${p.provider})` : ''}`, group: 'profile' });
+      this.infoCache = { at: Date.now(), value: { id: this.id, name: this.name, available: true, models: list, modes: this.flavor.id === 'codex' ? MODES : MODES.map((m) => m.id === 'default' ? { ...m, label: `${this.name} default (your config)` } : m), defaultMode: 'default' } };
     }
-    return { ...this.infoCache.value, projects: codexProjects().map((p) => ({ label: p.label, path: p.path })) };
+    return { ...this.infoCache.value, projects: codexProjects(this.home).map((p) => ({ label: p.label, path: p.path })) };
   }
 }
 
@@ -601,11 +622,11 @@ class CodexRunner {
     this.lastActive = Date.now();
   }
 
-  get key() { return PREFIX + this.threadId; }
+  get key() { return this.pv.prefix + this.threadId; }
 
   async start() {
     // Profiles (e.g. ~/.codex/local.config.toml) are applied as this chat's config overrides.
-    const prof = profileConfig(this.profile);
+    const prof = profileConfig(this.profile, this.pv.home);
     this.rpc = new Rpc(this.pv.bin, ['app-server'], this.pv.env(), {
       label: this.threadId || 'new',
       onNotify: (m, p) => this.onNotify(m, p),
@@ -613,7 +634,7 @@ class CodexRunner {
       onExit: (code, sig) => {
         if (!this.closed) {
           const tail = this.rpc.stderr.trim().split('\n').slice(-3).join('\n');
-          if (this.threadId && this.state !== 'idle') this.ctx.emit('error', { id: this.key, message: `Codex stopped unexpectedly (${sig || code}).${tail ? '\n' + tail : ''}` }, this.key);
+          if (this.threadId && this.state !== 'idle') this.ctx.emit('error', { id: this.key, message: `${this.pv.name} stopped unexpectedly (${sig || code}).${tail ? '\n' + tail : ''}` }, this.key);
           this.close();
         }
       },
@@ -711,7 +732,7 @@ class CodexRunner {
         this.pv.listAt = 0; this.ctx.invalidate();
         break;
       case 'error':
-        if (p.willRetry === false && p.error?.message) this.ctx.emit('error', { id: this.key, message: `Codex: ${p.error.message}` }, this.key);
+        if (p.willRetry === false && p.error?.message) this.ctx.emit('error', { id: this.key, message: `${this.pv.name}: ${p.error.message}` }, this.key);
         break;
       case 'thread/closed':
         this.close();
@@ -730,7 +751,7 @@ class CodexRunner {
   onRequest(id, method, p) {
     this.lastActive = Date.now();
     const add = (payload, answer) => {
-      const aid = this.ctx.addApproval({ sessionId: this.key, provider: 'codex', ...payload }, async (b) => {
+      const aid = this.ctx.addApproval({ sessionId: this.key, provider: this.pv.id, ...payload }, async (b) => {
         if (!this.pending.has(id)) return;
         this.rpc.respond(id, answer(b));
         this.finishRequest(id);
@@ -747,17 +768,17 @@ class CodexRunner {
         const lines = [`$ ${cmd}`];
         if (p.cwd) lines.push(`in ${p.cwd}`);
         if (p.reason) lines.push(p.reason);
-        return add({ tool: 'Bash', title: p.networkApprovalContext ? 'Codex wants network access' : 'Codex wants to run a command', summary: clip(lines.join('\n\n'), 4000), canAlways: true, input: { command: cmd } }, decide);
+        return add({ tool: 'Bash', title: p.networkApprovalContext ? `${this.pv.name} wants network access` : `${this.pv.name} wants to run a command`, summary: clip(lines.join('\n\n'), 4000), canAlways: true, input: { command: cmd } }, decide);
       }
       case 'item/fileChange/requestApproval': {
         const item = this.items.get(p.itemId);
         const changes = (item?.changes || []).map((c) => `${c.kind?.type || 'update'} ${c.path}\n${c.diff || ''}`).join('\n\n');
-        return add({ tool: 'Edit', title: 'Codex wants to change files', summary: clip([changes, p.reason, p.grantRoot ? `Write access to ${p.grantRoot}` : ''].filter(Boolean).join('\n\n') || 'File changes', 4000), canAlways: true, input: {} }, decide);
+        return add({ tool: 'Edit', title: `${this.pv.name} wants to change files`, summary: clip([changes, p.reason, p.grantRoot ? `Write access to ${p.grantRoot}` : ''].filter(Boolean).join('\n\n') || 'File changes', 4000), canAlways: true, input: {} }, decide);
       }
       case 'item/tool/requestUserInput': {
         const qs = p.questions || [];
         const questions = qs.map((q) => ({ question: q.question, header: q.header, multiSelect: false, options: (q.options || []).map((o) => ({ label: o.label, description: o.description || '' })) }));
-        return add({ tool: 'AskUserQuestion', title: 'Codex has a question', input: { questions } }, (b) => {
+        return add({ tool: 'AskUserQuestion', title: `${this.pv.name} has a question`, input: { questions } }, (b) => {
           const answers = {};
           if (b.decision !== 'deny') qs.forEach((q, i) => {
             const a = String(b.answers?.[questions[i].question] ?? '').trim();
@@ -769,7 +790,7 @@ class CodexRunner {
       case 'item/permissions/requestApproval': {
         const perms = p.permissions || {};
         const summary = [p.reason, perms.fileSystem ? `Files: ${JSON.stringify(perms.fileSystem)}` : '', perms.network ? `Network: ${JSON.stringify(perms.network)}` : ''].filter(Boolean).join('\n\n');
-        return add({ tool: 'Permissions', title: 'Codex wants more access', summary: clip(summary || 'Extra permissions', 4000), canAlways: true, input: perms }, (b) => {
+        return add({ tool: 'Permissions', title: `${this.pv.name} wants more access`, summary: clip(summary || 'Extra permissions', 4000), canAlways: true, input: perms }, (b) => {
           if (b.decision === 'deny') return { permissions: {}, scope: 'turn' };
           const granted = {};
           if (perms.fileSystem) granted.fileSystem = perms.fileSystem;

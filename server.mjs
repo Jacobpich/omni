@@ -13,8 +13,7 @@ import { spawn, execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { query, listSessions, getSessionMessages } from '@anthropic-ai/claude-agent-sdk';
 import QRCode from 'qrcode';
-import { CodexProvider } from './providers/codex.mjs';
-import { OpenCodeProvider } from './providers/opencode.mjs';
+import { CodexProvider, FLAVORS } from './providers/codex.mjs';
 import { HttpError, withTimeout, pruneUploads, UPLOAD_DIR } from './providers/common.mjs';
 import { Assistants } from './providers/assistants.mjs';
 import { AppHub } from './providers/apps.mjs';
@@ -106,6 +105,12 @@ const assistants = new Assistants({ dataDir: DATA_DIR });
 setTimeout(() => hub.list({ fresh: true }).catch(() => {}), 3000);
 // Chats removed from Omni's list (their files stay on the Mac).
 const hiddenChats = () => (remoteState.hidden ||= {});
+// The permission mode picked for each chat (Ask first, Auto, Bypass…), kept so it survives restarts and updates.
+const chatModes = () => (remoteState.modes ||= {});
+function rememberMode(id, mode) {
+  if (!id || !mode || chatModes()[id] === mode) return;
+  chatModes()[id] = mode; saveState();
+}
 // App Store Connect API key IDs look like push keys but can't push; listed here so they're never adopted.
 const ascKeyId = config.ascKeyId || null;
 const usage = new Usage({ claudeBin: () => cliBin() });
@@ -187,7 +192,7 @@ async function sessionIndex(force = false) {
   if (!force && Date.now() - indexCache.at < 2500) return indexCache.list;
   if (indexBuilding) return indexBuilding;
   indexBuilding = (async () => {
-    // Codex and OpenCode lists come from their own servers; a slow or missing one never blocks the rest.
+    // Codex and Forge lists come from their own app-servers; a slow or missing one never blocks the rest.
     const [claude, ...others] = await Promise.all([
       claudeIndex(),
       ...PROVIDER_LIST.map((p) => withTimeout(p.list().catch((e) => { p.lastListError = e.message; return p.lastList || []; }), 6000, p.lastList || [])
@@ -239,6 +244,7 @@ async function claudeIndex() {
       status: lp.status === 'busy' ? 'running' : lp.status === 'waiting' ? 'needs_you' : 'idle', detail: lp.status === 'waiting' ? lp.waitingFor : null };
     else s.live = null;
     if ((runner?.pending.size || pendingApprovals(s.id)) && s.live) s.live.status = 'needs_you';
+    s.permissionMode = (runner && !runner.closed && runner.permissionMode) || chatModes()[s.id] || s.permissionMode || null;
     if (s.title) s.title = String(s.title).replace(/\s+/g, ' ').slice(0, 140);
     s.provider = 'claude';
     s.project = s.cwd ? path.basename(s.cwd) || s.cwd : null;
@@ -413,7 +419,7 @@ const seenClientIds = new Map();
 let approvalSeq = 0;
 const approvals = new Map(); // id -> { payload, answer(body) }
 
-// Every app's approvals (Claude tool use, Codex commands, OpenCode permissions, questions) share
+// Every app's approvals (Claude tool use, Codex and Forge commands, questions) share
 // one list, so the phone shows them the same way. `answer` gets the phone's reply.
 function addApproval(payload, answer) {
   const id = String(++approvalSeq);
@@ -429,7 +435,7 @@ function addApproval(payload, answer) {
 async function pushApproval(a) {
   if (!push.canReach) return;
   const chat = (await sessionIndex().catch(() => [])).find((x) => x.id === a.sessionId);
-  const app = a.provider === 'codex' ? 'Codex' : a.provider === 'opencode' ? 'OpenCode' : 'Claude';
+  const app = a.provider === 'codex' ? 'Codex' : a.provider === 'forge' ? 'Forge' : 'Claude';
   const question = a.tool === 'AskUserQuestion', plan = a.tool === 'ExitPlanMode';
   if (!approvals.has(a.id)) return;   // answered while we looked the chat up
   await push.notify({
@@ -466,7 +472,8 @@ const providerCtx = {
 };
 const PROVIDERS = {
   codex: config.codex === false ? null : new CodexProvider(providerCtx),
-  opencode: config.opencode === false ? null : new OpenCodeProvider(providerCtx),
+  // Forge: the local-model harness (Codex build on oMLX), driven with the same protocol as Codex.
+  forge: config.forge === false ? null : new CodexProvider(providerCtx, FLAVORS.forge),
 };
 const PROVIDER_LIST = Object.values(PROVIDERS).filter(Boolean);
 /** 'codex:<id>' -> { p: provider, raw: '<id>' }; Claude chats have no prefix. */
@@ -610,7 +617,7 @@ class Runner {
     });
   }
   async interrupt() { try { await this.q.interrupt(); } catch {} }
-  async setMode(mode) { this.permissionMode = mode; try { await this.q.setPermissionMode(mode); } catch {} emit('state', { id: this.id, state: this.state, permissionMode: mode }, this.id); }
+  async setMode(mode) { this.permissionMode = mode; rememberMode(this.id, mode); try { await this.q.setPermissionMode(mode); } catch {} emit('state', { id: this.id, state: this.state, permissionMode: mode }, this.id); }
   /// Switch this chat's model (picked in the phone's ⋯ menu); takes effect from the next reply.
   async setModel(model) { if (!model || model === this.model) return; this.model = model; try { await this.q.setModel(model); } catch {} emit('state', { id: this.id, state: this.state, model, permissionMode: this.permissionMode }, this.id); }
   close() {
@@ -933,8 +940,8 @@ code{word-break:break-all;font-size:12px;color:#a29f94;display:block;max-width:3
             : claude.loggedIn ? `Signed in${claude.method ? ' (' + claude.method + ')' : ''}` : 'Installed but not signed in. In Terminal, run claude and type /login.' },
         ...PROVIDER_LIST.map((x) => {
           const bin = x.bin || x.cli || null;
-          return { id: x.id, name: x.id === 'codex' ? 'Codex' : x.id === 'opencode' ? 'OpenCode' : x.id, found: !!bin, path: bin, ready: !!bin,
-            note: bin ? 'Ready' : x.id === 'codex' ? 'Not installed. Run: npm i -g @openai/codex, then codex login.' : 'Not installed. Get it at opencode.ai.' };
+          return { id: x.id, name: x.name || x.id, found: !!bin, path: bin, ready: !!bin,
+            note: bin ? 'Ready' : x.id === 'codex' ? 'Not installed. Run: npm i -g @openai/codex, then codex login.' : x.id === 'forge' ? 'Not installed. Set up Forge from github.com/drewddudney/local-AI-tools (scripts/install-engine.sh).' : 'Not installed.' };
         }),
       ];
       return send(res, 200, {
@@ -1173,6 +1180,7 @@ code{word-break:break-all;font-size:12px;color:#a29f94;display:block;max-width:3
     const title = (b.title || b.text || 'New chat').replace(/\s+/g, ' ').slice(0, 80);
     remoteState.sessions[id] = { title, cwd, createdAt: Date.now(), model: b.model || null };
     saveState();
+    rememberMode(id, b.permissionMode);
     const r = new Runner({ id, cwd, model: b.model, permissionMode: b.permissionMode, effort: b.effort });
     runners.set(id, r);
     r.send(b.text || '', b.images || []);
@@ -1180,7 +1188,7 @@ code{word-break:break-all;font-size:12px;color:#a29f94;display:block;max-width:3
     return send(res, 200, { id });
   }
 
-  let m = p.match(/^\/api\/sessions\/((?:codex|opencode)(?::|%3A)[\w.%-]+)(?:\/(\w+))?$/i);
+  let m = p.match(/^\/api\/sessions\/((?:codex|forge)(?::|%3A)[\w.%-]+)(?:\/(\w+))?$/i);
   if (m) {
     const id = decodeURIComponent(m[1]);
     const action = m[2];
@@ -1260,7 +1268,9 @@ code{word-break:break-all;font-size:12px;color:#a29f94;display:block;max-width:3
           remoteState.sessions[newId] = { title: `${cur.title} (copy)`.slice(0, 120), cwd: cur.cwd, createdAt: Date.now(), forkedFrom: id };
           saveState();
         }
-        r = new Runner({ id: newId, cwd: cur.cwd || HOME, model: b.model || cur.model, effort: cur.effort, permissionMode: b.permissionMode || cur.permissionMode || 'default', resume: id, fork: !!b.fork });
+        const mode = b.permissionMode || chatModes()[id] || cur.permissionMode || 'default';
+        rememberMode(newId, mode);
+        r = new Runner({ id: newId, cwd: cur.cwd || HOME, model: b.model || cur.model, effort: cur.effort, permissionMode: mode, resume: id, fork: !!b.fork });
         runners.set(newId, r);
         r.send(b.text || '', b.images || []);
         remember(newId);
@@ -1275,7 +1285,13 @@ code{word-break:break-all;font-size:12px;color:#a29f94;display:block;max-width:3
       return send(res, 200, { id });
     }
     if (action === 'interrupt' && req.method === 'POST') { await runners.get(id)?.interrupt(); return send(res, 200, { ok: true }); }
-    if (action === 'mode' && req.method === 'POST') { const b = await body(req); await runners.get(id)?.setMode(b.permissionMode); return send(res, 200, { ok: true }); }
+    if (action === 'mode' && req.method === 'POST') {
+      const b = await body(req);
+      rememberMode(id, String(b.permissionMode || ''));
+      await runners.get(id)?.setMode(b.permissionMode);
+      indexCache.at = 0; emit('sessions', {});
+      return send(res, 200, { ok: true });
+    }
     if (action === 'release' && req.method === 'POST') { runners.get(id)?.close(); return send(res, 200, { ok: true }); }
     if (action === 'rename' && req.method === 'POST') {
       const b = await body(req);

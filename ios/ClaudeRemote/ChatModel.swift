@@ -305,9 +305,8 @@ final class ChatModel {
 
     func setMode(_ mode: String) async {
         permissionMode = mode
-        // OpenCode switches the chat's agent right away; Claude and Codex change a chat this phone has open
-        // (otherwise the mode goes with the next message).
-        guard let api = app.api, appId == "opencode" || held else { return }
+        // The Mac remembers it for this chat (it survives restarts), and switches a running chat right away.
+        guard let api = app.api else { return }
         let _: OKResponse? = try? await api.post("/api/sessions/\(id)/mode", ["permissionMode": mode])
     }
 
