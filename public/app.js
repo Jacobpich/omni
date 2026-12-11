@@ -31,6 +31,8 @@ async function api(path, opts = {}) {
 // ---------- state ----------
 const S = {
   sessions: [], filter: 'all', app: localStorage.getItem('cr_app') || 'all', search: '', current: null, items: [], showFrom: 0,
+  // "project": a section per project with sub-chats folded under the chat that started them; "recent": by time.
+  view: localStorage.getItem('cr_view') || 'project', expanded: new Set(),
   runner: null, partial: '', approvals: new Map(), es: null, globalEs: null, attachments: [], auth: null,
   providers: null,
 };
@@ -210,9 +212,9 @@ function renderTabs() {
   });
 }
 /**
- * Sections for the list. "All" groups by time; each app's own tab groups the way that app does on the Mac:
- * Claude by project folder with started chats nested under their parent, Codex by its sidebar projects,
- * Forge by project, like Codex (it's a Codex build).
+ * Sections for the list. By project (the default), each project is a section, the one with the newest activity
+ * first: the chat's git repo or folder, or for Codex and Forge their sidebar project. A chat another chat
+ * started or forked sits under it, folded behind a "3 sub-chats" row. Recent groups by time instead.
  */
 function listGroups(list) {
   const now = Date.now();
@@ -225,46 +227,71 @@ function listGroups(list) {
       if (!out.has(g)) out.set(g, []);
       out.get(g).push(s);
     }
-    return [...out].map(([name, items]) => ({ name, items }));
+    return [...out].map(([name, items]) => ({ name, items: items.map((x) => ({ ...x, from: parentTitle(x) })) }));
   };
-  const byKey = (items, key, other) => {
-    const out = new Map();
-    for (const s of items) {
-      const k = key(s) || other;
-      if (!out.has(k)) out.set(k, []);
-      out.get(k).push(s);
-    }
-    const groups = [...out].map(([name, items]) => ({ name, items, at: Math.max(...items.map((x) => x.lastActivity || 0)) }));
-    groups.sort((a, b) => (a.name === other) - (b.name === other) || b.at - a.at);
-    return groups;
-  };
-  if (isClaude(S.app)) {
-    // Chats a chat started sit right under it (in its project), as in the desktop sidebar.
-    const ids = new Set(list.map((x) => x.id));
-    const kids = new Map();
-    for (const x of list) if (x.parentId && ids.has(x.parentId)) { if (!kids.has(x.parentId)) kids.set(x.parentId, []); kids.get(x.parentId).push(x); }
-    const roots = list.filter((x) => !(x.parentId && ids.has(x.parentId)));
-    return byKey(roots, (s) => s.project, 'Other').map((g) => {
-      const out = [];
-      const add = (x, depth) => { out.push({ ...x, depth }); for (const k of kids.get(x.id) || []) add(k, depth + 1); };
-      for (const x of g.items) add(x, 0);
-      return { name: g.name, items: out };
-    });
+  if (S.view === 'recent') return byTime(list, true);
+
+  const ids = new Set(list.map((x) => x.id));
+  const kids = new Map();
+  for (const x of list) if (x.parentId && x.parentId !== x.id && ids.has(x.parentId)) { if (!kids.has(x.parentId)) kids.set(x.parentId, []); kids.get(x.parentId).push(x); }
+  const roots = list.filter((x) => !(x.parentId && x.parentId !== x.id && ids.has(x.parentId)));
+  // Chats whose parents loop back to each other (never expected) would vanish; list them on their own.
+  const reached = new Set();
+  const reach = (x) => { if (reached.has(x.id)) return; reached.add(x.id); for (const k of kids.get(x.id) || []) reach(k); };
+  roots.forEach(reach);
+  for (const x of list) if (!reached.has(x.id)) { roots.push(x); reach(x); }
+  // Newest activity anywhere in a family, so a chat whose sub-chats are busy stays near the top.
+  const latest = (x, seen = new Set()) => Math.max(x.lastActivity || 0, ...(kids.get(x.id) || []).filter((k) => !seen.has(k.id)).map((k) => latest(k, new Set([...seen, x.id]))));
+  // The open chat's parents stay unfolded.
+  const openPath = new Set();
+  for (let c = S.current && list.find((x) => x.id === S.current.id); c?.parentId && !openPath.has(c.parentId); c = list.find((x) => x.id === c.parentId)) openPath.add(c.parentId);
+
+  const key = (s) => s.projectPath || s.project || '';
+  const groups = new Map();
+  for (const root of roots.map((x) => [x, latest(x)]).sort((a, b) => b[1] - a[1])) {
+    const [r, at] = root, k = key(r);
+    if (!groups.has(k)) groups.set(k, { name: k ? r.project || k : 'Other chats', items: [], at, key: k });
+    const g = groups.get(k);
+    const add = (x, depth, seen) => {
+      g.items.push({ ...x, depth, from: depth ? null : parentTitle(x), otherProject: key(x) !== k });
+      const children = (kids.get(x.id) || []).filter((c) => !seen.has(c.id)).sort((a, b) => latest(b) - latest(a));
+      if (!children.length) return;
+      const open = !!S.search || S.expanded.has(x.id) || openPath.has(x.id);
+      // A folded row says when a sub-chat (or one of its own) needs you or is running.
+      const below = (y, sn) => (kids.get(y.id) || []).filter((c) => !sn.has(c.id)).flatMap((c) => [c, ...below(c, new Set([...sn, y.id]))]);
+      const busy = below(x, seen).filter((c) => c.live && c.live.status !== 'idle');
+      const needs = busy.filter((c) => c.live.status === 'needs_you').length;
+      g.items.push({ fold: true, id: x.id, depth, count: children.length, open, needs, running: busy.length - needs });
+      if (open) for (const c of children) add(c, depth + 1, new Set([...seen, x.id]));
+    };
+    add(r, 0, new Set());
   }
-  if (S.app === 'codex' || S.app === 'forge') {
-    const groups = byKey(list, (s) => s.project, 'Other chats');
-    if (S.filter === 'all' && !S.search) {
-      // Projects with no chats still show, like the Codex app's sidebar.
-      for (const p of providerInfo(S.app)?.projects || []) if (!groups.some((g) => g.name === p.label)) groups.splice(groups.findIndex((g) => g.name === 'Other chats') >>> 0, 0, { name: p.label, items: [] });
-    }
-    return groups;
+  const out = [...groups.values()].sort((a, b) => (!a.key - !b.key) || b.at - a.at);
+  if ((S.app === 'codex' || S.app === 'forge') && S.filter === 'all' && !S.search) {
+    // Projects with no chats still show, like the Codex app's sidebar.
+    for (const p of providerInfo(S.app)?.projects || []) if (!out.some((g) => g.name === p.label || g.key === p.path)) out.splice(out.findIndex((g) => !g.key) >>> 0, 0, { name: p.label, items: [] });
   }
-  return byTime(list, true);
+  return out;
+}
+/** The title of the chat that started this one, if it's known. */
+function parentTitle(s) {
+  const p = s.parentId && S.sessions.find((x) => x.id === s.parentId);
+  return p ? p.title || 'Untitled' : null;
+}
+function foldHTML(f) {
+  const n = f.count === 1 ? '1 sub-chat' : `${f.count} sub-chats`;
+  const busy = f.open ? [] : [f.needs && `<span class="fold-n needs">· ${f.needs} need${f.needs === 1 ? 's' : ''} you</span>`, f.running && `<span class="fold-n">· ${f.running} running</span>`].filter(Boolean);
+  return `<li class="fold${f.open ? ' open' : ''}" data-fold="${esc(f.id)}" style="padding-left:${28 + 18 * f.depth}px"${S.search ? ' aria-disabled="true"' : ''}>
+      <span class="chev">›</span><span>${n}</span>${busy.join('')}
+    </li>`;
 }
 function rowHTML(s) {
+  if (s.fold) return foldHTML(s);
   const st = s.live ? s.live.status : 'none';
   const a = appOf(s), src = sourceTag(s), own = s.live ? ownerLabel(s.live.owner) : '';
-  const where = isClaude(S.app) || S.app === 'codex' || S.app === 'forge' ? '' : esc(shortPath(s.cwd));
+  // By project the section names the project; a sub-chat says which chat started it when that's elsewhere.
+  const proj = S.view === 'recent' ? shortPath(s.cwd) : s.otherProject ? s.project || '' : '';
+  const where = [s.from && `↳ ${esc(s.from)}`, proj && esc(proj)].filter(Boolean).join(' · ');
   return `<li data-id="${esc(s.id)}" class="${S.current?.id === s.id ? 'sel' : ''}"${s.depth ? ` style="padding-left:${10 + 18 * s.depth}px"` : ''}>
       <div class="s-title">${s.depth ? '<span class="nest">↳</span>' : ''}<span class="dot ${st}"></span><span>${esc(s.title)}</span></div>
       <div class="s-time">${ago(s.lastActivity)}</div>
@@ -289,9 +316,18 @@ function renderList() {
   ul.innerHTML = html;
 }
 $('#sessionList').onclick = (e) => {
+  const fold = e.target.closest('li[data-fold]');
+  if (fold) {
+    if (S.search) return;   // while searching every sub-chat shows
+    const id = fold.dataset.fold;
+    if (S.expanded.has(id)) S.expanded.delete(id); else S.expanded.add(id);
+    return renderList();
+  }
   const li = e.target.closest('li[data-id]');
   if (li) openSession(li.dataset.id);
 };
+$('#arrange').value = S.view;
+$('#arrange').onchange = (e) => { S.view = e.target.value; localStorage.setItem('cr_view', S.view); renderList(); };
 $('#search').oninput = (e) => { S.search = e.target.value; renderList(); };
 $('#filters').onclick = (e) => {
   const b = e.target.closest('.chip'); if (!b) return;

@@ -32,6 +32,8 @@ Put **Omni** in Applications and open it.
 
 The chat list sits on the left and the open chat on the right. Return sends, Shift-Return starts a new line, and ⌘N starts a new chat.
 
+The chat list has a section per project: the git repo a chat's folder is in (a worktree counts as its repo), or the folder itself. A chat that another chat started or forked (the Claude app's "start session" and hand-offs, a Codex fork) is folded under it as a sub-chat. To get one list, newest first, choose Arrange › Recent in Settings › Chat list (on the Mac, also in the menu beside the search field; on the web, the menu beside the filters).
+
 ### Notifications
 To get notifications on the lock screen, the Mac needs the Apple Push key of whoever publishes your copy of the iPhone app: a file named `AuthKey_XXXXXXXXXX.p8`, plus that developer's Team ID. Add them in Omni Connect › Settings › Notifications. Each Mac sends its own notifications straight to Apple.
 
