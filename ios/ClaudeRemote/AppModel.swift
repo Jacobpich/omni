@@ -33,6 +33,8 @@ final class AppModel {
     var usage: [String: AppUsage] = (try? JSONDecoder().decode([String: AppUsage].self, from: UserDefaults.standard.data(forKey: "usage") ?? Data())) ?? [:]
     private var usageAt = Date.distantPast
     var debugShowNew = false   // `-new` launch argument (testing): opens the New chat sheet
+    /// Mac: bumped by New chat (⌘N); the new-chat view on the right takes the cursor.
+    var newChatRequest = 0
     /// Which app's chats the list shows: "all", "claude", "codex" or "forge".
     var appFilter: String = UserDefaults.standard.string(forKey: "appFilter") ?? "all" {
         didSet { UserDefaults.standard.set(appFilter, forKey: "appFilter") }

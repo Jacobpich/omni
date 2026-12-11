@@ -607,7 +607,17 @@ private struct ListSheets: ViewModifier {
                 Button("Cancel", role: .cancel) { renaming = nil }
                 Button("Save") { if let c = renaming { Task { await app.renameChat(c.id, newTitle) } }; renaming = nil }
             }
-            .sheet(isPresented: $showNew) { NewChatView() }
+            #if targetEnvironment(macCatalyst)
+            // Mac: a new chat starts on the right side of the window (where a chat opens), not in a sheet.
+            .onChange(of: showNew) { _, on in
+                guard on else { return }
+                showNew = false
+                app.path = []
+                app.newChatRequest += 1
+            }
+            #else
+            .fullScreenCover(isPresented: $showNew) { NewChatView() }
+            #endif
             .sheet(isPresented: $addingAssistant) { AssistantCatalog() }
             .sheet(item: $editingAssistant) { a in AssistantEditor(existing: a) }
             .sheet(isPresented: $showSettings) { SettingsView() }

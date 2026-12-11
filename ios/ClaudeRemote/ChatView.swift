@@ -28,10 +28,7 @@ private struct ChatContent: View {
     @Bindable var chat: ChatModel
     @Environment(AppModel.self) private var app
     @State private var text = ""
-    @State private var images: [PendingImage] = []
-    @State private var preparingVideos = 0
-    @State private var dropping = false
-    @State private var picks: [PhotosPickerItem] = []
+    @State private var attachments = PendingAttachments()
     @State private var showLibrary = false
     @State private var showCamera = false
     @State private var atBottom = true
@@ -177,19 +174,8 @@ private struct ChatContent: View {
                 .background(.bar)
                 #endif
             }
-        // Drop pictures anywhere on the chat (on a Mac: drag the screenshot thumbnail from the corner of the
-        // screen, or an image from Finder or a web page) and they join the message like pasted ones.
-        .onDrop(of: [.image, .movie, .fileURL], isTargeted: $dropping) { providers in takeDrop(providers) }
-        .overlay {
-            if dropping {
-                RoundedRectangle(cornerRadius: 16, style: .continuous)
-                    .strokeBorder(Color.accentColor, style: StrokeStyle(lineWidth: 2, dash: [8, 6]))
-                    .background(Color.accentColor.opacity(0.06), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
-                    .overlay { Label("Drop to add to your message", systemImage: "photo.badge.plus").font(.headline) }
-                    .padding(10)
-                    .allowsHitTesting(false)
-            }
-        }
+        // Drop pictures anywhere on the chat and they join the message like pasted ones.
+        .modifier(AttachmentDrop(attachments: attachments))
         .navigationBarTitleDisplayMode(.inline)
         #if targetEnvironment(macCatalyst)
         // A solid dark-grey bar behind the chat name and model, so they read clearly over the scrolling chat.
@@ -254,33 +240,30 @@ private struct ChatContent: View {
             Button("Cancel", role: .cancel) {}
             Button("Save") { Task { await chat.rename(newTitle) } }
         }
-        .onChange(of: picks) { _, items in Task { await loadPicks(items) } }
         .onChange(of: text) { _, t in app.setDraft(chat.id, t) }
         .task {
+            attachments.onError = { [chat] message in chat.notice = message; chat.noticeCanFork = false }
             // Whatever was left in the box last time comes back.
             if text.isEmpty, let d = app.drafts[chat.id] { text = d }
             // Testing: `-demoImage` puts a sample photo and text in the box, to check the layout.
-            if ProcessInfo.processInfo.arguments.contains("-demoImage"), images.isEmpty {
+            if ProcessInfo.processInfo.arguments.contains("-demoImage"), attachments.items.isEmpty {
                 let r = UIGraphicsImageRenderer(size: CGSize(width: 600, height: 1200)).image { c in
                     UIColor.systemTeal.setFill(); c.fill(CGRect(x: 0, y: 0, width: 600, height: 1200))
                     UIColor.white.setFill(); c.fill(CGRect(x: 60, y: 200, width: 480, height: 80))
                 }
-                addImages([r, r])
+                attachments.add([r, r])
                 text = "Here's the screenshot, what's wrong with this?"
             }
             // Testing: `-demoVideo <file>` adds that video, as if picked from the library.
             let args = ProcessInfo.processInfo.arguments
-            if let i = args.firstIndex(of: "-demoVideo"), i + 1 < args.count, images.isEmpty {
-                await addVideo(URL(fileURLWithPath: args[i + 1]))
+            if let i = args.firstIndex(of: "-demoVideo"), i + 1 < args.count, attachments.items.isEmpty {
+                await attachments.addVideo(URL(fileURLWithPath: args[i + 1]))
             }
             // Testing: `-call` calls Aster from a Forge chat, as its phone button does.
             if args.contains("-call"), chat.appId == "forge" { calling = true }
         }
         .onChange(of: app.showTools) { _, _ in chat.rebuild() }
-        .photosPicker(isPresented: $showLibrary, selection: $picks, maxSelectionCount: 6, matching: .any(of: [.images, .videos]))
-        .fullScreenCover(isPresented: $showCamera) {
-            CameraPicker { img in addImages([img]) }.ignoresSafeArea()
-        }
+        .modifier(AttachmentSources(attachments: attachments, library: $showLibrary, camera: $showCamera))
         .fullScreenCover(isPresented: $calling) { VoiceCallView() }
         // The call screen covered the chat, which stops its live updates: pick them up again.
         .onChange(of: calling) { _, on in
@@ -319,192 +302,34 @@ private struct ChatContent: View {
     }
 
     private var canSend: Bool {
-        preparingVideos == 0 && !(text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && images.isEmpty)
+        attachments.preparing == 0 && !(text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && attachments.items.isEmpty)
     }
 
+    /// One box, as in the Claude, ChatGPT and Codex apps (and the new-chat screen): photos on top, then the text,
+    /// then +, the model, the permission shield and Send.
     private var composer: some View {
-        VStack(spacing: 8) {
-            // One box, as in the Claude and ChatGPT apps: photos on top, then the text, then + and Send.
-            VStack(alignment: .leading, spacing: 2) {
-                if !images.isEmpty || preparingVideos > 0 {
-                    ScrollView(.horizontal, showsIndicators: false) {
-                        HStack(spacing: 10) {
-                            ForEach(images) { img in
-                                Image(uiImage: img.preview).resizable().scaledToFill()
-                                    .frame(width: 72, height: 72)
-                                    .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
-                                    .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).stroke(.quaternary))
-                                    .overlay(alignment: .bottomLeading) {
-                                        if img.video != nil {
-                                            Label(Duration.seconds(img.seconds).formatted(.time(pattern: .minuteSecond)), systemImage: "play.fill")
-                                                .font(.caption2.bold()).foregroundStyle(.white)
-                                                .padding(.horizontal, 5).padding(.vertical, 2)
-                                                .background(.black.opacity(0.55), in: Capsule())
-                                                .padding(5)
-                                        }
-                                    }
-                                    .overlay(alignment: .topTrailing) {
-                                        Button { withAnimation(.snappy) { images.removeAll { $0.id == img.id } } } label: {
-                                            Image(systemName: "xmark.circle.fill").font(.system(size: 20)).symbolRenderingMode(.palette)
-                                                .foregroundStyle(.white, .black.opacity(0.7))
-                                        }
-                                        .padding(4)
-                                        .accessibilityLabel("Remove photo")
-                                    }
-                                    .transition(.scale.combined(with: .opacity))
-                            }
-                            // A video takes a few seconds to shrink and pull stills from.
-                            ForEach(0..<preparingVideos, id: \.self) { _ in
-                                ProgressView()
-                                    .frame(width: 72, height: 72)
-                                    .background(Color(.tertiarySystemFill), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-                            }
-                        }
-                        .padding(.horizontal, 12).padding(.top, 12).padding(.bottom, 2)
-                    }
-                }
-                ComposerField(text: $text, placeholder: "Message \(chat.appTitle)", onImages: { imgs in addImages(imgs) },
-                              onVideo: { url in Task { await addVideo(url) } },
-                              onSubmit: { if canSend { Task { await send(fork: false) } } },
-                              suggestion: chat.working || !images.isEmpty ? nil : chat.suggestion)
-                    .padding(.horizontal, 14)
-                    .padding(.top, images.isEmpty && preparingVideos == 0 ? 4 : 0)
-                HStack(spacing: 8) {
-                    Menu {
-                        Button { showLibrary = true } label: { Label("Photos & Videos", systemImage: "photo.on.rectangle") }
-                        if UIImagePickerController.isSourceTypeAvailable(.camera) {
-                            Button { showCamera = true } label: { Label("Take Photo", systemImage: "camera") }
-                        }
-                        Button { pasteImages() } label: { Label("Paste Image", systemImage: "doc.on.clipboard") }
-                            .disabled(!UIPasteboard.general.hasImages)
-                    } label: {
-                        Image(systemName: "plus")
-                            .font(.system(size: 16, weight: .semibold))
-                            .foregroundStyle(.primary)
-                            .frame(width: 34, height: 34)
-                            .background(Color(.tertiarySystemFill), in: Circle())
-                    }
-                    .accessibilityLabel("Add photos")
-                    modeChip
-                    ModelMenu(chat: chat)
-                    Spacer()
-                    sendButton
-                }
-                .padding(.horizontal, 8).padding(.bottom, 8)
-            }
-            .background(Color(.secondarySystemBackground), in: RoundedRectangle(cornerRadius: 24, style: .continuous))
-            .overlay(RoundedRectangle(cornerRadius: 24, style: .continuous).stroke(Color(.separator).opacity(0.4), lineWidth: 0.5))
-        }
-        .animation(.snappy(duration: 0.25), value: images.count)
-    }
-
-    /// How much the chat may do without asking, always in view (like Claude Code's mode line). Tap to change.
-    @ViewBuilder private var modeChip: some View {
-        let modes = app.provider(chat.appId)?.modes ?? []
-        if !modes.isEmpty {
-            let current = chat.permissionMode ?? chat.summary?.permissionMode ?? app.provider(chat.appId)?.defaultMode ?? "default"
-            let look = modeLook(current)
-            Menu {
-                Picker("Permissions", selection: Binding(
-                    get: { current }, set: { m in Task { await chat.setMode(m) } })) {
-                    ForEach(modes) { Text($0.label).tag($0.id) }
-                }
-            } label: {
-                Label(modes.first { $0.id == current }.map { modeShort($0.id, $0.label) } ?? current, systemImage: look.icon)
-                    .font(.footnote.weight(.semibold))
-                    .foregroundStyle(look.color)
-                    .padding(.horizontal, 10).frame(height: 34)
-                    .background(Color(.tertiarySystemFill), in: Capsule())
-            }
-            .accessibilityLabel("Permissions")
-        }
-    }
-
-    /// Send, or Stop while this phone's run is going and there's nothing typed (as in the Claude and ChatGPT apps).
-    @ViewBuilder private var sendButton: some View {
-        if chat.working && !canSend {
-            Button { Task { await chat.interrupt() } } label: {
-                Image(systemName: "stop.fill")
-                    .font(.system(size: 12, weight: .bold))
-                    .foregroundStyle(Color(.systemBackground))
-                    .frame(width: 34, height: 34)
-                    .background(Color(uiColor: .label), in: Circle())
-            }
-            .buttonStyle(.plain)
-            .accessibilityLabel("Stop")
-        } else {
-            Button { Task { await send(fork: false) } } label: {
-                Image(systemName: "arrow.up").font(.system(size: 15, weight: .bold))
-                    .foregroundStyle(Color(.systemBackground))
-                    .frame(width: 34, height: 34)
-                    .background(canSend ? Color(uiColor: .label) : Color(uiColor: .systemGray3), in: Circle())
-            }
-            .buttonStyle(.plain)
-            .disabled(!canSend)
-            .accessibilityLabel("Send")
-        }
-    }
-
-    /// Images dropped on the chat: image data, or image files (a screenshot thumbnail drags its file).
-    private func takeDrop(_ providers: [NSItemProvider]) -> Bool {
-        var took = false
-        for p in providers {
-            if let t = movieTypes.first(where: { p.hasItemConformingToTypeIdentifier($0.identifier) }) {
-                took = true
-                _ = p.loadFileRepresentation(forTypeIdentifier: t.identifier) { url, _ in
-                    guard let url else { return }
-                    let copy = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + "." + url.pathExtension)
-                    guard (try? FileManager.default.copyItem(at: url, to: copy)) != nil else { return }
-                    Task { @MainActor in await addVideo(copy) }
-                }
-            } else if p.canLoadObject(ofClass: UIImage.self) {
-                took = true
-                _ = p.loadObject(ofClass: UIImage.self) { obj, _ in
-                    if let img = obj as? UIImage { DispatchQueue.main.async { addImages([img]) } }
-                }
-            } else if p.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier) {
-                took = true
-                _ = p.loadObject(ofClass: URL.self) { url, _ in
-                    guard let url else { return }
-                    if let u = UTType(filenameExtension: url.pathExtension), movieTypes.contains(where: { u.conforms(to: $0) }) {
-                        Task { @MainActor in await addVideo(url) }
-                        return
-                    }
-                    guard let img = UIImage(contentsOfFile: url.path) else { return }
-                    DispatchQueue.main.async { addImages([img]) }
-                }
+        MessageBox(text: $text, placeholder: "Message \(chat.appTitle)", attachments: attachments,
+                   suggestion: chat.working || !attachments.items.isEmpty ? nil : chat.suggestion,
+                   onSubmit: { if canSend { Task { await send(fork: false) } } }) {
+            AddMenu(attachments: attachments, library: $showLibrary, camera: $showCamera)
+            ModelMenu(chat: chat)
+            Spacer(minLength: 4)
+            PermissionMenu(modes: app.provider(chat.appId)?.modes ?? [],
+                           current: chat.permissionMode ?? chat.summary?.permissionMode ?? app.provider(chat.appId)?.defaultMode ?? "default",
+                           app: chat.appId) { m in Task { await chat.setMode(m) } }
+            SendButton(canSend: canSend, stop: chat.working ? { Task { await chat.interrupt() } } : nil) {
+                Task { await send(fork: false) }
             }
         }
-        return took
-    }
-
-    private func addVideo(_ url: URL) async {
-        guard images.count < 8 else { return }
-        preparingVideos += 1
-        let v = await pendingVideo(from: url)
-        preparingVideos -= 1
-        if let v { withAnimation(.snappy) { images.append(v) } }
-        else { chat.notice = "Couldn't read that video."; chat.noticeCanFork = false }
-    }
-
-    private func addImages(_ imgs: [UIImage]) {
-        let room = max(0, 8 - images.count)
-        let new = imgs.prefix(room).compactMap(pendingImage(from:))
-        guard !new.isEmpty else { return }
-        withAnimation(.snappy) { images.append(contentsOf: new) }
-    }
-
-    private func pasteImages() {
-        if let imgs = UIPasteboard.general.images, !imgs.isEmpty { addImages(imgs) }
     }
 
     /// Clears the box and shows the message at once; if the Mac turns it down, what was typed comes back.
     private func send(fork: Bool) async {
         let t = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        let imgs = images
+        let imgs = attachments.items
         guard !t.isEmpty || !imgs.isEmpty, !chat.sending else { return }
         UIImpactFeedbackGenerator(style: .light).impactOccurred()
-        text = ""; images = []
+        text = ""; attachments.items = []
         atBottom = true
         pinToBottom()
         let cid = fork ? UUID().uuidString : clientId
@@ -516,22 +341,8 @@ private struct ChatContent: View {
             }
         } else {
             if text.isEmpty { text = t }
-            if images.isEmpty { images = imgs }
+            if attachments.items.isEmpty { attachments.items = imgs }
         }
-    }
-
-    private func loadPicks(_ items: [PhotosPickerItem]) async {
-        guard !items.isEmpty else { return }
-        var imgs: [UIImage] = []
-        picks = []
-        var movies: [URL] = []
-        for item in items {
-            if item.supportedContentTypes.contains(where: { $0.conforms(to: .movie) }) {
-                if let m = try? await item.loadTransferable(type: PickedMovie.self) { movies.append(m.url) }
-            } else if let data = try? await item.loadTransferable(type: Data.self), let img = UIImage(data: data) { imgs.append(img) }
-        }
-        addImages(imgs)
-        for m in movies { await addVideo(m) }
     }
 }
 
