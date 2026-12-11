@@ -1,0 +1,366 @@
+import Foundation
+
+// MARK: - Loose JSON (tool inputs can be anything)
+
+enum JSONValue: Codable, Hashable {
+    case string(String), number(Double), bool(Bool), object([String: JSONValue]), array([JSONValue]), null
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.singleValueContainer()
+        if c.decodeNil() { self = .null }
+        else if let v = try? c.decode(Bool.self) { self = .bool(v) }
+        else if let v = try? c.decode(Double.self) { self = .number(v) }
+        else if let v = try? c.decode(String.self) { self = .string(v) }
+        else if let v = try? c.decode([JSONValue].self) { self = .array(v) }
+        else { self = .object(try c.decode([String: JSONValue].self)) }
+    }
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.singleValueContainer()
+        switch self {
+        case .string(let v): try c.encode(v)
+        case .number(let v): try c.encode(v)
+        case .bool(let v): try c.encode(v)
+        case .object(let v): try c.encode(v)
+        case .array(let v): try c.encode(v)
+        case .null: try c.encodeNil()
+        }
+    }
+    subscript(key: String) -> JSONValue? { if case .object(let o) = self { return o[key] }; return nil }
+    var string: String? { if case .string(let s) = self { return s }; return nil }
+    var bool: Bool? { if case .bool(let b) = self { return b }; return nil }
+    var array: [JSONValue]? { if case .array(let a) = self { return a }; return nil }
+}
+
+// MARK: - Chats
+
+struct LiveState: Codable, Hashable {
+    var owner: String?
+    var status: String?
+    var pid: Int?
+    var detail: String?    // Claude: what it's waiting for ("dialog open", "input needed"…)
+    var since: Double?     // when the status last changed (ms)
+}
+
+struct ChatSummary: Codable, Identifiable, Hashable {
+    let id: String
+    var title: String?
+    var cwd: String?
+    var lastActivity: Double?
+    var archived: Bool?
+    var source: String?
+    var model: String?
+    var permissionMode: String?
+    var live: LiveState?
+    var provider: String?
+    var modelProvider: String?
+    var project: String?      // the app's own project name (Claude: folder; Codex: sidebar project; OpenCode: folder)
+    var parentId: String?     // Claude: the chat that started this one (nested under it, as on the Mac)
+    var preview: String?      // Claude desktop: one-line summary of the last turn
+    var outcome: String?      // Claude desktop: how the last turn ended ("completed", "needs_input", "blocked"…)
+    var needsAction: String?  // Claude desktop: what it needs from you, if anything
+    var seenAt: Double?       // Claude desktop: when the chat was last looked at on the Mac (ms)
+    var turnEndAt: Double?    // Claude desktop: when the last turn ended (ms)
+
+    /// "claude", "codex" or "opencode".
+    var app: String { provider ?? appForId(id) }
+    var displayTitle: String { (title?.isEmpty == false ? title! : "Untitled") }
+    var shortPath: String { (cwd ?? "").replacingOccurrences(of: #"^/Users/[^/]+"#, with: "~", options: .regularExpression) }
+    /// Never in the future: the Mac's clock can be a moment ahead of the phone's ("in 0s").
+    var lastDate: Date? { lastActivity.map { min(Date(), Date(timeIntervalSince1970: $0 / 1000)) } }
+    var isWorking: Bool { ["running", "starting"].contains(live?.status ?? "") }
+    var isWaiting: Bool { live?.status == "needs_you" }
+    /// When the chat last finished something worth reading (ms).
+    var finishedAt: Double { max(turnEndAt ?? 0, lastActivity ?? 0) }
+    /// The last turn ended by asking you for something.
+    var endedAsking: Bool {
+        if let a = needsAction, !a.isEmpty { return true }
+        return ["needs_input", "needs_action", "blocked", "waiting"].contains(outcome ?? "")
+    }
+    var folderName: String? {
+        if let p = project, !p.isEmpty { return p }
+        let c = shortPath
+        return c.isEmpty ? nil : (c as NSString).lastPathComponent
+    }
+}
+
+/// What a chat needs from you right now, most urgent first.
+enum ChatState: Equatable {
+    case needsYou(String)   // stopped on you: an approval, a question, a prompt on the Mac
+    case working            // running a turn right now
+    case active             // open on the Mac (or this phone), not running
+    case idle
+
+    var rank: Int {
+        switch self { case .needsYou: 0; case .working: 1; case .active: 2; case .idle: 3 }
+    }
+}
+
+/// Plain words for what Claude says it's waiting on.
+func waitingText(_ detail: String?, app: String) -> String {
+    let d = (detail ?? "").trimmingCharacters(in: .whitespaces)
+    switch d.lowercased() {
+    case "", "dialog open": return "Waiting for your OK"
+    case "input needed": return "Has a question for you"
+    case "sandbox request": return "Wants to go outside its sandbox"
+    case "goal proposal": return "Proposed a goal for you to accept"
+    default: return d.prefix(1).uppercased() + d.dropFirst()
+    }
+}
+
+struct SessionsResponse: Codable { let sessions: [ChatSummary] }
+
+struct Item: Codable, Hashable, Identifiable {
+    var localId = UUID()
+    var kind: String
+    var uuid: String?
+    var text: String?
+    var images: Int?
+    var toolId: String?
+    var name: String?
+    var summary: String?
+    var toolUseId: String?
+    var isError: Bool?
+    var pending = false       // our own message, still on its way to the Mac
+
+    var id: UUID { localId }
+
+    enum CodingKeys: String, CodingKey {
+        case kind, uuid, text, images, name, summary, toolUseId, isError
+        case toolId = "id"
+    }
+}
+
+struct RunnerInfo: Codable, Hashable {
+    var state: String?
+    var shared: Bool?      // OpenCode: the chat runs in OpenCode's own service, shared with the OpenCode app
+    var permissionMode: String?
+    var model: String?
+    var partial: String?
+}
+
+struct TranscriptResponse: Codable {
+    var session: ChatSummary?
+    var items: [Item]
+    var total: Int?
+    var offset: Int?
+    var runner: RunnerInfo?
+}
+
+struct TranscriptEvent: Codable {
+    var id: String
+    var from: Int
+    var items: [Item]
+    var total: Int
+}
+
+struct StateEvent: Codable {
+    var id: String
+    var state: String
+    var model: String?
+    var permissionMode: String?
+}
+
+struct PartialEvent: Codable { var id: String; var text: String }
+struct ResultEvent: Codable { var id: String; var isError: Bool?; var text: String? }
+struct ErrorEvent: Codable { var id: String?; var message: String }
+
+struct Approval: Codable, Identifiable, Hashable {
+    var id: String
+    var sessionId: String
+    var tool: String
+    var input: JSONValue?
+    var title: String?
+    var blockedPath: String?
+    var canAlways: Bool?
+    var summary: String?
+}
+
+extension Approval { var app: String { appForId(sessionId) } }
+
+struct ApprovalDone: Codable { var id: String; var sessionId: String? }
+
+struct SendResponse: Codable { var id: String; var forked: Bool?; var duplicate: Bool? }
+struct NewChatResponse: Codable { var id: String }
+struct FoldersResponse: Codable { var folders: [String]; var home: String? }
+struct BrowseResponse: Codable { var dir: String; var parent: String; var dirs: [String] }
+struct InfoResponse: Codable { var host: String; var version: String?; var edition: String?; var owner: Bool? }
+
+struct Choice: Codable, Hashable, Identifiable { var id: String; var label: String; var group: String?; var description: String? }
+struct ProviderInfo: Codable, Identifiable, Hashable {
+    var id: String
+    var name: String
+    var available: Bool?
+    var error: String?
+    var models: [Choice]
+    var modes: [Choice]
+    var defaultMode: String?
+    var defaultModel: String?
+    var projects: [ProjectInfo]?
+}
+struct ProjectInfo: Codable, Hashable { var label: String; var path: String? }
+struct ProvidersResponse: Codable { var providers: [ProviderInfo] }
+struct OKResponse: Codable { var ok: Bool? }
+
+struct LoginState: Codable { var running: Bool?; var url: String?; var output: String? }
+struct AuthResponse: Codable {
+    var loggedIn: Bool?
+    var method: String?
+    var error: String?
+    var login: LoginState?
+    var url: String?      // returned by /api/auth/login
+    var output: String?
+}
+
+// MARK: - Display helpers
+
+enum PermissionMode: String, CaseIterable, Identifiable {
+    case `default`, acceptEdits, plan, auto, bypassPermissions
+    var id: String { rawValue }
+    var label: String {
+        switch self {
+        case .default: "Ask before acting"
+        case .acceptEdits: "Auto-accept edits"
+        case .plan: "Plan only"
+        case .auto: "Auto"
+        case .bypassPermissions: "Bypass all (careful)"
+        }
+    }
+}
+
+/// Used until the Mac answers /api/providers (and if it's an older server).
+let claudeFallback = ProviderInfo(
+    id: "claude", name: "Claude", available: true, error: nil,
+    models: [Choice(id: "", label: "Default"), Choice(id: "claude-opus-5-5", label: "Opus 5.5"), Choice(id: "claude-sonnet-5-5", label: "Sonnet 5.5"),
+             Choice(id: "claude-haiku-5-5", label: "Haiku 5.5"), Choice(id: "claude-fable-5-2", label: "Fable 5.2")],
+    modes: PermissionMode.allCases.map { Choice(id: $0.rawValue, label: $0.label) },
+    defaultMode: "default", defaultModel: nil, projects: nil)
+
+/// Chat ids from the other apps carry a prefix: "codex:<id>", "opencode:<id>".
+func appForId(_ id: String) -> String {
+    if id.hasPrefix("codex:") { return "codex" }
+    if id.hasPrefix("opencode:") { return "opencode" }
+    return "claude"
+}
+
+func appName(_ app: String) -> String {
+    switch app {
+    case "codex": "Codex"
+    case "opencode": "OpenCode"
+    default: "Claude"
+    }
+}
+
+let appIds = ["claude", "codex", "opencode"]
+
+/// Where a chat was started, as a short tag.
+func sourceTag(_ s: ChatSummary) -> String? {
+    switch s.app {
+    case "claude": return s.source == "desktop" ? "Desktop" : s.source == "remote" ? "Remote" : "CLI"
+    case "codex":
+        switch s.source {
+        case "app": return "Codex app"
+        case "cli": return "CLI"
+        case "exec": return "Exec"
+        case "remote": return "Remote"
+        default: return nil
+        }
+    default: return nil
+    }
+}
+
+func statusLabel(_ live: LiveState?) -> String {
+    switch live?.status {
+    case "running": "Working"
+    case "needs_you": "Needs you"
+    case "starting": "Starting"
+    case nil: ""
+    default: "Active"
+    }
+}
+
+func ownerLabel(_ owner: String?) -> String {
+    switch owner {
+    case "desktop": "Mac app"
+    case "cli": "Terminal"
+    case "remote": "Remote"
+    case "codex-app": "Codex app"
+    case "shared", "opencode": "Mac"
+    default: ""
+    }
+}
+
+// MARK: - App hub
+
+/// One of your own iPhone apps, as the Mac's app hub sees it: its newest build and whether this phone has it.
+struct HubApp: Codable, Identifiable, Hashable {
+    struct Installed: Codable, Hashable { var build: String; var version: String?; var at: Double?; var source: String? }
+    struct ChatRef: Codable, Hashable { var id: String; var title: String?; var postedAt: Double? }
+    let id: String            // bundle id
+    var name: String
+    var version: String
+    var build: String
+    var builtAt: Double       // ms
+    var publishedAt: Double?  // when this build first appeared on the Mac (ms)
+    var linkAt: Double?       // when a chat last posted this app's install link (ms); the list is newest first
+    var linkChat: ChatRef?    // the chat that posted it
+    var archived: String?     // in the archived list: "archived" or "chat deleted"
+    var installable: Bool
+    var note: String?
+    var expires: Double?      // signing runs out (ms)
+    var status: String        // "current", "update", "missing", "unknown"
+    var installed: Installed?
+    var icon: String?         // path on the Mac server
+    var install: String?      // itms-services:// link
+    var page: String?         // https install page
+    var project: String?
+    var chats: [ChatRef]
+    var olderBuilds: Int?
+
+    var builtDate: Date { Date(timeIntervalSince1970: builtAt / 1000) }
+    var linkDate: Date? { linkAt.map { Date(timeIntervalSince1970: $0 / 1000) } }
+    var versionText: String { version.isEmpty ? "Build \(build)" : "\(version) (\(build))" }
+    var expiresSoon: Bool { (expires ?? .infinity) / 1000 < Date().addingTimeInterval(14 * 86400).timeIntervalSince1970 }
+}
+
+struct HubList: Codable { var phone: String?; var apps: [HubApp]; var archived: [HubApp]? }
+
+// MARK: - Assistants
+
+/// An assistant in the Assistants tab: one that opens elsewhere ("link") or one Omni chats with through the Mac ("chat").
+struct AssistantInfo: Codable, Identifiable, Hashable {
+    let id: String
+    var name: String
+    var by: String?
+    var kind: String          // "link" or "chat"
+    var url: String?          // link assistants: where they live
+    var base: String?         // chat assistants: OpenAI-compatible endpoint, as seen from the Mac
+    var model: String?
+    var system: String?
+    var icon: String?         // "codex", "claude", "local"…
+    var note: String?
+    var hasKey: Bool?
+    var status: String?       // chat assistants: "ready" / "offline"
+    var models: [String]?     // chat assistants: the models its endpoint offers
+    var error: String?
+
+    var isChat: Bool { kind == "chat" }
+    /// Web assistants (Dots, Duet…) run inside Omni in a built-in browser.
+    var opensInside: Bool { kind == "link" && (url?.lowercased().hasPrefix("http") ?? false) }
+}
+
+struct AssistantList: Codable { var assistants: [AssistantInfo] }
+
+struct AssistantMessage: Codable, Hashable {
+    var role: String
+    var content: String
+    var at: Double?
+}
+
+struct AssistantHistory: Codable { var messages: [AssistantMessage] }
+
+/// Plan usage for one app ("claude", "codex"): this week's and this 5-hour session's share used, 0–100.
+struct UsageWindow: Codable, Equatable { var used: Double?; var resetsAt: String? }
+struct AppUsage: Codable, Equatable { var week: UsageWindow?; var session: UsageWindow? }
+
+/// The Mac's Claude app catches up on phone turns when it restarts; Omni can do that for you.
+struct MacSyncStatus: Codable { var auto: Bool; var behind: Bool?; var lastAt: Double?; var running: Bool?; var error: String?; var ok: Bool?; var renamed: Int? }

@@ -1,0 +1,44 @@
+#!/bin/zsh
+# Claude Remote control script: start | stop | restart | status | pair | logs | login | uninstall
+LABEL=local.claude-remote.server
+PLIST="$HOME/Library/LaunchAgents/$LABEL.plist"
+DIR="${0:A:h:h}"
+NODE="$HOME/.local/bin/node"
+CLI="$DIR/node_modules/@anthropic-ai/claude-agent-sdk-darwin-arm64/claude"
+clean_env() { env -u CLAUDECODE -u ANTHROPIC_BASE_URL -u CLAUDE_CODE_ENTRYPOINT "$@"; }
+
+write_plist() {
+  mkdir -p "$HOME/.claude-remote"
+  cat > "$PLIST" <<PL
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>$LABEL</string>
+  <key>ProgramArguments</key>
+  <array><string>$NODE</string><string>$DIR/server.mjs</string></array>
+  <key>WorkingDirectory</key><string>$DIR</string>
+  <key>KeepAlive</key><dict><key>PathState</key><dict><key>$DIR/server.mjs</key><true/></dict></dict>
+  <key>RunAtLoad</key><true/>
+  <key>ThrottleInterval</key><integer>10</integer>
+  <key>LimitLoadToSessionType</key><string>Aqua</string>
+  <key>ProcessType</key><string>Interactive</string>
+  <key>StandardOutPath</key><string>$HOME/.claude-remote/server.log</string>
+  <key>StandardErrorPath</key><string>$HOME/.claude-remote/server.log</string>
+  <key>EnvironmentVariables</key><dict><key>PATH</key><string>$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string></dict>
+</dict>
+</plist>
+PL
+}
+
+case "$1" in
+  start)   write_plist; launchctl bootstrap gui/$(id -u) "$PLIST" 2>/dev/null || launchctl kickstart -k gui/$(id -u)/$LABEL; sleep 1; "$0" status ;;
+  stop)    launchctl bootout gui/$(id -u)/$LABEL 2>/dev/null; echo "stopped" ;;
+  restart) launchctl kickstart -k gui/$(id -u)/$LABEL && echo "restarted" ;;
+  status)  launchctl print gui/$(id -u)/$LABEL 2>/dev/null | grep -E "state =|pid =" || echo "not running"; tail -3 "$HOME/.claude-remote/server.log" 2>/dev/null ;;
+  pair)    open "http://127.0.0.1:8787/pair" ;;
+  logs)    tail -f "$HOME/.claude-remote/server.log" ;;
+  login)   clean_env "$CLI" auth login --claudeai ;;
+  uninstall) "$0" stop; rm -f "$PLIST"; echo "removed auto-start (your chats and ~/.claude-remote are untouched)" ;;
+  *) echo "usage: claude-remote start|stop|restart|status|pair|logs|login|uninstall" ;;
+esac

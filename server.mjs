@@ -1,0 +1,1319 @@
+// Claude Remote — a private remote controller for this Mac's Claude Code account.
+// Lists every Claude Code chat on this machine (desktop app + CLI), streams them live,
+// and runs/resumes them locally on your own login. Phone/laptop connect over Tailscale.
+
+import { promises as dnsPromises } from 'node:dns';
+import http from 'node:http';
+import fs from 'node:fs';
+import fsp from 'node:fs/promises';
+import path from 'node:path';
+import os from 'node:os';
+import crypto from 'node:crypto';
+import { spawn, execFileSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
+import { query, listSessions, getSessionMessages } from '@anthropic-ai/claude-agent-sdk';
+import QRCode from 'qrcode';
+import { CodexProvider } from './providers/codex.mjs';
+import { OpenCodeProvider } from './providers/opencode.mjs';
+import { HttpError, withTimeout, pruneUploads } from './providers/common.mjs';
+import { Assistants } from './providers/assistants.mjs';
+import { AppHub } from './providers/apps.mjs';
+import { Push, ChatWatcher } from './providers/push.mjs';
+import { Usage } from './providers/usage.mjs';
+import { Accounts } from './providers/accounts.mjs';
+
+const HERE = path.dirname(fileURLToPath(import.meta.url));
+const HOME = os.homedir();
+// Omni Connect (the Mac app) passes its own folder; a hand-run server uses ~/.claude-remote.
+const DATA_DIR = process.env.OMNI_DATA_DIR || path.join(HOME, '.claude-remote');
+// "connect" = a copy someone else runs: Claude goes only through their own Claude Code install and login.
+const EDITION = process.env.OMNI_EDITION || 'personal';
+const CONFIG_FILE = path.join(DATA_DIR, 'config.json');
+const STATE_FILE = path.join(DATA_DIR, 'sessions.json');
+const CLAUDE_DIR = path.join(HOME, '.claude');
+const LIVE_DIR = path.join(CLAUDE_DIR, 'sessions');
+const DESKTOP_DIR = path.join(HOME, 'Library/Application Support/Claude/claude-code-sessions');
+// Which Claude Code to drive: OMNI_CLAUDE_BIN, else the copy that ships with the SDK (hand-run server),
+// else the one installed on this Mac (Omni Connect, which doesn't bundle Claude Code).
+// Claude Code binary. Looked up again whenever the one in use disappears (the Claude app updates its copy).
+let cliCache = null;
+function claudeCandidates() {
+  const bundled = path.join(HERE, 'node_modules/@anthropic-ai/claude-agent-sdk-darwin-arm64/claude');
+  const installed = [path.join(HOME, '.local/bin/claude'), path.join(HOME, '.claude/local/claude'), '/opt/homebrew/bin/claude', '/usr/local/bin/claude'];
+  // The Claude desktop app keeps its own copy of Claude Code: …/Claude/claude-code/<version>/<build>/claude.app.
+  const desktop = [];
+  try {
+    const root = path.join(HOME, 'Library/Application Support/Claude/claude-code');
+    const vers = fs.readdirSync(root).filter((v) => /^\d+(\.\d+)*$/.test(v))
+      .sort((a, b) => b.split('.').map(Number).reduce((r, n, i) => r || n - (a.split('.').map(Number)[i] || 0), 0));
+    for (const v of vers) for (const b of fs.readdirSync(path.join(root, v))) desktop.push(path.join(root, v, b, 'claude.app/Contents/MacOS/claude'));
+  } catch {}
+  // Omni Connect drives the person's own, unmodified Claude Code (and its own sign-in), never the copy bundled with Omni.
+  return [process.env.OMNI_CLAUDE_BIN, ...(EDITION === 'connect' ? [...installed, ...desktop] : [bundled, ...installed, ...desktop])];
+}
+function cliBin() {
+  if (cliCache && fs.existsSync(cliCache)) return cliCache;
+  for (const c of claudeCandidates()) { try { if (c && fs.statSync(c).isFile()) return (cliCache = c); } catch {} }
+  // Installed somewhere else (npm global, nvm, …): ask the person's own shell, the way Terminal would find it.
+  try {
+    const out = execFileSync(process.env.SHELL || '/bin/zsh', ['-lic', 'command -v claude'],
+      { timeout: 8000, stdio: ['ignore', 'pipe', 'ignore'] }).toString().trim().split('\n').pop();
+    if (out && out.startsWith('/') && fs.statSync(out).isFile()) return (cliCache = out);
+  } catch {}
+  return 'claude';
+}
+const IDLE_CLOSE_MS = 5 * 60 * 1000; // hand idle chats back so the Mac app can resume them
+
+fs.mkdirSync(DATA_DIR, { recursive: true });
+
+// ---------- config ----------
+function loadJSON(file, fallback) {
+  try { return JSON.parse(fs.readFileSync(file, 'utf8')); } catch { return fallback; }
+}
+function saveJSON(file, value) {
+  const tmp = file + '.tmp';
+  fs.writeFileSync(tmp, JSON.stringify(value, null, 2), { mode: 0o600 });
+  fs.renameSync(tmp, file);
+}
+const config = loadJSON(CONFIG_FILE, {});
+if (!config.token) config.token = crypto.randomBytes(24).toString('base64url');
+if (!config.port) config.port = 8787;
+saveJSON(CONFIG_FILE, config);
+// Features that use the Mac owner's own Claude account directly (signing in to Claude from the phone).
+// Only for the person's own hand-run copy; Omni Connect leaves it off (Anthropic's rules for apps).
+const OWNER = EDITION !== 'connect' && config.ownerFeatures !== false;
+const accounts = new Accounts({ config, save: () => saveJSON(CONFIG_FILE, config) });
+if (process.env.CR_PORT) config.port = Number(process.env.CR_PORT); // test instances
+const remoteState = loadJSON(STATE_FILE, { sessions: {} });
+const saveState = () => saveJSON(STATE_FILE, remoteState);
+// The HTTPS address the phone reaches this server at through `tailscale serve` (iPhone installs need HTTPS).
+let publicURLCache;
+const publicURL = () => config.publicURL || publicURLCache || (publicURLCache = (() => {
+  // The Tailscale CLI often can't answer when this runs as a background service, so fall back to the
+  // address the working install page already uses.
+  const d = tailscaleDNS();
+  if (d) return `https://${d}/clauderemote`;
+  try {
+    const m = fs.readFileSync(path.join(DATA_DIR, 'ota', 'manifest.plist'), 'utf8').match(/<string>(https:\/\/[^<]+?)\/ota\/[^<]*\.ipa<\/string>/);
+    if (m) return m[1];
+  } catch {}
+  return null;
+})());
+const hub = new AppHub({ dataDir: DATA_DIR, publicBase: publicURL });
+const assistants = new Assistants({ dataDir: DATA_DIR });
+// Warm the app hub (scan, phone check, posted links) so the first Apps open doesn't wait for it.
+setTimeout(() => hub.list({ fresh: true }).catch(() => {}), 3000);
+// Chats removed from Omni's list (their files stay on the Mac).
+const hiddenChats = () => (remoteState.hidden ||= {});
+// App Store Connect API key IDs look like push keys but can't push; listed here so they're never adopted.
+const ascKeyId = config.ascKeyId || null;
+const usage = new Usage({ claudeBin: () => cliBin() });
+const push = new Push({ dataDir: DATA_DIR, skipKeyIds: [ascKeyId], teamId: config.push?.teamId, topic: config.push?.topic });
+
+// Child processes must use this Mac's own Claude Code login, not the desktop app's private proxy.
+function childEnv() {
+  const env = { ...process.env };
+  for (const k of Object.keys(env)) {
+    if (k === 'CLAUDECODE' || k.startsWith('CLAUDE_CODE_') || k.startsWith('CLAUDE_AGENT_SDK') ||
+        k === 'ANTHROPIC_BASE_URL' || k === 'CLAUDE_PID' || k === 'CLAUDE_EFFORT' || k.startsWith('CLAUDE_PREVIEW')) delete env[k];
+  }
+  env.PATH = [path.join(HOME, '.local/bin'), '/opt/homebrew/bin', '/usr/local/bin', env.PATH || '/usr/bin:/bin'].join(':');
+  return env;
+}
+
+// ---------- event bus (SSE) ----------
+const clients = new Set(); // {res, session}
+function emit(event, data, sessionId = null) {
+  const line = `event: ${event}\ndata: ${JSON.stringify(data)}\n\n`;
+  for (const c of clients) {
+    if (sessionId === null || c.session === sessionId || event === 'approval') c.res.write(line);
+  }
+}
+setInterval(() => { for (const c of clients) c.res.write(': ping\n\n'); }, 20000);
+
+// ---------- session index ----------
+function pidAlive(pid) { try { process.kill(pid, 0); return true; } catch (e) { return e.code === 'EPERM'; } }
+
+function liveProcesses() {
+  const out = new Map();
+  let files = [];
+  try { files = fs.readdirSync(LIVE_DIR).filter(f => /^\d+\.json$/.test(f)); } catch {}
+  for (const f of files) {
+    const rec = loadJSON(path.join(LIVE_DIR, f), null);
+    if (!rec?.sessionId || !rec.pid || !pidAlive(rec.pid)) continue;
+    if (String(rec.entrypoint || '').startsWith('sdk')) continue;
+    const prev = out.get(rec.sessionId);
+    if (prev && prev.updatedAt > (rec.updatedAt || 0)) continue;
+    out.set(rec.sessionId, { pid: rec.pid, status: rec.status || 'idle', waitingFor: rec.waitingFor || null, since: rec.statusUpdatedAt || 0, entrypoint: rec.entrypoint || '', updatedAt: rec.updatedAt || 0, name: rec.name });
+  }
+  return out;
+}
+
+function desktopRecords() {
+  const out = new Map();
+  let accounts = [];
+  try { accounts = fs.readdirSync(DESKTOP_DIR); } catch { return out; }
+  for (const a of accounts) {
+    let orgs = [];
+    try { orgs = fs.readdirSync(path.join(DESKTOP_DIR, a)); } catch { continue; }
+    for (const o of orgs) {
+      const dir = path.join(DESKTOP_DIR, a, o);
+      let files = [];
+      try { files = fs.readdirSync(dir).filter(f => f.startsWith('local_') && f.endsWith('.json')); } catch { continue; }
+      for (const f of files) {
+        const r = loadJSON(path.join(dir, f), null);
+        if (!r?.cliSessionId) continue;
+        out.set(r.cliSessionId, {
+          title: r.title, cwd: r.cwd, archived: !!r.isArchived, model: r.model, effort: r.effort,
+          permissionMode: r.permissionMode, lastActivity: r.lastActivityAt || r.createdAt, createdAt: r.createdAt,
+          desktopId: r.sessionId, spawnedFrom: r.spawnedFrom?.sessionId || null,
+          // What the desktop app's sidebar shows: a one-line summary of the last turn, and when the chat was last looked at.
+          preview: r.postTurnSummary?.status_detail || null, outcome: r.postTurnSummary?.status_category || null,
+          needsAction: r.postTurnSummary?.needs_action || null, seenAt: r.lastFocusedAt || null, turnEndAt: r.lastTurnEdgeAt || null,
+        });
+      }
+    }
+  }
+  return out;
+}
+
+let indexCache = { at: 0, list: [] };
+let indexBuilding = null;
+async function sessionIndex(force = false) {
+  if (!force && Date.now() - indexCache.at < 2500) return indexCache.list;
+  if (indexBuilding) return indexBuilding;
+  indexBuilding = (async () => {
+    // Codex and OpenCode lists come from their own servers; a slow or missing one never blocks the rest.
+    const [claude, ...others] = await Promise.all([
+      claudeIndex(),
+      ...PROVIDER_LIST.map((p) => withTimeout(p.list().catch((e) => { p.lastListError = e.message; return p.lastList || []; }), 6000, p.lastList || [])
+        .then((l) => (p.lastList = l))),
+    ]);
+    // Throwaway chats that test scripts make in temp folders (e.g. model benchmarks) aren't the user's
+    // chats: keep them out of the list unless config.showTempChats is set.
+    const isTemp = (s) => /^\/(private\/)?(tmp|var\/folders)\//.test(s.cwd || '');
+    const list = claude.concat(...others.map((l) => config.showTempChats ? l : l.filter((s) => !isTemp(s) || s.live)));
+    list.sort((a, b) => (b.lastActivity || 0) - (a.lastActivity || 0));
+    indexCache = { at: Date.now(), list };
+    return list;
+  })();
+  try { return await indexBuilding; } finally { indexBuilding = null; }
+}
+async function claudeIndex() {
+  const [sdkList, desk, live] = [await listSessions({ includeProgrammatic: true }).catch(() => []), desktopRecords(), liveProcesses()];
+  const byId = new Map();
+  for (const s of sdkList) {
+    byId.set(s.sessionId, {
+      id: s.sessionId, title: s.customTitle || s.summary || s.firstPrompt || 'Untitled', cwd: s.cwd,
+      lastActivity: s.lastModified, createdAt: s.createdAt, archived: !!s.archived, source: 'cli', branch: s.gitBranch,
+    });
+  }
+  for (const [id, d] of desk) {
+    const base = byId.get(id) || { id };
+    byId.set(id, { ...base, id, title: d.title || base.title, cwd: d.cwd || base.cwd, archived: d.archived,
+      lastActivity: Math.max(d.lastActivity || 0, base.lastActivity || 0), createdAt: d.createdAt || base.createdAt,
+      source: 'desktop', model: d.model, effort: d.effort, permissionMode: d.permissionMode,
+      preview: d.preview, outcome: d.outcome, needsAction: d.needsAction, seenAt: d.seenAt, turnEndAt: d.turnEndAt });
+  }
+  // The desktop app nests a chat under the chat that started it; record ids are local_…, ours are CLI ids.
+  const cliOf = new Map([...desk].map(([cli, d]) => [d.desktopId, cli]));
+  for (const [id, d] of desk) {
+    const parent = d.spawnedFrom && cliOf.get(d.spawnedFrom);
+    if (parent && parent !== id && byId.has(id)) byId.get(id).parentId = parent;
+  }
+  for (const [id, r] of Object.entries(remoteState.sessions)) {
+    const base = byId.get(id) || { id, cwd: r.cwd, lastActivity: r.createdAt, createdAt: r.createdAt };
+    byId.set(id, { ...base, title: r.title || base.title, source: base.source === 'desktop' ? 'desktop' : 'remote', model: base.model || r.model });
+  }
+  const list = [];
+  for (const s of byId.values()) {
+    const runner = runners.get(s.id);
+    const lp = live.get(s.id);
+    if (runner && !runner.closed) s.live = { owner: 'remote', status: runner.state };
+    else if (lp) s.live = { owner: lp.entrypoint.includes('desktop') ? 'desktop' : 'cli', pid: lp.pid, since: lp.since || null,
+      // Claude writes "waiting" (with what for: a permission dialog, a question…) when it's stopped on the person.
+      status: lp.status === 'busy' ? 'running' : lp.status === 'waiting' ? 'needs_you' : 'idle', detail: lp.status === 'waiting' ? lp.waitingFor : null };
+    else s.live = null;
+    if (runner?.pending.size) s.live.status = 'needs_you';
+    if (s.title) s.title = String(s.title).replace(/\s+/g, ' ').slice(0, 140);
+    s.provider = 'claude';
+    s.project = s.cwd ? path.basename(s.cwd) || s.cwd : null;
+    list.push(s);
+  }
+  return list;
+}
+
+// ---------- transcript normalization ----------
+const REMINDER_RE = /<system-reminder>[\s\S]*?<\/system-reminder>/g;
+function cleanUserText(t) {
+  return String(t)
+    .replace(REMINDER_RE, '')
+    .replace(/<task-notification>[\s\S]*?<\/task-notification>/g, '')
+    .replace(/<(ide_selection|ide_opened_file|user-prompt-submit-hook)>[\s\S]*?<\/\1>/g, '')
+    .replace(/<command-(name|message|args)>[\s\S]*?<\/command-\1>/g, (m) => m.replace(/<\/?command-\w+>/g, ''))
+    .replace(/<local-command-stdout>[\s\S]*?<\/local-command-stdout>/g, '')
+    .trim();
+}
+function clip(s, n) { s = String(s ?? ''); return s.length > n ? s.slice(0, n) + `\n… (${s.length - n} more chars)` : s; }
+function toolSummary(name, input = {}) {
+  const i = input || {};
+  switch (name) {
+    case 'Bash': return i.description ? `${i.description}\n$ ${i.command}` : `$ ${i.command}`;
+    case 'Read': case 'Write': case 'Edit': case 'NotebookEdit': return i.file_path || i.notebook_path || '';
+    case 'Glob': case 'Grep': return `${i.pattern || ''}${i.path ? '  in ' + i.path : ''}`;
+    case 'WebFetch': return i.url || '';
+    case 'WebSearch': return i.query || '';
+    case 'Agent': case 'Task': return i.description || i.prompt?.slice(0, 200) || '';
+    case 'TodoWrite': return (i.todos || []).map(t => `${t.status === 'completed' ? '✓' : t.status === 'in_progress' ? '▸' : '○'} ${t.content}`).join('\n');
+    default: {
+      const s = JSON.stringify(i);
+      return s.length > 300 ? s.slice(0, 300) + '…' : s;
+    }
+  }
+}
+// Approval cards show what will actually change, not just the file name.
+function approvalSummary(name, i = {}) {
+  if (name === 'Write') return `${i.file_path}\n\n${i.content ?? ''}`;
+  if (name === 'Edit') return `${i.file_path}\n\n- ${String(i.old_string ?? '').split('\n').join('\n- ')}\n+ ${String(i.new_string ?? '').split('\n').join('\n+ ')}`;
+  if (name === 'MultiEdit') return `${i.file_path}\n\n` + (i.edits || []).map(e => `- ${e.old_string}\n+ ${e.new_string}`).join('\n\n');
+  return toolSummary(name, i);
+}
+function resultText(content) {
+  if (typeof content === 'string') return content;
+  if (Array.isArray(content)) return content.map(c => c.type === 'text' ? c.text : c.type === 'image' ? '[image]' : '').join('\n');
+  return '';
+}
+function normalize(messages) {
+  const items = [];
+  for (const m of messages) {
+    const msg = m.message || {};
+    if (m.type === 'system') {
+      const t = msg.content || msg.subtype || '';
+      if (typeof t === 'string' && t && !/^\s*$/.test(t)) items.push({ kind: 'system', uuid: m.uuid, text: clip(cleanUserText(t), 600) });
+      continue;
+    }
+    if (m.parent_tool_use_id) continue; // subagent internals
+    const content = typeof msg.content === 'string' ? [{ type: 'text', text: msg.content }] : (msg.content || []);
+    if (m.type === 'user') {
+      const texts = [];
+      let images = 0;
+      for (const c of content) {
+        if (c.type === 'text') { const t = cleanUserText(c.text); if (t) texts.push(t); }
+        else if (c.type === 'image') images++;
+        else if (c.type === 'tool_result') {
+          items.push({ kind: 'tool_result', uuid: m.uuid, toolUseId: c.tool_use_id, isError: !!c.is_error, text: clip(resultText(c.content), 3000) });
+        }
+      }
+      if (texts.length || images) items.push({ kind: 'user', uuid: m.uuid, text: texts.join('\n\n'), images });
+    } else if (m.type === 'assistant') {
+      for (const c of content) {
+        if (c.type === 'text' && c.text?.trim()) items.push({ kind: 'assistant', uuid: m.uuid, text: c.text });
+        else if (c.type === 'tool_use') items.push({ kind: 'tool', uuid: m.uuid, id: c.id, name: c.name, summary: clip(toolSummary(c.name, c.input), 1500) });
+      }
+    }
+  }
+  return items;
+}
+
+// Incremental JSONL reader: only new bytes are parsed after the first read.
+const tcache = new Map(); // id -> { file, offset, rest: Buffer, items, toolIdx }
+function entryToMessage(d) {
+  if (!d || d.isSidechain || d.isMeta || d.isCompactSummary) return null;
+  // Slash commands run on the chat (e.g. a model switch from the phone) show as a small note, not as your message.
+  if (d.type === 'user' && typeof d.message?.content === 'string') {
+    const c = d.message.content.trim();
+    if (c.startsWith('<command-name>') || c.startsWith('<local-command-caveat>')) return null;
+    const m = c.match(/^<local-command-stdout>([\s\S]*)<\/local-command-stdout>$/);
+    if (m) return m[1].trim() ? { type: 'system', uuid: d.uuid, message: { content: m[1].replace(/`/g, '').trim() }, parent_tool_use_id: null } : null;
+  }
+  if (d.type === 'user' || d.type === 'assistant') return { type: d.type, uuid: d.uuid, message: d.message, parent_tool_use_id: null };
+  if (d.type === 'system' && d.subtype === 'compact_boundary') return { type: 'system', uuid: d.uuid, message: { content: 'Conversation compacted' }, parent_tool_use_id: null };
+  return null;
+}
+function readTranscriptSync(id) {
+  let c = tcache.get(id);
+  if (!c || !c.file) {
+    const file = transcriptFile(id);
+    if (!file) return [];
+    c = { file, offset: 0, rest: Buffer.alloc(0), items: [] };
+    tcache.set(id, c);
+    if (tcache.size > 40) tcache.delete(tcache.keys().next().value);
+  }
+  let st; try { st = fs.statSync(c.file); } catch { return c.items; }
+  if (st.size < c.offset) { c.offset = 0; c.rest = Buffer.alloc(0); c.items = []; }
+  if (st.size > c.offset) {
+    const buf = Buffer.alloc(st.size - c.offset);
+    const fd = fs.openSync(c.file, 'r');
+    try { fs.readSync(fd, buf, 0, buf.length, c.offset); } finally { fs.closeSync(fd); }
+    c.offset = st.size;
+    const all = c.rest.length ? Buffer.concat([c.rest, buf]) : buf;
+    const lastNL = all.lastIndexOf(10);
+    if (lastNL === -1) { c.rest = all; return c.items; }
+    c.rest = all.subarray(lastNL + 1);
+    const msgs = [];
+    for (const line of all.subarray(0, lastNL).toString('utf8').split('\n')) {
+      if (!line || (!line.includes('"type":"user"') && !line.includes('"type":"assistant"') && !line.includes('compact_boundary'))) continue;
+      try { const m = entryToMessage(JSON.parse(line)); if (m) msgs.push(m); } catch {}
+    }
+    if (msgs.length) c.items.push(...normalize(msgs));
+  }
+  return c.items;
+}
+async function readTranscript(id) { return readTranscriptSync(id); }
+
+// Watch a session's JSONL for changes while someone is viewing it.
+const watchers = new Map(); // id -> {count, timer, mtime, len}
+function transcriptFile(id) {
+  const proj = path.join(CLAUDE_DIR, 'projects');
+  try {
+    for (const d of fs.readdirSync(proj)) {
+      const f = path.join(proj, d, id + '.jsonl');
+      if (fs.existsSync(f)) return f;
+    }
+  } catch {}
+  return null;
+}
+function watchSession(id) {
+  let w = watchers.get(id);
+  if (w) { w.count++; return; }
+  w = { count: 1, size: -1, len: -1 };
+  watchers.set(id, w);
+  const tick = () => {
+    const c = tcache.get(id);
+    const file = c?.file || transcriptFile(id);
+    if (!file) return;
+    let st; try { st = fs.statSync(file); } catch { return; }
+    if (st.size === w.size) return;
+    w.size = st.size;
+    const items = readTranscriptSync(id);
+    if (w.len === -1) { w.len = items.length; emit('transcript', { id, from: items.length, items: [], total: items.length }, id); return; }
+    if (items.length !== w.len) {
+      const from = Math.min(w.len, items.length);
+      emit('transcript', { id, from, items: items.slice(from), total: items.length }, id);
+      w.len = items.length;
+    }
+  };
+  w.timer = setInterval(tick, 400);
+  tick();
+}
+function unwatchSession(id) {
+  const w = watchers.get(id);
+  if (!w) return;
+  if (--w.count <= 0) { clearInterval(w.timer); watchers.delete(id); }
+}
+
+// ---------- runners (sessions this server is driving) ----------
+const runners = new Map();
+const starting = new Map(); // chat id -> promise while a resume is being set up
+const seenClientIds = new Map();
+let approvalSeq = 0;
+const approvals = new Map(); // id -> { payload, answer(body) }
+
+// Every app's approvals (Claude tool use, Codex commands, OpenCode permissions, questions) share
+// one list, so the phone shows them the same way. `answer` gets the phone's reply.
+function addApproval(payload, answer) {
+  const id = String(++approvalSeq);
+  payload.id = id;
+  payload.provider = payload.provider || 'claude';
+  approvals.set(id, { payload, answer });
+  emit('approval', payload);
+  return id;
+}
+function finishApproval(id) {
+  const a = approvals.get(id);
+  if (!a) return false;
+  approvals.delete(id);
+  emit('approval_done', { id, sessionId: a.payload.sessionId });
+  return true;
+}
+function pendingApprovals(sessionId) {
+  let n = 0;
+  for (const a of approvals.values()) if (a.payload.sessionId === sessionId) n++;
+  return n;
+}
+
+const CLAUDE_INFO = {
+  id: 'claude', name: 'Claude', available: true,
+  models: [{ id: '', label: 'Default' }, { id: 'claude-opus-5-5', label: 'Opus 5.5' }, { id: 'claude-sonnet-5-5', label: 'Sonnet 5.5' }, { id: 'claude-haiku-5-5', label: 'Haiku 5.5' }, { id: 'claude-fable-5-2', label: 'Fable 5.2' }],
+  modes: [{ id: 'default', label: 'Ask before acting' }, { id: 'acceptEdits', label: 'Auto-accept edits' }, { id: 'plan', label: 'Plan only' }, { id: 'auto', label: 'Auto' }, { id: 'bypassPermissions', label: 'Bypass all (careful)' }],
+  defaultMode: 'default',
+};
+
+// ---------- other agents on this Mac ----------
+const providerCtx = {
+  emit, addApproval, finishApproval, pendingApprovals, childEnv,
+  invalidate: () => { indexCache.at = 0; scheduleSessionsEvent(); },
+};
+const PROVIDERS = {
+  codex: config.codex === false ? null : new CodexProvider(providerCtx),
+  opencode: config.opencode === false ? null : new OpenCodeProvider(providerCtx),
+};
+const PROVIDER_LIST = Object.values(PROVIDERS).filter(Boolean);
+/** 'codex:<id>' -> { p: provider, raw: '<id>' }; Claude chats have no prefix. */
+function route(id) {
+  const i = id.indexOf(':');
+  if (i < 0) return null;
+  const p = PROVIDERS[id.slice(0, i)];
+  return p ? { p, raw: id.slice(i + 1) } : undefined;
+}
+let sessionsEventT = null;
+function scheduleSessionsEvent() {
+  if (sessionsEventT) return;
+  sessionsEventT = setTimeout(() => { sessionsEventT = null; emit('sessions', {}); }, 300);
+}
+setInterval(pruneUploads, 6 * 3600e3);
+
+class Runner {
+  constructor({ id, cwd, model, permissionMode, effort, resume, fork }) {
+    this.id = id;
+    this.cwd = cwd;
+    this.state = 'starting';
+    this.queue = [];
+    this.wake = null;
+    this.closed = false;
+    this.pending = new Set();
+    this.dones = new Map(); // approval id -> resolver
+    this.partial = '';
+    this.lastActive = Date.now();
+    this.permissionMode = permissionMode || 'default';
+    const opts = {
+      cwd,
+      model: model || undefined,
+      effort: effort || undefined,
+      permissionMode: this.permissionMode,
+      allowDangerouslySkipPermissions: true,
+      includePartialMessages: true,
+      systemPrompt: { type: 'preset', preset: 'claude_code' },
+      settingSources: ['user', 'project', 'local'],
+      pathToClaudeCodeExecutable: cliBin(),
+      env: childEnv(),
+      canUseTool: (tool, input, o) => this.askPermission(tool, input, o),
+      stderr: (d) => { this.stderrTail = (this.stderrTail || '') .slice(-4000) + d; },
+    };
+    if (resume) { opts.resume = resume; if (fork) { opts.forkSession = true; opts.sessionId = id; } }
+    else opts.sessionId = id;
+    this.q = query({ prompt: this.input(), options: opts });
+    this.loop();
+    this.idleTimer = setInterval(() => {
+      if (this.state === 'idle' && !this.pending.size && Date.now() - this.lastActive > IDLE_CLOSE_MS) this.close();
+    }, 30000);
+  }
+  async *input() {
+    while (!this.closed) {
+      if (this.queue.length) { yield this.queue.shift(); continue; }
+      await new Promise(r => { this.wake = r; });
+      this.wake = null;
+    }
+  }
+  send(text, images = []) {
+    const content = [];
+    for (const img of images) content.push({ type: 'image', source: { type: 'base64', media_type: img.type, data: img.data } });
+    if (text) content.push({ type: 'text', text });
+    this.queue.push({ type: 'user', message: { role: 'user', content }, parent_tool_use_id: null, session_id: this.id });
+    this.lastActive = Date.now();
+    this.setState('running');
+    this.wake?.();
+  }
+  setState(s) {
+    if (this.state === s) return;
+    if (this.state === 'running' && s === 'idle') noteMacBehind(this.id);
+    this.state = s;
+    emit('state', { id: this.id, state: s, permissionMode: this.permissionMode }, this.id);
+    indexCache.at = 0;
+    emit('sessions', {});
+  }
+  async loop() {
+    try {
+      for await (const m of this.q) {
+        this.lastActive = Date.now();
+        if (m.type === 'stream_event') {
+          const ev = m.event;
+          if (m.parent_tool_use_id) continue;
+          if (ev?.type === 'content_block_delta' && ev.delta?.type === 'text_delta') {
+            this.partial += ev.delta.text;
+            if (!this.partialTimer) this.partialTimer = setTimeout(() => {
+              this.partialTimer = null;
+              emit('partial', { id: this.id, text: this.partial }, this.id);
+            }, 120);
+          } else if (ev?.type === 'message_start') {
+            this.partial = '';
+          }
+        } else if (m.type === 'assistant') {
+          this.partial = '';
+          emit('partial', { id: this.id, text: '' }, this.id);
+          this.setState('running');
+        } else if (m.type === 'result') {
+          this.partial = '';
+          this.lastResult = { isError: m.is_error, text: m.is_error ? (m.result || m.subtype) : null, cost: m.total_cost_usd };
+          emit('result', { id: this.id, ...this.lastResult }, this.id);
+          if (!this.queue.length) this.setState('idle');
+        } else if (m.type === 'system' && m.subtype === 'init') {
+          this.model = m.model;
+          emit('state', { id: this.id, state: this.state, model: m.model, permissionMode: this.permissionMode }, this.id);
+        } else if (m.type === 'system' && m.subtype === 'session_state_changed') {
+          this.setState(m.state === 'requires_action' ? 'needs_you' : m.state);
+        }
+      }
+    } catch (e) {
+      const msg = String(e?.message || e);
+      emit('error', { id: this.id, message: msg + (this.stderrTail ? '\n' + this.stderrTail.slice(-800) : '') }, this.id);
+    }
+    this.close();
+  }
+  askPermission(tool, input, o) {
+    return new Promise((resolve) => {
+      const payload = {
+        sessionId: this.id, provider: 'claude', tool, input, title: o.title || null, blockedPath: o.blockedPath || null,
+        canAlways: !!(o.suggestions && o.suggestions.length), summary: clip(approvalSummary(tool, input), 4000),
+      };
+      let id = null;
+      const done = (result) => {
+        if (!finishApproval(id)) return;
+        this.pending.delete(id);
+        this.dones.delete(id);
+        if (!this.pending.size) this.setState('running');
+        resolve(result);
+      };
+      id = addApproval(payload, async (b) => {
+        if (b.decision === 'deny') return done({ behavior: 'deny', message: b.message || 'The user denied this from their phone.' });
+        const result = { behavior: 'allow', updatedInput: input };
+        if (b.answers) result.updatedInput = { ...input, answers: b.answers };
+        if (b.decision === 'always' && o.suggestions?.length) result.updatedPermissions = o.suggestions;
+        done(result);
+      });
+      this.pending.add(id);
+      this.dones.set(id, done);
+      o.signal?.addEventListener('abort', () => done({ behavior: 'deny', message: 'Cancelled' }));
+      this.setState('needs_you');
+    });
+  }
+  async interrupt() { try { await this.q.interrupt(); } catch {} }
+  async setMode(mode) { this.permissionMode = mode; try { await this.q.setPermissionMode(mode); } catch {} emit('state', { id: this.id, state: this.state, permissionMode: mode }, this.id); }
+  /// Switch this chat's model (picked in the phone's ⋯ menu); takes effect from the next reply.
+  async setModel(model) { if (!model || model === this.model) return; this.model = model; try { await this.q.setModel(model); } catch {} emit('state', { id: this.id, state: this.state, model, permissionMode: this.permissionMode }, this.id); }
+  close() {
+    if (this.closed) return;
+    this.closed = true;
+    clearInterval(this.idleTimer);
+    for (const id of [...this.pending]) this.dones.get(id)?.({ behavior: 'deny', message: 'Session closed' });
+    try { this.q.close?.(); } catch {}
+    this.wake?.();
+    if (runners.get(this.id) === this) runners.delete(this.id);
+    this.state = 'closed';
+    emit('state', { id: this.id, state: 'closed' }, this.id);
+    indexCache.at = 0;
+    emit('sessions', {});
+  }
+}
+
+function yieldToMac() {
+  if (!runners.size) return;
+  const live = liveProcesses();
+  for (const r of [...runners.values()]) {
+    if (live.has(r.id) && r.state === 'idle' && !r.pending.size) {
+      console.log(`chat ${r.id} was picked up on the Mac; releasing Claude Remote's copy`);
+      r.close();
+    }
+  }
+}
+setInterval(yieldToMac, 3000);
+
+async function waitForExit(pid, ms) {
+  const end = Date.now() + ms;
+  while (Date.now() < end) { if (!pidAlive(pid)) return true; await new Promise(r => setTimeout(r, 200)); }
+  return !pidAlive(pid);
+}
+
+// ---------- show phone turns in the Claude app ----------
+// The Claude app only reads a chat's history when it starts, so after turns sent from the phone its window
+// is behind until the app restarts (confirmed 12-10). Syncing = quit + reopen the app while none of its chats
+// are working, and carry names changed in Omni over while it's closed (it would overwrite them otherwise).
+const macSync = { running: false, at: 0, behindAt: 0, error: null };
+if (remoteState.autoMacSync === undefined) remoteState.autoMacSync = true;
+// Names changed in Omni before renames reached the Mac: send them over at the next sync.
+setTimeout(() => {
+  const recs = desktopRecords();
+  for (const [id, v] of Object.entries(remoteState.sessions || {})) {
+    if (v.title && !v.renamedAt && recs.has(id) && recs.get(id).title !== v.title) v.renamedAt = Date.now();
+  }
+}, 0);
+
+function claudeAppPid() {
+  try { return Number(execFileSync('/usr/bin/pgrep', ['-x', 'Claude'], { encoding: 'utf8', timeout: 3000 }).trim().split('\n')[0]) || null; } catch { return null; }
+}
+function macIdleSeconds() {
+  try {
+    const m = execFileSync('/usr/sbin/ioreg', ['-c', 'IOHIDSystem', '-d', '4'], { encoding: 'utf8', timeout: 3000 }).match(/"HIDIdleTime" = (\d+)/);
+    return m ? Number(m[1]) / 1e9 : 0;
+  } catch { return 0; }
+}
+function desktopBusy() {
+  return [...liveProcesses().values()].filter(p => p.entrypoint === 'claude-desktop' && p.status !== 'idle');
+}
+function noteMacBehind(id) {
+  if (desktopRecords().has(id)) { macSync.behindAt = Date.now(); macSync.behind = true; }
+}
+
+/// Write names changed in Omni into the Claude app's chat records (only while the app is closed).
+function applyTitlesToDesktop() {
+  let n = 0;
+  const want = Object.entries(remoteState.sessions || {}).filter(([, v]) => v.renamedAt && v.title && !(v.macTitleAt >= v.renamedAt));
+  if (!want.length) return 0;
+  const byId = new Map(want);
+  let accounts = [];
+  try { accounts = fs.readdirSync(DESKTOP_DIR); } catch { return 0; }
+  for (const a of accounts) {
+    let orgs = []; try { orgs = fs.readdirSync(path.join(DESKTOP_DIR, a)); } catch { continue; }
+    for (const o of orgs) {
+      const dir = path.join(DESKTOP_DIR, a, o);
+      let files = []; try { files = fs.readdirSync(dir).filter(f => f.startsWith('local_') && f.endsWith('.json')); } catch { continue; }
+      for (const f of files) {
+        const file = path.join(dir, f);
+        const r = loadJSON(file, null);
+        const v = r?.cliSessionId && byId.get(r.cliSessionId);
+        if (!v) continue;
+        if (r.title !== v.title) {
+          r.title = v.title; r.titleSource = 'user';
+          const tmp = file + '.omni-tmp';
+          fs.writeFileSync(tmp, JSON.stringify(r), { mode: 0o600 }); fs.renameSync(tmp, file);
+          n++;
+        }
+        v.macTitleAt = Date.now();
+      }
+    }
+  }
+  saveState();
+  return n;
+}
+
+async function syncClaudeApp({ background = false } = {}) {
+  if (macSync.running) return { ok: false, error: 'Already updating the Claude app.' };
+  const busy = desktopBusy();
+  if (busy.length) return { ok: false, error: `${busy.length === 1 ? 'A chat is' : `${busy.length} chats are`} working in the Claude app on the Mac. Try again when ${busy.length === 1 ? 'it finishes' : 'they finish'}.` };
+  macSync.running = true;
+  try {
+    const pid = claudeAppPid();
+    if (pid) {
+      // The app's own Quit (worked from this server 12-10); a plain quit signal if that doesn't answer.
+      try { execFileSync('/usr/bin/osascript', ['-e', 'quit app "Claude"'], { timeout: 10000 }); } catch {}
+      if (!await waitForExit(pid, 15000)) { try { process.kill(pid, 'SIGTERM'); } catch {} }
+      if (!await waitForExit(pid, 15000)) return { ok: false, error: "The Claude app didn't close." };
+    }
+    const renamed = applyTitlesToDesktop();
+    if (pid || !background) spawn('/usr/bin/open', background ? ['-g', '-a', 'Claude'] : ['-a', 'Claude'], { stdio: 'ignore', detached: true }).unref();
+    macSync.at = Date.now(); macSync.behind = false; macSync.error = null;
+    console.log(`Claude app synced (${background ? 'automatic' : 'from the phone'}${renamed ? `, ${renamed} renamed` : ''})`);
+    return { ok: true, renamed };
+  } catch (e) {
+    macSync.error = e.message;
+    return { ok: false, error: e.message };
+  } finally { macSync.running = false; }
+}
+
+/// Automatic sync: a minute after the last phone turn on a chat the Claude app has, once nobody has
+/// touched the Mac for 2 minutes (so it never closes the app under someone using it) and nothing is running.
+setInterval(() => {
+  if (!remoteState.autoMacSync || !macSync.behind || macSync.running) return;
+  if (Date.now() - macSync.behindAt < 60_000) return;
+  if ([...runners.values()].some(r => r.state === 'running' || r.pending.size)) return;
+  if (macIdleSeconds() < 120 || desktopBusy().length) return;
+  syncClaudeApp({ background: true }).catch(() => {});
+}, 15_000);
+
+function macSyncStatus() {
+  return { auto: !!remoteState.autoMacSync, behind: !!macSync.behind, lastAt: macSync.at || null, running: macSync.running, error: macSync.error };
+}
+
+// ---------- auth (Claude Code login for this Mac) ----------
+let loginProc = null;
+let loginState = { running: false, url: null, output: '' };
+function authStatus() {
+  try {
+    const out = execFileSync(cliBin(), ['auth', 'status'], { env: childEnv(), timeout: 15000 }).toString();
+    const j = JSON.parse(out);
+    return { loggedIn: !!j.loggedIn, method: j.authMethod, expiresAt: j.loginExpiresAt };
+  } catch (e) {
+    try { const j = JSON.parse(e.stdout?.toString() || ''); return { loggedIn: !!j.loggedIn, method: j.authMethod }; } catch {}
+    return { loggedIn: false, error: String(e.message || e).slice(0, 300) };
+  }
+}
+function startLogin() {
+  if (loginProc) return loginState;
+  const urlFile = path.join(DATA_DIR, 'login-url.txt');
+  try { fs.unlinkSync(urlFile); } catch {}
+  const browserScript = path.join(DATA_DIR, 'capture-browser.sh');
+  fs.writeFileSync(browserScript, `#!/bin/sh\nprintf '%s' "$1" > '${urlFile}'\n`, { mode: 0o700 });
+  loginState = { running: true, url: null, output: '' };
+  loginProc = spawn(cliBin(), ['auth', 'login', '--claudeai'], { env: { ...childEnv(), BROWSER: browserScript }, stdio: ['pipe', 'pipe', 'pipe'] });
+  const onData = (d) => {
+    loginState.output = (loginState.output + d.toString()).slice(-6000);
+    // Prefer the printed manual-code link: it works from a phone (the browser link redirects to localhost on this Mac).
+    const m = loginState.output.match(/visit:\s*(https:\/\/\S+)/) || loginState.output.match(/(https:\/\/\S+)/);
+    if (m) loginState.url = m[1];
+  };
+  loginProc.stdout.on('data', onData);
+  loginProc.stderr.on('data', onData);
+  const poll = setInterval(() => { try { const u = fs.readFileSync(urlFile, 'utf8').trim(); if (u && !loginState.url) loginState.url = u; } catch {} }, 500);
+  loginProc.on('exit', (code) => { clearInterval(poll); loginState.running = false; loginState.exitCode = code; loginProc = null; });
+  return loginState;
+}
+
+// ---------- HTTP ----------
+function send(res, code, body, type = 'application/json') {
+  res.writeHead(code, { 'content-type': type, 'cache-control': 'no-store' });
+  res.end(type === 'application/json' ? JSON.stringify(body) : body);
+}
+async function body(req, limit = 40 * 1024 * 1024) {
+  const chunks = []; let n = 0;
+  for await (const c of req) { n += c.length; if (n > limit) throw new Error('too large'); chunks.push(c); }
+  const s = Buffer.concat(chunks).toString();
+  return s ? JSON.parse(s) : {};
+}
+function tokenOk(t) {
+  if (!t) return false;
+  const a = Buffer.from(String(t)); const b = Buffer.from(config.token);
+  if (a.length === b.length && crypto.timingSafeEqual(a, b)) return true;
+  return !!accounts.check(String(t));   // a phone signed in with the password or a pairing code
+}
+const isLocal = (req) => ['127.0.0.1', '::1', '::ffff:127.0.0.1'].includes(req.socket.remoteAddress || '');
+let computerName = null;
+function macName() {
+  if (config.displayName) return config.displayName;
+  if (computerName === null) { try { computerName = execFileSync('/usr/sbin/scutil', ['--get', 'ComputerName'], { timeout: 3000 }).toString().trim(); } catch { computerName = ''; } }
+  return computerName || os.hostname().replace(/\.(local|lan)$/, '');
+}
+function cookieToken(req) {
+  const m = String(req.headers.cookie || '').match(/(?:^|;\s*)cr_token=([\w-]+)/);
+  return m ? m[1] : '';
+}
+// Header/query key wins when given; otherwise the login cookie. The cookie matters on iPhone:
+// a Home Screen app has its own storage, but iOS copies Safari's cookies into it when it's added.
+function authed(req, url) {
+  const t = req.headers['x-token'] || url.searchParams.get('token') || '';
+  return t ? tokenOk(t) : tokenOk(cookieToken(req));
+}
+const AUTH_COOKIE = () => `cr_token=${config.token}; Path=/; Max-Age=31536000; HttpOnly; SameSite=Lax`;
+const STATIC = { '/': 'index.html', '/index.html': 'index.html', '/app.js': 'app.js', '/style.css': 'style.css', '/manifest.json': 'manifest.json', '/icon.svg': 'icon.svg', '/icon-192.png': 'icon-192.png', '/icon-512.png': 'icon-512.png', '/sw.js': 'sw.js' };
+const TYPES = { html: 'text/html; charset=utf-8', js: 'text/javascript', css: 'text/css', json: 'application/json', svg: 'image/svg+xml', png: 'image/png' };
+
+async function handle(req, res) {
+  const url = new URL(req.url, 'http://x');
+  const p = url.pathname;
+  if (p === '/manifest.json' && req.method === 'GET') {
+    // When the page is already signed in, launch the Home Screen app with the key, so it starts paired.
+    const man = JSON.parse(await fsp.readFile(path.join(HERE, 'public', 'manifest.json'), 'utf8'));
+    if (tokenOk(cookieToken(req))) man.start_url = `/#token=${config.token}`;
+    res.writeHead(200, { 'content-type': 'application/manifest+json', 'cache-control': 'no-store' });
+    return res.end(JSON.stringify(man));
+  }
+  if (STATIC[p] && req.method === 'GET') {
+    const f = path.join(HERE, 'public', STATIC[p]);
+    try { const buf = await fsp.readFile(f); res.writeHead(200, { 'content-type': TYPES[f.split('.').pop()], 'cache-control': 'no-cache' }); return res.end(buf); }
+    catch { return send(res, 404, { error: 'not found' }); }
+  }
+  if (p === '/pair' && req.method === 'GET') {
+    // Only shown on the Mac itself.
+    const ra = req.socket.remoteAddress || '';
+    if (!(ra === '127.0.0.1' || ra === '::1' || ra === '::ffff:127.0.0.1')) return send(res, 403, 'Open this page on the Mac itself.', 'text/plain');
+    const links = pairLinks();
+    const base = links[0].url.split('/#')[0];
+    links.unshift({ label: 'iPhone app (scan with Camera)', url: `clauderemote://pair?u=${encodeURIComponent(base)}&k=${config.token}` });
+    const qrs = await Promise.all(links.map(l => QRCode.toString(l.url, { type: 'svg', margin: 1 })));
+    return send(res, 200, `<!DOCTYPE html><meta name="viewport" content="width=device-width"><title>Pair a device</title>
+<style>body{font:15px -apple-system,system-ui;background:#1a1915;color:#ecebe6;display:grid;place-items:center;min-height:100vh;margin:0}
+.c{display:flex;gap:40px;flex-wrap:wrap;justify-content:center;text-align:center}.q{background:#fff;padding:12px;border-radius:14px;width:260px}
+code{word-break:break-all;font-size:12px;color:#a29f94;display:block;max-width:300px;margin-top:8px}h1{color:#d97757}</style>
+<div><h1 style="text-align:center">Pair your phone or laptop</h1><p style="text-align:center;color:#a29f94">Scan with the device's camera (it must be on your Tailscale network), then Add to Home Screen.</p>
+<div class="c">${links.map((l, i) => `<div><div class="q">${qrs[i]}</div><b>${l.label}</b><code>${l.url.replace(/token=.*/, 'token=…')}</code></div>`).join('')}</div></div>`, 'text/html; charset=utf-8');
+  }
+  if (p.startsWith('/ota/') && req.method === 'GET') {
+    // iPhone app install files. No key: iOS's installer can't send one. Reachable on the tailnet only.
+    const name = p.slice(5) || 'index.html';
+    if (!/^[\w.-]+$/.test(name)) return send(res, 404, { error: 'not found' });
+    try {
+      const buf = await fsp.readFile(path.join(DATA_DIR, 'ota', name));
+      const ct = { html: 'text/html; charset=utf-8', plist: 'text/xml', png: 'image/png' }[name.split('.').pop()] || 'application/octet-stream';
+      console.log(`ota ${name} ${req.headers['user-agent'] || ''}`);
+      res.writeHead(200, { 'content-type': ct, 'content-length': buf.length, 'cache-control': 'no-store' });
+      return res.end(buf);
+    } catch { return send(res, 404, { error: 'not found' }); }
+  }
+  if ((p === '/apps' || p.startsWith('/apps/')) && req.method === 'GET') {
+    // The app hub's install pages, manifests, icons and builds. No key, like /ota/: tailnet only.
+    if (await hub.serve(req, res, p) !== false) return;
+  }
+  if (!p.startsWith('/api/')) return send(res, 404, { error: 'not found' });
+
+  // ----- signing in (no key yet) -----
+  if (p === '/api/hello' && req.method === 'GET') {
+    return send(res, 200, { app: 'omni', name: macName(), version: '2.0', login: accounts.hasPassword, edition: EDITION });
+  }
+  if ((p === '/api/login' || p === '/api/pair') && req.method === 'POST') {
+    const addr = req.socket.remoteAddress || '';
+    if (accounts.limited(addr)) return send(res, 429, { error: 'Too many tries. Wait a few minutes and try again.' });
+    const b = await body(req, 64 * 1024);
+    const ok = p === '/api/login' ? accounts.checkPassword(String(b.password || '')) : accounts.useCode(b.code);
+    if (!ok) {
+      accounts.failed(addr);
+      return send(res, 401, { error: p === '/api/login' ? (accounts.hasPassword ? "That password isn't right." : 'Set a password in Omni Connect on the Mac first.') : 'That code is wrong or has expired. Show a new one on the Mac.' });
+    }
+    const { token } = accounts.issue(b.device, p === '/api/login' ? 'password' : 'code');
+    console.log(`signed in: ${String(b.device || 'a phone').slice(0, 60)} (${p === '/api/login' ? 'password' : 'code'})`);
+    return send(res, 200, { token, name: macName() });
+  }
+
+  // ----- Omni Connect (the Mac app) talks to its server here: this Mac only, with the main key -----
+  if (p.startsWith('/api/admin/')) {
+    const t = req.headers['x-token'] || '';
+    const a = Buffer.from(String(t)), m = Buffer.from(config.token);
+    if (!isLocal(req) || a.length !== m.length || !crypto.timingSafeEqual(a, m)) return send(res, 403, { error: 'Mac only' });
+    if (p === '/api/admin/status' && req.method === 'GET') {
+      const ip = tailscaleIP(), dns = tailscaleDNS();
+      let claude = null;
+      try { const bin = cliBin(); claude = bin.startsWith('/') ? { path: bin, found: true, ...authStatus() } : { path: null, found: false, loggedIn: false }; } catch {}
+      // What the window shows under "AI tools": exactly what the server will run.
+      const tools = [
+        { id: 'claude', name: 'Claude Code', found: !!claude?.found, path: claude?.path || null, ready: !!claude?.loggedIn,
+          note: !claude?.found ? 'Not installed. Get it at claude.com/claude-code, then run claude in Terminal and type /login.'
+            : claude.loggedIn ? `Signed in${claude.method ? ' (' + claude.method + ')' : ''}` : 'Installed but not signed in. In Terminal, run claude and type /login.' },
+        ...PROVIDER_LIST.map((x) => {
+          const bin = x.bin || x.cli || null;
+          return { id: x.id, name: x.id === 'codex' ? 'Codex' : x.id === 'opencode' ? 'OpenCode' : x.id, found: !!bin, path: bin, ready: !!bin,
+            note: bin ? 'Ready' : x.id === 'codex' ? 'Not installed. Run: npm i -g @openai/codex, then codex login.' : 'Not installed. Get it at opencode.ai.' };
+        }),
+      ];
+      return send(res, 200, {
+        name: macName(), edition: EDITION, port: config.port, tailscale: { ip, dns }, hasPassword: accounts.hasPassword, password: accounts.shownPassword,
+        address: dns ? `${dns.split('.')[0]}` : ip, url: ip ? `http://${ip}:${config.port}` : null, dnsUrl: dns ? `http://${dns}:${config.port}` : null,
+        devices: accounts.list(), push: push.status(), claude, tools,
+        providers: ['claude', ...PROVIDER_LIST.map((x) => x.id)], localModels: (await assistants.summary().catch(() => [])).filter?.(a => a.kind === 'chat') ?? [],
+      });
+    }
+    if (p === '/api/admin/password' && req.method === 'POST') { const r = accounts.setPassword((await body(req)).password); return send(res, r.ok ? 200 : 400, r); }
+    if (p === '/api/admin/name' && req.method === 'POST') { config.displayName = String((await body(req)).name || '').slice(0, 60) || undefined; saveJSON(CONFIG_FILE, config); return send(res, 200, { name: macName() }); }
+    if (p === '/api/admin/pair-code' && req.method === 'POST') {
+      const { code, expiresAt } = accounts.newCode();
+      const ip = tailscaleIP(), dns = tailscaleDNS();
+      const u = dns ? `http://${dns}:${config.port}` : ip ? `http://${ip}:${config.port}` : `http://127.0.0.1:${config.port}`;
+      const link = `clauderemote://pair?u=${encodeURIComponent(u)}&c=${code}`;
+      return send(res, 200, { code, expiresAt, url: u, link, qr: await QRCode.toString(link, { type: 'svg', margin: 1 }) });
+    }
+    const dm = p.match(/^\/api\/admin\/devices\/([a-f0-9]+)\/revoke$/);
+    if (dm && req.method === 'POST') return send(res, 200, { ok: accounts.revoke(dm[1]), devices: accounts.list() });
+    if (p === '/api/admin/push-key' && req.method === 'POST') {
+      const b = await body(req);
+      const r = await push.adopt(b.pem, b.keyId, b.teamId);
+      return send(res, r.ok ? 200 : 400, { ...r, push: push.status() });
+    }
+    return send(res, 404, { error: 'not found' });
+  }
+
+  if (!authed(req, url)) return send(res, 401, { error: 'bad token' });
+  if (cookieToken(req) !== config.token && p !== '/api/forget') res.setHeader('set-cookie', AUTH_COOKIE());
+
+  // SSE
+  if (p === '/api/events') {
+    const session = url.searchParams.get('session') || null;
+    res.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-store', connection: 'keep-alive', 'x-accel-buffering': 'no' });
+    res.write('retry: 2000\n\n');
+    const c = { res, session };
+    clients.add(c);
+    const rt = session ? route(session) : null;
+    if (session && rt) rt.p.watch(rt.raw);
+    else if (session && rt === null) watchSession(session);
+    for (const a of approvals.values()) res.write(`event: approval\ndata: ${JSON.stringify(a.payload)}\n\n`);
+    if (session && rt) {
+      for (const [ev, d] of rt.p.hello(rt.raw)) res.write(`event: ${ev}\ndata: ${JSON.stringify(d)}\n\n`);
+    } else if (session && runners.has(session)) {
+      const r = runners.get(session);
+      res.write(`event: state\ndata: ${JSON.stringify({ id: session, state: r.state, model: r.model, permissionMode: r.permissionMode })}\n\n`);
+      if (r.partial) res.write(`event: partial\ndata: ${JSON.stringify({ id: session, text: r.partial })}\n\n`);
+    }
+    req.on('close', () => { clients.delete(c); if (session && rt) rt.p.unwatch(rt.raw); else if (session && rt === null) unwatchSession(session); });
+    return;
+  }
+
+  // The Omni app says which build it is, so the app hub knows exactly what's installed.
+  const cb = req.headers['x-client-bundle'], cbuild = req.headers['x-client-build'];
+  if (cb && cbuild && /^[\w.-]+$/.test(cb)) hub.noteInstall(String(cb), String(cbuild), String(req.headers['x-client-version'] || ''), 'app');
+
+  if (p === '/api/apps' && req.method === 'GET') {
+    if (url.searchParams.has('phone')) await hub.recheckPhone();
+    return send(res, 200, await hub.list({ fresh: url.searchParams.has('fresh'), chats: await sessionIndex(), deletedChats: hiddenChats() }));
+  }
+  const dm = p.match(/^\/api\/apps\/([\w.-]+)\/archive$/);
+  if (dm && req.method === 'POST') {
+    // Moves an app to the Archived list (the build stays on the Mac); { restore: true } brings it back.
+    const b = await body(req);
+    hub.setHidden(dm[1], !b.restore);
+    return send(res, 200, { ok: true });
+  }
+  const im = p.match(/^\/api\/apps\/([\w.-]+)\/installed$/);
+  if (im && req.method === 'POST') {
+    // "I have this one": marked by hand from the phone.
+    const a = await hub.find(im[1]);
+    if (!a) return send(res, 404, { error: 'no such app' });
+    const b = await body(req);
+    if (b.installed === false) hub.forgetInstall(a.bundleId);
+    else hub.noteInstall(a.bundleId, a.build, a.version, 'marked');
+    return send(res, 200, { ok: true });
+  }
+
+  // Assistants: Codex Dots, Claude Duet, local models and anything else with a chat endpoint.
+  if (p === '/api/assistants' && req.method === 'GET') return send(res, 200, { assistants: await assistants.summary() });
+  if (p === '/api/assistants' && req.method === 'POST') {
+    try { return send(res, 200, { id: assistants.upsert(await body(req)) }); }
+    catch (e) { return send(res, 400, { error: 'bad_request', message: e.message }); }
+  }
+  if (p === '/api/assistants/order' && req.method === 'POST') { assistants.reorder((await body(req)).ids); return send(res, 200, { ok: true }); }
+  const am = p.match(/^\/api\/assistants\/([\w-]+)\/(history|chat|reset|delete|weblog)$/);
+  if (am) {
+    const [, aid, what] = am;
+    if (!assistants.get(aid)) return send(res, 404, { error: 'not_found', message: 'No such assistant' });
+    if (what === 'history') return send(res, 200, { messages: assistants.history(aid) });
+    if (what === 'weblog' && req.method === 'POST') {
+      // What a web assistant's page did on the phone (address, title, errors), for fixing blank pages.
+      const b = await body(req);
+      try { fs.appendFileSync(path.join(DATA_DIR, 'assistants', 'weblog.txt'), `${new Date().toISOString()} ${aid} ${String(b.line || '').slice(0, 500).replace(/\n/g, ' ')}\n`); } catch {}
+      return send(res, 200, { ok: true });
+    }
+    if (what === 'reset' && req.method === 'POST') { assistants.reset(aid); return send(res, 200, { ok: true }); }
+    if (what === 'delete' && req.method === 'POST') { assistants.remove(aid); return send(res, 200, { ok: true }); }
+    if (what === 'chat' && req.method === 'POST') {
+      const b = await body(req);
+      if (!String(b.text || '').trim()) return send(res, 400, { error: 'bad_request', message: 'Empty message' });
+      try { return await assistants.chat(aid, String(b.text), res); }
+      catch (e) { if (!res.headersSent) return send(res, 400, { error: 'bad_request', message: e.message }); res.end(); return; }
+    }
+  }
+
+  if (p === '/api/sessions' && req.method === 'GET') {
+    // Chats deleted from Omni stay on the Mac; ?deleted=1 lists them so they can be restored.
+    const all = await sessionIndex(url.searchParams.has('fresh'));
+    const want = url.searchParams.has('deleted');
+    return send(res, 200, { sessions: all.filter(s => !!hiddenChats()[s.id] === want) });
+  }
+  if (p === '/api/sessions/delete' && req.method === 'POST') {
+    const b = await body(req);
+    const id = String(b.id || '');
+    if (!id) return send(res, 400, { error: 'no id' });
+    if (b.restore) delete hiddenChats()[id]; else hiddenChats()[id] = Date.now();
+    saveState(); indexCache.at = 0; emit('sessions', {});
+    return send(res, 200, { ok: true });
+  }
+
+  // Phone notifications.
+  if (p === '/api/mac/claude-sync' && req.method === 'GET') return send(res, 200, macSyncStatus());
+  if (p === '/api/mac/claude-sync' && req.method === 'POST') {
+    const b = await body(req);
+    if (typeof b.auto === 'boolean') { remoteState.autoMacSync = b.auto; saveState(); return send(res, 200, macSyncStatus()); }
+    const r = await syncClaudeApp();
+    return send(res, r.ok ? 200 : 409, { ...macSyncStatus(), ...r });
+  }
+  if (p === '/api/usage' && req.method === 'GET') {
+    const u = await usage.get(url.searchParams.get('fresh') === '1');
+    // Claude's numbers come from Claude Code itself, so every edition can show them.
+    return send(res, 200, u);
+  }
+  if (p === '/api/push' && req.method === 'GET') { await push.findKey(); return send(res, 200, push.status()); }
+  if (p === '/api/push/register' && req.method === 'POST') {
+    const b = await body(req);
+    if (b.enabled === false) push.unregister(String(b.token || ''));
+    else if (!push.register(String(b.token || ''), b.env === 'production' ? 'production' : 'development', b.topic || req.headers['x-client-bundle'])) return send(res, 400, { error: 'bad token' });
+    return send(res, 200, push.status());
+  }
+  if (p === '/api/push/key' && req.method === 'POST') {
+    const b = await body(req);
+    const r = await push.adopt(b.pem, b.keyId, b.teamId);
+    if (!r.ok) return send(res, 400, { error: r.error });
+    return send(res, 200, push.status());
+  }
+  if (p === '/api/push/test' && req.method === 'POST') {
+    if (!push.ready) return send(res, 409, { error: 'No push key on the Mac yet' });
+    await push.notify({ title: 'Omni', subtitle: 'Test', body: 'Notifications are working.', chatId: '', kind: 'test' });
+    return send(res, 200, push.status());
+  }
+
+
+  if (p === '/api/providers' && req.method === 'GET') {
+    const others = await Promise.all(PROVIDER_LIST.map((pv) => withTimeout(pv.info().catch((e) => ({ id: pv.id, name: pv.name, available: false, error: e.message, models: [], modes: [] })), 8000,
+      { id: pv.id, name: pv.name, available: false, error: 'Not responding', models: [], modes: [] })));
+    return send(res, 200, { providers: [CLAUDE_INFO, ...others] });
+  }
+
+  if (p === '/api/folders' && req.method === 'GET') {
+    const list = await sessionIndex();
+    const counts = new Map();
+    for (const s of list) if (s.cwd) counts.set(s.cwd, (counts.get(s.cwd) || 0) + 1);
+    const folders = [...counts.entries()].sort((a, b) => b[1] - a[1]).map(([f]) => f).filter(f => fs.existsSync(f));
+    return send(res, 200, { folders, home: HOME });
+  }
+
+  if (p === '/api/browse' && req.method === 'GET') {
+    const dir = url.searchParams.get('dir') || HOME;
+    try {
+      const ents = await fsp.readdir(dir, { withFileTypes: true });
+      const dirs = ents.filter(e => e.isDirectory() && !e.name.startsWith('.')).map(e => e.name).sort((a, b) => a.localeCompare(b));
+      return send(res, 200, { dir, parent: path.dirname(dir), dirs });
+    } catch (e) { return send(res, 400, { error: String(e.message) }); }
+  }
+
+  if (p === '/api/auth' && req.method === 'GET') return send(res, 200, { ...authStatus(), login: loginState });
+  // Signing in to Claude from the phone relays the Claude sign-in, so only the owner's own copy offers it.
+  if ((p === '/api/auth/login' || p === '/api/auth/code') && !OWNER) return send(res, 403, { error: 'Sign in to Claude Code on the Mac itself: open Terminal, run claude, then type /login.' });
+  if (p === '/api/auth/login' && req.method === 'POST') { startLogin(); await new Promise(r => setTimeout(r, 2500)); return send(res, 200, loginState); }
+  if (p === '/api/auth/code' && req.method === 'POST') {
+    const { code } = await body(req);
+    if (!loginProc) return send(res, 400, { error: 'No sign-in in progress' });
+    loginProc.stdin.write(String(code).trim() + '\n');
+    await new Promise(r => setTimeout(r, 4000));
+    return send(res, 200, { ...authStatus(), login: loginState });
+  }
+
+  if (p === '/api/sessions/new' && req.method === 'POST') {
+    const b = await body(req);
+    const cwd = b.cwd || HOME;
+    if (!fs.existsSync(cwd)) return send(res, 400, { error: `Folder not found: ${cwd}` });
+    if (b.provider && b.provider !== 'claude') {
+      const pv = PROVIDERS[b.provider];
+      if (!pv) return send(res, 400, { error: `Unknown app: ${b.provider}` });
+      const r = await pv.create({ ...b, cwd });
+      indexCache.at = 0; emit('sessions', {});
+      return send(res, 200, r);
+    }
+    const id = crypto.randomUUID();
+    const title = (b.title || b.text || 'New chat').replace(/\s+/g, ' ').slice(0, 80);
+    remoteState.sessions[id] = { title, cwd, createdAt: Date.now(), model: b.model || null };
+    saveState();
+    const r = new Runner({ id, cwd, model: b.model, permissionMode: b.permissionMode, effort: b.effort });
+    runners.set(id, r);
+    r.send(b.text || '', b.images || []);
+    indexCache.at = 0; emit('sessions', {});
+    return send(res, 200, { id });
+  }
+
+  let m = p.match(/^\/api\/sessions\/((?:codex|opencode)(?::|%3A)[\w.%-]+)(?:\/(\w+))?$/i);
+  if (m) {
+    const id = decodeURIComponent(m[1]);
+    const action = m[2];
+    const rt = route(id);
+    if (!rt) return send(res, 404, { error: 'That app isn\'t connected' });
+    const { p: pv, raw } = rt;
+    if (!action && req.method === 'GET') return send(res, 200, await pv.read(raw, Number(url.searchParams.get('limit')) || 0));
+    if (action === 'send' && req.method === 'POST') {
+      const b = await body(req);
+      if (b.clientId && seenClientIds.has(b.clientId)) return send(res, 200, { id: seenClientIds.get(b.clientId), duplicate: true });
+      while (starting.has(id)) await starting.get(id);
+      if (b.clientId && seenClientIds.has(b.clientId)) return send(res, 200, { id: seenClientIds.get(b.clientId), duplicate: true });
+      let release; starting.set(id, new Promise((r) => { release = r; }));
+      try {
+        const r = await pv.send(raw, b);
+        if (b.clientId) { seenClientIds.set(b.clientId, r.id); if (seenClientIds.size > 500) seenClientIds.delete(seenClientIds.keys().next().value); }
+        indexCache.at = 0; emit('sessions', {});
+        return send(res, 200, r);
+      } finally { starting.delete(id); release(); }
+    }
+    if (action === 'interrupt' && req.method === 'POST') { await pv.interrupt(raw); return send(res, 200, { ok: true }); }
+    if (action === 'mode' && req.method === 'POST') { const b = await body(req); await pv.setMode(raw, b.permissionMode); return send(res, 200, { ok: true }); }
+    if (action === 'release' && req.method === 'POST') { await pv.release(raw); return send(res, 200, { ok: true }); }
+    if (action === 'rename' && req.method === 'POST') {
+      const b = await body(req);
+      await pv.rename(raw, String(b.title || '').slice(0, 120));
+      indexCache.at = 0; emit('sessions', {});
+      return send(res, 200, { ok: true });
+    }
+    return send(res, 404, { error: 'not found' });
+  }
+
+  m = p.match(/^\/api\/sessions\/([0-9a-f-]{36})(?:\/(\w+))?$/);
+  if (m) {
+    const [, id, action] = m;
+    const list = await sessionIndex();
+    const s = list.find(x => x.id === id);
+    if (!action && req.method === 'GET') {
+      const all = await readTranscript(id);
+      const limit = Number(url.searchParams.get('limit')) || 0;
+      const offset = limit && all.length > limit ? all.length - limit : 0;
+      const items = offset ? all.slice(offset) : all;
+      const r = runners.get(id);
+      return send(res, 200, { session: s || { id }, items, total: all.length, offset, runner: r ? { state: r.state, permissionMode: r.permissionMode, model: r.model, partial: r.partial } : null });
+    }
+    if (action === 'send' && req.method === 'POST') {
+      const b = await body(req);
+      // Drop exact repeats of one message (double taps, retries on a flaky connection).
+      if (b.clientId) {
+        if (seenClientIds.has(b.clientId)) return send(res, 200, { id: seenClientIds.get(b.clientId), duplicate: true });
+      }
+      const remember = (sid) => {
+        if (!b.clientId) return;
+        seenClientIds.set(b.clientId, sid);
+        if (seenClientIds.size > 500) seenClientIds.delete(seenClientIds.keys().next().value);
+      };
+      // A second tap while the first is still starting the chat waits for it instead of starting a twin.
+      while (starting.has(id)) await starting.get(id);
+      yieldToMac();
+      let r = runners.get(id);
+      if (!r || r.closed) {
+        let release; starting.set(id, new Promise(res => { release = res; }));
+        try {
+        const fresh = await sessionIndex(true);
+        const cur = fresh.find(x => x.id === id) || s;
+        if (!cur) return send(res, 404, { error: 'Unknown chat' });
+        const live = cur.live;
+        if (live && live.owner !== 'remote' && !b.fork) {
+          if (live.status === 'running') return send(res, 409, { error: 'busy', message: 'This chat is working on the Mac right now. Wait for it to finish, or send as a copy.' });
+          if (!b.takeover && config.autoTakeover === false) return send(res, 409, { error: 'open_elsewhere', owner: live.owner, message: `This chat is open in the ${live.owner === 'desktop' ? 'Claude desktop app' : 'terminal'} on the Mac.` });
+          try { process.kill(live.pid, 'SIGTERM'); } catch {}
+          if (!(await waitForExit(live.pid, 8000))) return send(res, 500, { error: 'Could not release the chat from the Mac app. Try again.' });
+        }
+        let newId = id;
+        if (b.fork) {
+          newId = crypto.randomUUID();
+          remoteState.sessions[newId] = { title: `${cur.title} (copy)`.slice(0, 120), cwd: cur.cwd, createdAt: Date.now(), forkedFrom: id };
+          saveState();
+        }
+        r = new Runner({ id: newId, cwd: cur.cwd || HOME, model: b.model || cur.model, effort: cur.effort, permissionMode: b.permissionMode || cur.permissionMode || 'default', resume: id, fork: !!b.fork });
+        runners.set(newId, r);
+        r.send(b.text || '', b.images || []);
+        remember(newId);
+        indexCache.at = 0; emit('sessions', {});
+        return send(res, 200, { id: newId, forked: !!b.fork });
+        } finally { starting.delete(id); release(); }
+      }
+      if (b.clientId && seenClientIds.has(b.clientId)) return send(res, 200, { id: seenClientIds.get(b.clientId), duplicate: true });
+      if (b.model) await r.setModel(b.model);
+      r.send(b.text || '', b.images || []);
+      remember(id);
+      return send(res, 200, { id });
+    }
+    if (action === 'interrupt' && req.method === 'POST') { await runners.get(id)?.interrupt(); return send(res, 200, { ok: true }); }
+    if (action === 'mode' && req.method === 'POST') { const b = await body(req); await runners.get(id)?.setMode(b.permissionMode); return send(res, 200, { ok: true }); }
+    if (action === 'release' && req.method === 'POST') { runners.get(id)?.close(); return send(res, 200, { ok: true }); }
+    if (action === 'rename' && req.method === 'POST') {
+      const b = await body(req);
+      remoteState.sessions[id] = { ...(remoteState.sessions[id] || { cwd: s?.cwd, createdAt: Date.now() }), title: String(b.title || '').slice(0, 120), renamedAt: Date.now() };
+      if (desktopRecords().has(id)) { macSync.behind = true; macSync.behindAt = Date.now(); }
+      saveState(); indexCache.at = 0; emit('sessions', {});
+      return send(res, 200, { ok: true });
+    }
+  }
+
+  m = p.match(/^\/api\/approvals\/(\d+)$/);
+  if (m && req.method === 'POST') {
+    const a = approvals.get(m[1]);
+    if (!a) return send(res, 404, { error: 'Already answered' });
+    const b = await body(req);
+    await a.answer(b);
+    return send(res, 200, { ok: true });
+  }
+
+  if (p === '/api/forget' && req.method === 'POST') { res.setHeader('set-cookie', 'cr_token=; Path=/; Max-Age=0; HttpOnly; SameSite=Lax'); return send(res, 200, { ok: true }); }
+  if (p === '/api/info' && req.method === 'GET') return send(res, 200, { host: macName(), version: '2.0', edition: EDITION, owner: OWNER, providers: ['claude', ...PROVIDER_LIST.map((x) => x.id)] });
+  return send(res, 404, { error: 'not found' });
+}
+
+const server = http.createServer((req, res) => {
+  handle(req, res).catch((e) => {
+    try {
+      if (e instanceof HttpError) send(res, e.status, e.body);
+      else { console.error('request failed', req.url, e); send(res, 500, { error: String(e?.message || e) }); }
+    } catch {}
+  });
+});
+server.requestTimeout = 0;
+server.headersTimeout = 30000;
+
+function tailscaleIP() {
+  // Tailscale hands out 100.64.0.0/10 addresses on a utun interface.
+  for (const [name, addrs] of Object.entries(os.networkInterfaces())) {
+    for (const a of addrs || []) {
+      if (a.family !== 'IPv4') continue;
+      const [x, y] = a.address.split('.').map(Number);
+      if (x === 100 && y >= 64 && y <= 127 && name.startsWith('utun')) return a.address;
+    }
+  }
+  for (const bin of ['/usr/local/bin/tailscale', '/opt/homebrew/bin/tailscale', '/Applications/Tailscale.app/Contents/MacOS/Tailscale']) {
+    try {
+      const out = execFileSync(bin, ['ip', '-4'], { timeout: 5000, stdio: ['ignore', 'pipe', 'ignore'] }).toString().trim();
+      if (/^100\.\d+\.\d+\.\d+$/.test(out.split('\n')[0])) return out.split('\n')[0];
+    } catch {}
+  }
+  return null;
+}
+function tailscaleDNS() {
+  for (const bin of ['/usr/local/bin/tailscale', '/opt/homebrew/bin/tailscale', '/Applications/Tailscale.app/Contents/MacOS/Tailscale']) {
+    try {
+      const j = JSON.parse(execFileSync(bin, ['status', '--json'], { timeout: 5000, stdio: ['ignore', 'pipe', 'ignore'] }).toString());
+      const n = j?.Self?.DNSName; if (n) return n.replace(/\.$/, '');
+    } catch {}
+  }
+  return tsDNSFallback;
+}
+
+// The Tailscale CLI inside the App Store app won't run from a background service ("GUI failed to start"),
+// so the name is also learned from Tailscale's own DNS (MagicDNS answers reverse lookups for tailnet IPs).
+let tsDNSFallback = null;
+async function learnTailscaleDNS() {
+  const ip = tailscaleIP(); if (!ip) return;
+  try {
+    const r = new dnsPromises.Resolver({ timeout: 2000, tries: 1 });
+    r.setServers(['100.100.100.100']);
+    const [n] = await r.reverse(ip);
+    if (n) tsDNSFallback = n.replace(/\.$/, '');
+  } catch {}
+}
+learnTailscaleDNS();
+setInterval(learnTailscaleDNS, 10 * 60_000).unref();
+
+// Listen on localhost + the Tailscale address only (never the open LAN).
+const BIND = process.env.CR_BIND || '';
+const hosts = BIND ? BIND.split(',') : ['127.0.0.1'];
+const ts = BIND ? null : tailscaleIP();
+if (ts) hosts.push(ts);
+for (const h of hosts) {
+  const srv = h === hosts[0] ? server : http.createServer(server.listeners('request')[0]);
+  srv.requestTimeout = 0;
+  srv.listen(config.port, h, () => console.log(`Claude Remote listening on http://${h}:${config.port}`));
+  srv.on('error', (e) => console.error(`listen ${h}:${config.port} failed:`, e.message));
+}
+if (!BIND && !ts) {
+  // Tailscale not up yet (e.g. at login). Keep trying, then attach.
+  const t = setInterval(() => {
+    const ip = tailscaleIP();
+    if (!ip) return;
+    clearInterval(t);
+    const srv = http.createServer(server.listeners('request')[0]);
+    srv.requestTimeout = 0;
+    srv.listen(config.port, ip, () => console.log(`Claude Remote listening on http://${ip}:${config.port}`));
+  }, 15000);
+}
+function pairLinks() {
+  const out = [];
+  if (config.httpsUrl) out.push({ label: 'Secure (HTTPS) — best', url: `${config.httpsUrl.replace(/\/$/, '')}/#token=${config.token}` });
+  const ip = tailscaleIP();
+  if (ip) out.push({ label: 'Tailscale', url: `http://${ip}:${config.port}/#token=${config.token}` });
+  if (!out.length) out.push({ label: 'This Mac only', url: `http://127.0.0.1:${config.port}/#token=${config.token}` });
+  return out;
+}
+console.log(`Pair a device: open http://127.0.0.1:${config.port}/pair on this Mac`);
+fs.writeFileSync(path.join(DATA_DIR, 'pair-link.txt'), pairLinks().map(l => l.url).join('\n') + '\n', { mode: 0o600 });
+
+let shuttingDown = false;
+async function shutdown() {
+  // Let running turns finish first (up to 10 min), so a restart never cuts Claude off mid-reply.
+  if (shuttingDown) return; shuttingDown = true;
+  try { loginProc?.kill(); } catch {}
+  const end = Date.now() + 10 * 60 * 1000;
+  const busy = () => [...runners.values()].some(r => r.state === 'running' || r.state === 'starting' || r.pending.size) || PROVIDERS.codex?.busyCount() > 0;
+  while (Date.now() < end && busy()) await new Promise(r => setTimeout(r, 1000));
+  for (const r of runners.values()) r.close();
+  PROVIDERS.codex?.closeAll();
+  setTimeout(() => process.exit(0), 300);
+}
+process.on('SIGTERM', shutdown);
+process.on('SIGINT', shutdown);
+
+// Notify the phone when a chat finishes or needs you; look for a downloaded push key now and then.
+new ChatWatcher({ push, list: async () => (await sessionIndex()).filter(s => !hiddenChats()[s.id]) }).start();
+setInterval(() => { push.findKey().catch(() => {}); }, 60_000);
+push.findKey().catch(() => {});

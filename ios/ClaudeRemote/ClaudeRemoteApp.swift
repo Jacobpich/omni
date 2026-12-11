@@ -1,0 +1,154 @@
+import SwiftUI
+import WidgetKit
+
+@main
+struct ClaudeRemoteApp: App {
+    @UIApplicationDelegateAdaptor(AppDelegate.self) private var delegate
+    @State private var app = AppModel()
+    @Environment(\.scenePhase) private var phase
+
+    var body: some Scene {
+        WindowGroup {
+            RootView()
+                .environment(app)
+                .tint(Color.accentColor)
+                #if targetEnvironment(macCatalyst)
+                .onAppear { for t in [0.3, 1.5] { DispatchQueue.main.asyncAfter(deadline: .now() + t) { MacWindow.setup() } } }
+                #endif
+                .onOpenURL { url in
+                    // From the widget: clauderemote://open?id=<chat> opens a chat, clauderemote://list the list.
+                    if url.scheme == "clauderemote", url.host == "open",
+                       let id = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems?.first(where: { $0.name == "id" })?.value {
+                        if app.path != [id] { app.path = [id] }
+                    } else if url.scheme == "clauderemote", url.host == "assistant",
+                              let id = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems?.first(where: { $0.name == "id" })?.value {
+                        app.mainTab = "assistants"
+                        app.path = ["assistant:" + id]
+                    } else if url.scheme == "clauderemote", url.host == "list" {
+                        app.path = []
+                    } else if app.pair(with: url.absoluteString) {
+                        app.path = []
+                    }
+                }
+        }
+        .onChange(of: phase) { _, p in
+            switch p {
+            case .active: if app.isPaired { app.restart() }
+            case .background: app.stop(); WidgetCenter.shared.reloadAllTimelines()
+            default: break
+            }
+        }
+    }
+}
+
+struct RootView: View {
+    @Environment(AppModel.self) private var app
+
+    @ViewBuilder private func destination(_ id: String) -> some View {
+        if id.hasPrefix("assistant:") {
+            let aid = String(id.dropFirst("assistant:".count))
+            if let a = app.assistant(aid), a.opensInside { WebAssistantView(a: a).id(id) }
+            else { AssistantChatView(id: aid).id(id) }
+        } else {
+            ChatView(id: id).id(id)
+        }
+    }
+
+    var body: some View {
+        @Bindable var app = app
+        if ProcessInfo.processInfo.arguments.contains("-widgetPreview") {
+            WidgetPreviewScreen()
+        } else if app.isPaired {
+            #if targetEnvironment(macCatalyst)
+            // Mac: the list on the left, the open chat or assistant on the right.
+            NavigationSplitView {
+                NavigationStack { SessionListView() }
+                    .navigationSplitViewColumnWidth(min: 380, ideal: 420, max: 600)
+            } detail: {
+                NavigationStack(path: $app.path) {
+                    ContentUnavailableView("Pick a chat", systemImage: "bubble.left.and.bubble.right",
+                                           description: Text("Or start a new one with ⌘N."))
+                        .navigationDestination(for: String.self) { id in destination(id) }
+                }
+            }
+            #else
+            NavigationStack(path: $app.path) {
+                SessionListView()
+                    .navigationDestination(for: String.self) { id in destination(id) }
+            }
+            #endif
+        } else {
+            PairView()
+        }
+    }
+}
+
+
+/// Testing: `-widgetPreview` shows the home-screen widget's face at its real sizes, with live data.
+private struct WidgetPreviewScreen: View {
+    @Environment(AppModel.self) private var app
+    @State private var snap: WidgetSnapshot?
+    @State private var shared = "checking shared keychain…"
+
+    var body: some View {
+        ScrollView {
+            VStack(spacing: 24) {
+                Text(shared).font(.footnote.monospaced()).foregroundStyle(.white)
+                // Large and medium, at the iPhone Pro Max and regular sizes.
+                let large = [CGSize(width: 364, height: 382), CGSize(width: 338, height: 354)]
+                let medium = [CGSize(width: 364, height: 170), CGSize(width: 338, height: 158)]
+                let small = [CGSize(width: 170, height: 170), CGSize(width: 158, height: 158)]
+                let args = ProcessInfo.processInfo.arguments
+                if args.contains("-lock"), let snap {
+                    HStack(spacing: 16) {
+                        LockScreenView(snap: snap, forced: .accessoryCircular).frame(width: 72, height: 72)
+                        LockScreenView(snap: snap, forced: .accessoryRectangular).frame(width: 170, height: 72)
+                    }
+                    .foregroundStyle(.white)
+                    .padding(20)
+                    .background(Color.black, in: RoundedRectangle(cornerRadius: 22))
+                }
+                let sizes = args.contains("-small") ? small + medium : args.contains("-medium") ? medium + large : large + medium + small
+                ForEach(sizes.indices, id: \.self) { i in
+                    let size = sizes[i]
+                    let isSmall = size.width < 200
+                    let compact = size.height < 200 && !isSmall
+                    Group {
+                        if let snap { ChatsWidgetView(snap: snap, compact: compact, small: isSmall).padding(.horizontal, isSmall ? 14 : 16).padding(.vertical, compact || isSmall ? 12 : 15) }
+                        else { ProgressView() }
+                    }
+                    .frame(width: size.width, height: size.height)
+                    .background(Color(.systemBackground), in: RoundedRectangle(cornerRadius: 22, style: .continuous))
+                }
+            }
+            .padding(.vertical, 20)
+            .frame(maxWidth: .infinity)
+        }
+        .background(Color(white: 0.25))
+        .task {
+            snap = await WidgetLoader.load(base: app.baseURL, token: app.token)
+            // What the widget itself would see: credentials from the shared Keychain group.
+            let viaShared = await WidgetLoader.load()
+            shared = "shared keychain: " + (SharedKeychain.get("token") == nil ? "MISSING" : "ok") + ", widget load: \(viaShared.error ?? "ok (\(viaShared.chats.count) chats)")"
+        }
+    }
+}
+
+#if targetEnvironment(macCatalyst)
+/// The Mac window: a sensible first size (a list beside a chat), and not smaller than that layout needs.
+enum MacWindow {
+    static func setup() {
+        for case let scene as UIWindowScene in UIApplication.shared.connectedScenes {
+            scene.sizeRestrictions?.minimumSize = CGSize(width: 720, height: 520)
+            // First launch, or a window that came back filling the whole screen: give it a normal size.
+            let screen = scene.screen.bounds
+            let now = scene.coordinateSpace.bounds.size
+            guard !UserDefaults.standard.bool(forKey: "macWindowSized3") || now.width >= screen.width - 40 else { continue }
+            UserDefaults.standard.set(true, forKey: "macWindowSized3")
+            let size = CGSize(width: min(1440, screen.width - 80), height: min(920, screen.height - 100))
+            scene.requestGeometryUpdate(.Mac(systemFrame: CGRect(x: (screen.width - size.width) / 2, y: (screen.height - size.height) / 2,
+                                                                 width: size.width, height: size.height)))
+        }
+    }
+}
+#endif

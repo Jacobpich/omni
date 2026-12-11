@@ -1,0 +1,386 @@
+import SwiftUI
+
+/// Every assistant in one place: Codex Dots and Claude Duet open in their own apps; chat assistants (the Mac's
+/// local model, a friend's local-AI harness…) open right here and talk through the Mac.
+struct AssistantsView: View {
+    @Environment(AppModel.self) private var app
+    @Binding var editing: AssistantInfo?
+    @Binding var adding: Bool
+    @State private var flash: String?
+
+    var body: some View {
+        List {
+            ForEach(app.assistants) { a in
+                Button { open(a) } label: { AssistantRow(a: a).contentShape(Rectangle()) }
+                    .buttonStyle(RowPressStyle())
+                    .listRowSeparator(.hidden)
+                    .listRowBackground(Color.clear)
+                    .listRowInsets(EdgeInsets(top: 4, leading: 16, bottom: 4, trailing: 16))
+                    .swipeActions(edge: .trailing) {
+                        Button(role: .destructive) { Task { await app.deleteAssistant(a) } } label: { Label("Remove", systemImage: "trash.fill") }.tint(.red)
+                        Button { editing = a } label: { Label("Edit", systemImage: "pencil") }.tint(.orange)
+                    }
+                    // (No long-press menu: press and hold is for moving the row.)
+                    .swipeActions(edge: .leading) {
+                        if let s = a.url, let u = URL(string: s) {
+                            Button { UIApplication.shared.open(u) } label: { Label("Open in its app", systemImage: "arrow.up.right.square") }.tint(.blue)
+                        }
+                    }
+            }
+            // Press and hold a row, then drag it up or down.
+            .onMove { from, to in app.moveAssistants(from: from, to: to) }
+            if app.assistantsLoaded && app.assistantsError == nil {
+                #if !targetEnvironment(macCatalyst)   // on a Mac it's the top row of the sidebar
+                Button { adding = true } label: {
+                    Label("Add an assistant", systemImage: "plus")
+                        .font(.subheadline.weight(.semibold))
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 14)
+                        .background(Color(.secondarySystemBackground), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+                }
+                .buttonStyle(.plain)
+                .listRowSeparator(.hidden)
+                .listRowBackground(Color.clear)
+                .listRowInsets(EdgeInsets(top: 10, leading: 16, bottom: 4, trailing: 16))
+                #endif
+                Text("Every assistant chats right here. Web assistants like Dots and Claude Duet run their own site inside Omni: sign in once and it stays signed in. Ones with a chat endpoint (a local model, or a harness on your Mac or tailnet) talk through your Mac.")
+                    .font(.footnote).foregroundStyle(.secondary)
+                    .padding(.horizontal, 6).padding(.vertical, 8)
+                    .listRowSeparator(.hidden)
+                    .listRowBackground(Color.clear)
+            }
+        }
+        .listStyle(.plain)
+        .scrollContentBackground(.hidden)
+        #if !targetEnvironment(macCatalyst)
+        .background(Color(.systemBackground))
+        #endif
+        // Web assistants load quietly in the background, so each row can say whether it's signed in.
+        .task(id: app.assistants.map(\.id)) { WebPage.warm(app.assistants, api: app.api) }
+        .overlay {
+            if app.assistants.isEmpty {
+                if let e = app.assistantsError {
+                    ContentUnavailableView("Assistants aren't available", systemImage: "sparkles", description: Text(e))
+                } else if !app.assistantsLoaded {
+                    ProgressView()
+                }
+            }
+        }
+        .overlay(alignment: .bottom) {
+            if let flash {
+                Text(flash).font(.subheadline.weight(.medium))
+                    .padding(.horizontal, 16).padding(.vertical, 10)
+                    .glassCapsule().padding(.bottom, 24)
+            }
+        }
+        .refreshable { await app.loadAssistants() }
+        .task { await app.loadAssistants() }
+    }
+
+    private func open(_ a: AssistantInfo) {
+        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+        if a.isChat || a.opensInside {
+            app.path.append("assistant:" + a.id)
+        } else if let s = a.url, let u = URL(string: s) {
+            UIApplication.shared.open(u) { ok in
+                if !ok { withAnimation { flash = "Couldn't open \(a.name)" }; DispatchQueue.main.asyncAfter(deadline: .now() + 1.8) { withAnimation { flash = nil } } }
+            }
+        }
+    }
+}
+
+/// An assistant's icon: the app it belongs to, or a chip for local models.
+struct AssistantIcon: View {
+    let a: AssistantInfo
+    var size: CGFloat = 46
+
+    var body: some View {
+        if let i = a.icon, ["claude", "codex", "opencode"].contains(i) {
+            AppIcon(app: i, size: size)
+        } else if a.opensInside, let host = a.url.flatMap(URL.init(string:))?.host {
+            SiteIcon(domain: host, name: a.name, size: size)
+        } else {
+            let hue = Double(a.id.unicodeScalars.reduce(0) { ($0 &* 31 &+ Int($1.value)) & 0xffff } % 360) / 360
+            Image(systemName: a.icon == "local" ? "cpu" : "sparkles")
+                .font(.system(size: size * 0.45, weight: .semibold))
+                .foregroundStyle(.white)
+                .frame(width: size, height: size)
+                .background(LinearGradient(colors: [Color(hue: hue, saturation: 0.5, brightness: 0.7), Color(hue: hue, saturation: 0.65, brightness: 0.42)],
+                                           startPoint: .top, endPoint: .bottom),
+                            in: RoundedRectangle(cornerRadius: size * 0.24, style: .continuous))
+        }
+    }
+}
+
+private struct AssistantRow: View {
+    let a: AssistantInfo
+
+    private var web: WebStatus { WebStatus.shared }
+    /// A dot's own name (e.g. "Codey") once its page has been opened; otherwise the assistant's name.
+    private var title: String { a.opensInside && web.ready[a.id] != false ? (web.names[a.id] ?? a.name) : a.name }
+    private var subtitle: String? {
+        let by = a.by
+        if title != a.name { return [a.name, by].compactMap { $0 }.joined(separator: " · ") }
+        return by
+    }
+    private var dot: Color? {
+        if a.isChat { return a.status == "ready" ? .active : Color.secondary.opacity(0.5) }
+        if a.opensInside, let r = web.ready[a.id] { return r ? .active : .orange }
+        return nil
+    }
+
+    private var detail: (String, Color) {
+        if a.opensInside, let r = web.ready[a.id] {
+            return r ? ("Connected", .active) : ("Sign in to start", .orange)
+        }
+        if a.isChat {
+            if a.status == "ready" { return ("Connected" + (a.model.map { " · \($0)" } ?? ""), .active) }
+            return (a.error ?? "Offline", .secondary)
+        }
+        if a.opensInside, let u = a.url, let host = URL(string: u)?.host { return ("Chat here · \(host)", .secondary) }
+        return ("Opens in its app", .secondary)
+    }
+
+    var body: some View {
+        HStack(spacing: 14) {
+            AssistantIcon(a: a)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(title).font(.body.weight(.semibold)).lineLimit(1)
+                if let subtitle { Text(subtitle).font(.caption).foregroundStyle(.secondary).lineLimit(1) }
+                let (t, c) = detail
+                HStack(spacing: 5) {
+                    if let dot { Circle().fill(dot).frame(width: 7, height: 7) }
+                    Text(t).font(.caption.weight(.medium)).foregroundStyle(c).lineLimit(1)
+                }
+            }
+            Spacer(minLength: 6)
+            Image(systemName: a.isChat || a.opensInside ? "bubble.left.and.bubble.right" : "arrow.up.right")
+                .font(.system(size: 15, weight: .semibold))
+                .foregroundStyle(.secondary)
+        }
+        .padding(.vertical, 10).padding(.horizontal, 8)
+    }
+}
+
+/// Add or edit an assistant.
+struct AssistantEditor: View {
+    @Environment(AppModel.self) private var app
+    @Environment(\.dismiss) private var dismiss
+    var existing: AssistantInfo?
+    @State private var name = ""
+    @State private var by = ""
+    @State private var kind = "chat"
+    @State private var url = ""
+    @State private var base = ""
+    @State private var model = ""
+    @State private var key = ""
+    @State private var system = ""
+    @State private var error: String?
+    @State private var saving = false
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section {
+                    TextField("Name", text: $name)
+                    TextField("From (optional)", text: $by, prompt: Text("Made by, e.g. “Sam's harness”"))
+                    Picker("Type", selection: $kind) {
+                        Text("Chat here").tag("chat")
+                        Text("Website").tag("link")
+                    }
+                    .pickerStyle(.segmented)
+                }
+                if kind == "link" {
+                    Section {
+                        TextField("https://… or an app link", text: $url)
+                            .keyboardType(.URL).textInputAutocapitalization(.never).autocorrectionDisabled()
+                    } footer: { Text("Web addresses open inside Omni (sign in once). Other app links open that app.") }
+                } else {
+                    Section {
+                        TextField("http://127.0.0.1:8090/v1", text: $base)
+                            .keyboardType(.URL).textInputAutocapitalization(.never).autocorrectionDisabled()
+                        TextField("Model (optional)", text: $model)
+                            .textInputAutocapitalization(.never).autocorrectionDisabled()
+                        SecureField(existing?.hasKey == true ? "API key (saved; type to replace)" : "API key (optional)", text: $key)
+                    } header: { Text("Endpoint") } footer: {
+                        Text("Any OpenAI-compatible chat endpoint (llama.cpp, Ollama, LM Studio, vLLM, most local-AI harnesses). The address is as seen from your Mac, so 127.0.0.1 means the Mac itself and tailnet addresses work too. The key stays on the Mac.")
+                    }
+                    Section("Instructions (optional)") {
+                        TextField("How it should behave", text: $system, axis: .vertical).lineLimit(2...6)
+                    }
+                }
+                if let error { Section { Text(error).foregroundStyle(.red) } }
+            }
+            .navigationTitle(existing == nil ? "Add assistant" : "Edit assistant")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button(saving ? "Saving…" : "Save") { save() }.disabled(saving || name.trimmingCharacters(in: .whitespaces).isEmpty)
+                }
+            }
+            .onAppear {
+                guard let e = existing else { return }
+                name = e.name; by = e.by ?? ""; kind = e.kind; url = e.url ?? ""; base = e.base ?? ""; model = e.model ?? ""; system = e.system ?? ""
+            }
+        }
+    }
+
+    private func save() {
+        saving = true
+        var f: [String: Any] = ["name": name, "by": by, "kind": kind, "url": url, "base": base, "model": model, "system": system]
+        if let e = existing { f["id"] = e.id }
+        if !key.isEmpty { f["key"] = key }
+        Task {
+            error = await app.saveAssistant(f)
+            saving = false
+            if error == nil { dismiss() }
+        }
+    }
+}
+
+/// A conversation with a chat assistant, streamed through the Mac.
+struct AssistantChatView: View {
+    @Environment(AppModel.self) private var app
+    @Environment(\.dismiss) private var dismiss
+    let id: String
+    @State private var messages: [AssistantMessage] = []
+    @State private var text = ""
+    @State private var streaming = false
+    @State private var error: String?
+    @State private var task: Task<Void, Never>?
+    @FocusState private var focused: Bool
+
+    private var a: AssistantInfo? { app.assistant(id) }
+
+    var body: some View {
+        ScrollViewReader { proxy in
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: 14) {
+                    if messages.isEmpty && !streaming {
+                        VStack(spacing: 10) {
+                            if let a { AssistantIcon(a: a, size: 56) }
+                            Text(a?.name ?? "Assistant").font(.title3.weight(.semibold))
+                            if let by = a?.by { Text(by).font(.subheadline).foregroundStyle(.secondary) }
+                        }
+                        .frame(maxWidth: .infinity).padding(.top, 80)
+                    }
+                    ForEach(Array(messages.enumerated()), id: \.offset) { _, m in bubble(m) }
+                    if let error {
+                        Label(error, systemImage: "exclamationmark.triangle").font(.footnote).foregroundStyle(.red)
+                    }
+                    Color.clear.frame(height: 1).id("end")
+                }
+                .padding(.horizontal, 16).padding(.vertical, 12)
+            }
+            .defaultScrollAnchor(.bottom)
+            .scrollDismissesKeyboard(.interactively)
+            .onChange(of: messages.last?.content) { _, _ in proxy.scrollTo("end", anchor: .bottom) }
+        }
+        .safeAreaInset(edge: .bottom) { composer }
+        // Same bar as every other assistant: back on the left, its logo (settings and options) on the right.
+        .safeAreaInset(edge: .top, spacing: 0) {
+            AssistantTopBar(title: a?.name ?? "Assistant", back: { dismiss() }) {
+                if let a { AssistantIcon(a: a, size: 30) } else { Image(systemName: "cpu") }
+            } menu: {
+                // Which of the endpoint's models answers (saved for this assistant).
+                if let a, let models = a.models, !models.isEmpty {
+                    Picker("Model", systemImage: "cpu", selection: Binding(
+                        get: { a.model ?? "" },
+                        set: { m in Task { await setModel(m) } })) {
+                        ForEach(models, id: \.self) { Text($0).tag($0) }
+                    }
+                    .pickerStyle(.menu)
+                }
+                Button("New conversation", systemImage: "square.and.pencil") { Task { await newConversation() } }
+                    .disabled(streaming || messages.isEmpty)
+            }
+        }
+        .edgeSwipeBack { dismiss() }
+        .navigationTitle(a?.name ?? "Assistant")
+        .toolbar(.hidden, for: .navigationBar)
+        .task {
+            if app.assistants.isEmpty { await app.loadAssistants() }
+            if let api = app.api, let h: AssistantHistory = try? await api.get("/api/assistants/\(id)/history") { messages = h.messages }
+        }
+        .onDisappear { task?.cancel() }
+    }
+
+    private func setModel(_ m: String) async {
+        guard let a, m != a.model else { return }
+        _ = await app.saveAssistant(["id": a.id, "name": a.name, "by": a.by ?? "", "kind": a.kind,
+                                     "base": a.base ?? "", "model": m, "system": a.system ?? ""])
+    }
+
+    @ViewBuilder private func bubble(_ m: AssistantMessage) -> some View {
+        if m.role == "user" {
+            Text(m.content)
+                .padding(.horizontal, 14).padding(.vertical, 10)
+                .background(Color(.secondarySystemBackground), in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+                .frame(maxWidth: .infinity, alignment: .trailing)
+                .padding(.leading, 48)
+                .textSelection(.enabled)
+        } else {
+            Group {
+                if m.content.isEmpty { ProgressView().padding(.vertical, 6) }
+                else { Text((try? AttributedString(markdown: m.content, options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace))) ?? AttributedString(m.content)) }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .textSelection(.enabled)
+        }
+    }
+
+    private var composer: some View {
+        HStack(alignment: .bottom, spacing: 10) {
+            TextField("Message \(a?.name ?? "")", text: $text, axis: .vertical)
+                .lineLimit(1...6)
+                .focused($focused)
+                .padding(.horizontal, 16).padding(.vertical, 12)
+            Button {
+                if streaming { task?.cancel() } else { send() }
+            } label: {
+                Image(systemName: streaming ? "stop.fill" : "arrow.up")
+                    .font(.system(size: 16, weight: .bold))
+                    .foregroundStyle(Color(.systemBackground))
+                    .frame(width: 34, height: 34)
+                    .background(Color.primary.opacity(streaming || !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? 1 : 0.25), in: Circle())
+            }
+            .buttonStyle(.plain)
+            .padding(.trailing, 8).padding(.bottom, 7)
+            .disabled(!streaming && text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            .accessibilityLabel(streaming ? "Stop" : "Send")
+        }
+        .glassCapsule()
+        .padding(.horizontal, 12).padding(.bottom, 8)
+    }
+
+    private func send() {
+        let t = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !t.isEmpty, let api = app.api else { return }
+        text = ""
+        error = nil
+        messages.append(AssistantMessage(role: "user", content: t, at: Date().timeIntervalSince1970 * 1000))
+        messages.append(AssistantMessage(role: "assistant", content: "", at: nil))
+        streaming = true
+        task = Task {
+            do {
+                for try await o in api.streamLines("/api/assistants/\(id)/chat", ["text": t]) {
+                    if let d = o["d"] as? String { messages[messages.count - 1].content += d }
+                    if let e = o["error"] as? String { error = e }
+                }
+            } catch is CancellationError {
+            } catch {
+                self.error = error.localizedDescription
+            }
+            if messages.last?.role == "assistant" && messages.last?.content.isEmpty == true { messages.removeLast() }
+            streaming = false
+        }
+    }
+
+    private func newConversation() async {
+        guard let api = app.api else { return }
+        let _: [String: Bool]? = try? await api.post("/api/assistants/\(id)/reset")
+        messages = []
+        error = nil
+    }
+}

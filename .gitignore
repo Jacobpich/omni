@@ -1,0 +1,21 @@
+node_modules/
+.DS_Store
+*.bak-*
+.*.bak-*
+xcuserdata/
+*.xcuserstate
+# Your own Apple team / bundle IDs
+ios/Config/Local.xcconfig
+# Build output
+mac/build/
+mac/.build/
+*.ipa
+*.xcarchive
+# Keys never go in the repo
+*.p8
+*.pem
+.env
+ios/build-mac/
+# Claude/agent scratch
+.claude/
+mac/.build/

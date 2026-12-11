@@ -1,0 +1,9 @@
+// Build settings shared by the Omni app and its widget.
+// Your own Apple team and bundle IDs go in Config/Local.xcconfig, which is not committed:
+//   cp Config/Local.example.xcconfig Config/Local.xcconfig   and fill it in.
+OMNI_TEAM =
+OMNI_BUNDLE_ID = com.example.omni
+// Keychain group the app and widget share (the Mac's address and key). Prefixed with the team at build time.
+OMNI_KEYCHAIN_GROUP = $(OMNI_BUNDLE_ID).shared
+
+#include? "Local.xcconfig"

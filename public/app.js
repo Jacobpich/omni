@@ -1,0 +1,772 @@
+'use strict';
+// Claude Remote — client
+
+const $ = (s) => document.querySelector(s);
+const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+
+// ---------- token ----------
+(function grabToken() {
+  const m = location.hash.match(/token=([\w-]+)/);
+  if (m) { localStorage.setItem('cr_token', m[1]); history.replaceState(null, '', location.pathname); }
+})();
+let TOKEN = localStorage.getItem('cr_token') || '';
+
+async function api(path, opts = {}) {
+  const res = await fetch(path, {
+    method: opts.method || (opts.body ? 'POST' : 'GET'),
+    credentials: 'same-origin',
+    headers: { ...(TOKEN ? { 'x-token': TOKEN } : {}), ...(opts.body ? { 'content-type': 'application/json' } : {}) },
+    body: opts.body ? JSON.stringify(opts.body) : undefined,
+  });
+  let data = {};
+  try { data = await res.json(); } catch {}
+  if (res.status === 401) {
+    if (TOKEN) { TOKEN = ''; localStorage.removeItem('cr_token'); }
+    showPair(opts.quiet ? '' : 'That access key was not accepted.'); throw new Error('unauthorized');
+  }
+  if (!res.ok) { const e = new Error(data.message || data.error || res.statusText); e.status = res.status; e.data = data; throw e; }
+  return data;
+}
+
+// ---------- state ----------
+const S = {
+  sessions: [], filter: 'all', app: localStorage.getItem('cr_app') || 'all', search: '', current: null, items: [], showFrom: 0,
+  runner: null, partial: '', approvals: new Map(), es: null, globalEs: null, attachments: [], auth: null,
+  providers: null,
+};
+
+// ---------- apps (Claude / Codex / OpenCode) ----------
+const APP_NAMES = { claude: 'Claude', codex: 'Codex', opencode: 'OpenCode' };
+const FALLBACK_PROVIDERS = [{
+  id: 'claude', name: 'Claude', available: true, defaultMode: 'default',
+  models: [{ id: '', label: 'Default' }, { id: 'claude-opus-5-5', label: 'Opus 5.5' }, { id: 'claude-sonnet-5-5', label: 'Sonnet 5.5' }, { id: 'claude-haiku-5-5', label: 'Haiku 5.5' }, { id: 'claude-fable-5-2', label: 'Fable 5.2' }],
+  modes: [{ id: 'default', label: 'Ask before acting' }, { id: 'acceptEdits', label: 'Auto-accept edits' }, { id: 'plan', label: 'Plan only' }, { id: 'auto', label: 'Auto' }, { id: 'bypassPermissions', label: 'Bypass all (careful)' }],
+}];
+const appOf = (s) => s?.provider || (String(s?.id || '').match(/^(codex|opencode):/)?.[1]) || 'claude';
+const appName = (s) => APP_NAMES[typeof s === 'string' ? s : appOf(s)] || 'Claude';
+const providerInfo = (id) => (S.providers || FALLBACK_PROVIDERS).find((p) => p.id === id) || (id === 'claude' ? FALLBACK_PROVIDERS[0] : null);
+const enc = (id) => encodeURIComponent(id);
+async function loadProviders() {
+  try { S.providers = (await api('/api/providers')).providers; } catch { if (!S.providers) S.providers = null; }
+  return S.providers || FALLBACK_PROVIDERS;
+}
+
+// ---------- markdown (small, safe) ----------
+function inline(s) {
+  s = esc(s);
+  const codes = [];
+  s = s.replace(/`([^`]+)`/g, (_, c) => { codes.push(c); return `\u0000${codes.length - 1}\u0000`; });
+  s = s.replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g, '<a href="$2" target="_blank" rel="noopener">$1</a>');
+  s = s.replace(/\[([^\]]+)\]\(([^)\s]+)\)/g, '<span class="mono">$1</span>');
+  s = s.replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>');
+  s = s.replace(/(^|[^*\w])\*([^*\n]+)\*(?!\w)/g, '$1<em>$2</em>');
+  s = s.replace(/(^|\s)(https?:\/\/[^\s<]+)/g, '$1<a href="$2" target="_blank" rel="noopener">$2</a>');
+  s = s.replace(/\u0000(\d+)\u0000/g, (_, i) => `<code>${codes[i]}</code>`);
+  return s;
+}
+function md(src) {
+  const lines = String(src || '').replace(/\r/g, '').split('\n');
+  let out = '', i = 0;
+  while (i < lines.length) {
+    let l = lines[i];
+    const fence = l.match(/^\s*(```|~~~)(.*)$/);
+    if (fence) {
+      const buf = []; i++;
+      while (i < lines.length && !lines[i].trim().startsWith(fence[1])) buf.push(lines[i++]);
+      i++;
+      out += `<pre><code>${esc(buf.join('\n'))}</code></pre>`;
+      continue;
+    }
+    if (/^\s*$/.test(l)) { i++; continue; }
+    const h = l.match(/^(#{1,6})\s+(.*)$/);
+    if (h) { const n = Math.min(h[1].length + 1, 4); out += `<h${n}>${inline(h[2])}</h${n}>`; i++; continue; }
+    if (/^\s*(-{3,}|\*{3,})\s*$/.test(l)) { out += '<hr>'; i++; continue; }
+    if (/^\s*\|.*\|\s*$/.test(l) && i + 1 < lines.length && /^\s*\|[\s:|-]+\|\s*$/.test(lines[i + 1])) {
+      const row = (r) => r.trim().replace(/^\||\|$/g, '').split('|').map((c) => c.trim());
+      let t = '<table><tr>' + row(l).map((c) => `<th>${inline(c)}</th>`).join('') + '</tr>';
+      i += 2;
+      while (i < lines.length && /^\s*\|.*\|\s*$/.test(lines[i])) { t += '<tr>' + row(lines[i]).map((c) => `<td>${inline(c)}</td>`).join('') + '</tr>'; i++; }
+      out += t + '</table>'; continue;
+    }
+    if (/^\s*>/.test(l)) {
+      const buf = [];
+      while (i < lines.length && /^\s*>/.test(lines[i])) buf.push(lines[i++].replace(/^\s*>\s?/, ''));
+      out += `<blockquote>${md(buf.join('\n'))}</blockquote>`; continue;
+    }
+    const li = l.match(/^(\s*)([-*+]|\d+[.)])\s+(.*)$/);
+    if (li) {
+      const ordered = /\d/.test(li[2]);
+      let t = ordered ? '<ol>' : '<ul>';
+      while (i < lines.length) {
+        const m = lines[i].match(/^(\s*)([-*+]|\d+[.)])\s+(.*)$/);
+        if (m) { t += `<li>${inline(m[3])}`; i++; }
+        else if (/^\s{2,}\S/.test(lines[i]) ) { t += '<br>' + inline(lines[i].trim()); i++; continue; }
+        else break;
+        t += '</li>';
+      }
+      out += t + (ordered ? '</ol>' : '</ul>'); continue;
+    }
+    const buf = [];
+    while (i < lines.length && lines[i].trim() && !/^(#{1,6}\s|\s*(```|~~~)|\s*>|\s*([-*+]|\d+[.)])\s+|\s*\|.*\|\s*$)/.test(lines[i])) buf.push(lines[i++]);
+    if (!buf.length) { buf.push(lines[i++]); }
+    out += `<p>${buf.map(inline).join('<br>')}</p>`;
+  }
+  return out;
+}
+
+// ---------- time ----------
+function ago(t) {
+  if (!t) return '';
+  const s = (Date.now() - t) / 1000;
+  if (s < 60) return 'now';
+  if (s < 3600) return Math.floor(s / 60) + 'm';
+  if (s < 86400) return Math.floor(s / 3600) + 'h';
+  if (s < 86400 * 7) return Math.floor(s / 86400) + 'd';
+  return new Date(t).toLocaleDateString(undefined, { month: 'short', day: 'numeric' });
+}
+const shortPath = (p) => (p || '').replace(/^\/Users\/[^/]+/, '~');
+const statusLabel = (live) => !live ? '' : live.status === 'running' ? 'Working' : live.status === 'needs_you' ? 'Needs you' : live.status === 'starting' ? 'Starting' : 'Open';
+const ownerLabel = (o) => ({ desktop: 'Mac app', cli: 'Terminal', remote: 'Remote', 'codex-app': 'Codex app', shared: 'Mac', opencode: 'OpenCode' }[o] || '');
+function sourceTag(s) {
+  const a = appOf(s);
+  if (a === 'claude') return s.source === 'desktop' ? 'Desktop' : s.source === 'remote' ? 'Remote' : 'CLI';
+  if (a === 'codex') return { app: 'Codex app', cli: 'CLI', exec: 'Exec', remote: 'Remote' }[s.source] || '';
+  return '';
+}
+
+// ---------- pairing ----------
+function showPair(msg) {
+  $('#app').classList.add('hidden');
+  $('#pair').classList.remove('hidden');
+  $('#pairErr').textContent = msg || '';
+}
+$('#pairBtn').onclick = async () => {
+  let v = $('#pairKey').value.trim();
+  const m = v.match(/token=([\w-]+)/); if (m) v = m[1];
+  TOKEN = v; localStorage.setItem('cr_token', v);
+  try { await api('/api/info'); boot(); } catch {}
+};
+
+// ---------- session list ----------
+async function loadSessions(fresh) {
+  try {
+    const d = await api('/api/sessions' + (fresh ? '?fresh=1' : ''));
+    S.sessions = d.sessions;
+    renderList();
+    if (S.current) {
+      const s = S.sessions.find((x) => x.id === S.current.id);
+      if (s) { S.current = { ...S.current, ...s }; renderChatHeader(); }
+    }
+  } catch (e) { if (e.message !== 'unauthorized') console.warn(e); }
+}
+function filtered() {
+  const q = S.search.toLowerCase();
+  return S.sessions.filter((s) => {
+    if (S.app !== 'all' && appOf(s) !== S.app) return false;
+    if (S.filter === 'archived') { if (!s.archived) return false; }
+    else if (s.archived) return false;
+    if (S.filter === 'active' && !s.live) return false;
+    if (q && !(`${s.title} ${s.cwd} ${s.model || ''}`.toLowerCase().includes(q))) return false;
+    return true;
+  }).sort((a, b) => (S.app === 'all' ? (!!b.live - !!a.live) : 0) || ((b.lastActivity || 0) - (a.lastActivity || 0)));
+}
+function renderTabs() {
+  const counts = { all: 0, claude: 0, codex: 0, opencode: 0 };
+  const busy = { all: 0, claude: 0, codex: 0, opencode: 0 };
+  for (const s of S.sessions) {
+    if (s.archived) continue;
+    const a = appOf(s); counts.all++; counts[a] = (counts[a] || 0) + 1;
+    if (s.live && s.live.status !== 'idle') { busy.all++; busy[a] = (busy[a] || 0) + 1; }
+  }
+  document.querySelectorAll('#appTabs button').forEach((b) => {
+    const p = b.dataset.p;
+    b.classList.toggle('on', p === S.app);
+    let n = b.querySelector('.n');
+    if (!n) { n = document.createElement('span'); n.className = 'n'; b.appendChild(n); }
+    n.textContent = busy[p] ? String(busy[p]) : '';
+    n.title = busy[p] ? `${busy[p]} working or waiting` : '';
+    const off = p !== 'all' && p !== 'claude' && S.providers && !providerInfo(p)?.available;
+    b.title = off ? `${APP_NAMES[p]} isn't reachable right now` : `${counts[p] || 0} chats`;
+    b.style.opacity = off ? '.5' : '';
+  });
+}
+/**
+ * Sections for the list. "All" groups by time; each app's own tab groups the way that app does on the Mac:
+ * Claude by project folder with started chats nested under their parent, Codex by its sidebar projects,
+ * OpenCode by day.
+ */
+function listGroups(list) {
+  const now = Date.now();
+  const byTime = (items, live) => {
+    const out = new Map();
+    const day0 = new Date(); day0.setHours(0, 0, 0, 0);
+    for (const s of items) {
+      const t = s.lastActivity || 0;
+      const g = live && s.live ? 'Active now' : t >= day0.getTime() ? 'Today' : t >= day0.getTime() - 86400e3 ? 'Yesterday' : now - t < 7 * 86400e3 ? 'This week' : 'Earlier';
+      if (!out.has(g)) out.set(g, []);
+      out.get(g).push(s);
+    }
+    return [...out].map(([name, items]) => ({ name, items }));
+  };
+  const byKey = (items, key, other) => {
+    const out = new Map();
+    for (const s of items) {
+      const k = key(s) || other;
+      if (!out.has(k)) out.set(k, []);
+      out.get(k).push(s);
+    }
+    const groups = [...out].map(([name, items]) => ({ name, items, at: Math.max(...items.map((x) => x.lastActivity || 0)) }));
+    groups.sort((a, b) => (a.name === other) - (b.name === other) || b.at - a.at);
+    return groups;
+  };
+  if (S.app === 'claude') {
+    // Chats a chat started sit right under it (in its project), as in the desktop sidebar.
+    const ids = new Set(list.map((x) => x.id));
+    const kids = new Map();
+    for (const x of list) if (x.parentId && ids.has(x.parentId)) { if (!kids.has(x.parentId)) kids.set(x.parentId, []); kids.get(x.parentId).push(x); }
+    const roots = list.filter((x) => !(x.parentId && ids.has(x.parentId)));
+    return byKey(roots, (s) => s.project, 'Other').map((g) => {
+      const out = [];
+      const add = (x, depth) => { out.push({ ...x, depth }); for (const k of kids.get(x.id) || []) add(k, depth + 1); };
+      for (const x of g.items) add(x, 0);
+      return { name: g.name, items: out };
+    });
+  }
+  if (S.app === 'codex') {
+    const groups = byKey(list, (s) => s.project, 'Other chats');
+    if (S.filter === 'all' && !S.search) {
+      // Projects with no chats still show, like the Codex app's sidebar.
+      for (const p of providerInfo('codex')?.projects || []) if (!groups.some((g) => g.name === p.label)) groups.splice(groups.findIndex((g) => g.name === 'Other chats') >>> 0, 0, { name: p.label, items: [] });
+    }
+    return groups;
+  }
+  if (S.app === 'opencode') return byTime(list, false);
+  return byTime(list, true);
+}
+function rowHTML(s) {
+  const st = s.live ? s.live.status : 'none';
+  const a = appOf(s), src = sourceTag(s), own = s.live ? ownerLabel(s.live.owner) : '';
+  const where = S.app === 'claude' || S.app === 'codex' ? '' : S.app === 'opencode' ? esc(s.project || '') : esc(shortPath(s.cwd));
+  return `<li data-id="${esc(s.id)}" class="${S.current?.id === s.id ? 'sel' : ''}"${s.depth ? ` style="padding-left:${10 + 18 * s.depth}px"` : ''}>
+      <div class="s-title">${s.depth ? '<span class="nest">↳</span>' : ''}<span class="dot ${st}"></span><span>${esc(s.title)}</span></div>
+      <div class="s-time">${ago(s.lastActivity)}</div>
+      <div class="s-sub">${S.app === 'all' ? `<span class="ptag ${a}">${appName(a)}</span>` : ''}${src ? `<span class="tag">${src}</span>` : ''}
+        ${s.live ? `<span>${statusLabel(s.live)}${own ? ' · ' + own : ''}</span>${where || (a !== 'claude' && s.model) ? ' ·' : ''}` : ''}${where ? `<span>${where}</span>` : ''}${a !== 'claude' && s.model ? `${where ? ' · ' : ''}<span>${esc(s.model)}</span>` : ''}</div>
+    </li>`;
+}
+function renderList() {
+  const ul = $('#sessionList');
+  renderTabs();
+  const list = filtered();
+  let html = '';
+  for (const g of listGroups(list)) {
+    html += `<li class="group-h">${esc(g.name)}</li>`;
+    if (!g.items.length) html += `<li class="empty-row">No chats</li>`;
+    for (const s of g.items) html += rowHTML(s);
+  }
+  if (!list.length && !html.includes('empty-row')) {
+    const p = S.app !== 'all' ? providerInfo(S.app) : null;
+    html = `<li class="group-h">${p && p.available === false ? `${APP_NAMES[S.app]} isn't reachable: ${esc(p.error || 'not running')}` : `No ${S.app !== 'all' ? APP_NAMES[S.app] + ' ' : ''}chats${S.search ? ' match' : ''}`}</li>`;
+  }
+  ul.innerHTML = html;
+}
+$('#sessionList').onclick = (e) => {
+  const li = e.target.closest('li[data-id]');
+  if (li) openSession(li.dataset.id);
+};
+$('#search').oninput = (e) => { S.search = e.target.value; renderList(); };
+$('#filters').onclick = (e) => {
+  const b = e.target.closest('.chip'); if (!b) return;
+  S.filter = b.dataset.f;
+  document.querySelectorAll('#filters .chip').forEach((c) => c.classList.toggle('on', c === b));
+  renderList();
+};
+$('#appTabs').onclick = (e) => {
+  const b = e.target.closest('button'); if (!b) return;
+  S.app = b.dataset.p; localStorage.setItem('cr_app', S.app);
+  renderList();
+  $('#sessionList').scrollTop = 0;
+};
+
+// ---------- chat ----------
+async function openSession(id, { push = true } = {}) {
+  const s = S.sessions.find((x) => x.id === id) || { id, title: 'Chat' };
+  S.current = s; S.items = []; S.partial = ''; S.runner = null; S.showFrom = 0; S.pendingMode = null;
+  $('#emptyChat').classList.add('hidden');
+  $('#chat').classList.remove('hidden');
+  $('#app').classList.add('in-chat');
+  $('#chatMenu').classList.add('hidden');
+  hideNotice();
+  if (push && location.hash !== '#c=' + enc(id)) history.pushState({ id }, '', '#c=' + enc(id));
+  $('#input').placeholder = `Message ${appName(s)}…`;
+  renderModeOptions();
+  renderChatHeader();
+  renderList();
+  $('#transcript').innerHTML = '<div class="msg system">Loading…</div>';
+  connectSession(id);
+  await refreshTranscript(true);
+  localStorage.setItem('cr_last', id);
+}
+async function refreshTranscript(scrollBottom) {
+  if (!S.current) return;
+  const id = S.current.id;
+  const d = await api(`/api/sessions/${enc(id)}`);
+  if (S.current?.id !== id) return;
+  S.items = d.items;
+  if (d.session) S.current = { ...S.current, ...d.session };
+  S.runner = d.runner;
+  if (d.runner?.partial) S.partial = d.runner.partial;
+  S.showFrom = Math.max(0, S.items.length - 250);
+  renderChatHeader();
+  renderTranscript(scrollBottom);
+}
+function closeChat() {
+  S.current = null;
+  S.es?.close(); S.es = null;
+  $('#app').classList.remove('in-chat');
+  $('#chat').classList.add('hidden');
+  $('#emptyChat').classList.remove('hidden');
+  renderList();
+}
+$('#backBtn').onclick = () => { if (history.state?.id) history.back(); else closeChat(); };
+window.onpopstate = (e) => { if (e.state?.id) openSession(e.state.id, { push: false }); else closeChat(); };
+
+function currentState() {
+  const live = S.current?.live;
+  if (S.runner && S.runner.state !== 'closed') {
+    // OpenCode chats run in its own service: we share them with the OpenCode app, never own them.
+    if (S.runner.shared) return S.runner.state === 'idle' ? (live || null) : { owner: 'shared', status: S.runner.state };
+    return { owner: 'remote', status: S.runner.state };
+  }
+  return live || null;
+}
+function renderChatHeader() {
+  const s = S.current; if (!s) return;
+  $('#chatTitle').textContent = s.title || 'Chat';
+  const st = currentState();
+  const bits = [];
+  const a = appOf(s);
+  if (a !== 'claude') bits.push(`<span class="ptag ${a}">${appName(a)}</span>`);
+  if (st) bits.push(`<span class="dot ${st.status}"></span>${statusLabel(st)}${st.owner !== 'remote' && ownerLabel(st.owner) ? ' in ' + ownerLabel(st.owner) : ''}`);
+  bits.push(esc(shortPath(s.cwd)));
+  if (S.runner?.model || s.model) bits.push(esc(S.runner?.model || s.model));
+  $('#chatSub').innerHTML = bits.join(' · ');
+  const active = st && (st.status === 'running' || st.status === 'needs_you' || st.status === 'starting');
+  // We can stop our own runs, and OpenCode runs wherever they started (it's one shared service).
+  const working = active && (st.owner === 'remote' || st.owner === 'shared' || (a === 'opencode' && st.owner === 'opencode'));
+  $('#stopBtn').classList.toggle('hidden', !working);
+  const held = S.runner && S.runner.state !== 'closed' && !S.runner.shared;
+  $('#releaseBtn').classList.toggle('hidden', !held);
+  $('#releaseBtn').textContent = a === 'codex' ? 'Let go (so the Codex app can write)' : 'Release to Mac app';
+  const want = S.runner?.permissionMode || s.permissionMode || providerInfo(a)?.defaultMode || 'default';
+  if ([...$('#modeSel').options].some((o) => o.value === want)) $('#modeSel').value = want;
+}
+
+function toolResultsMap(items) {
+  const m = new Map();
+  for (const it of items) if (it.kind === 'tool_result') m.set(it.toolUseId, it);
+  return m;
+}
+function itemHTML(it, results) {
+  switch (it.kind) {
+    case 'user':
+      return `<div class="msg user"><div class="bubble">${esc(it.text)}${it.images ? `${it.text ? '\n' : ''}🖼 ${it.images} image${it.images > 1 ? 's' : ''}` : ''}</div></div>`;
+    case 'assistant':
+      return `<div class="msg assistant"><div class="md">${md(it.text)}</div></div>`;
+    case 'system':
+      return `<div class="msg system">${esc(it.text)}</div>`;
+    case 'tool': {
+      const r = results.get(it.id);
+      const first = (it.summary || '').split('\n')[0];
+      const stat = r ? (r.isError ? '<span class="tstat err">failed</span>' : '<span class="tstat">✓</span>') : '<span class="tstat">…</span>';
+      return `<details class="tool"><summary><span class="tname">${esc(it.name.replace(/^mcp__[^_]+(?:_[^_]+)*?__/, ''))}</span><span class="tsum">${esc(first)}</span>${stat}</summary>
+        <pre>${esc(it.summary)}</pre>${r && r.text ? `<pre class="res">${esc(r.text)}</pre>` : ''}</details>`;
+    }
+    default: return '';
+  }
+}
+function renderTranscript(scrollBottom) {
+  const el = $('#transcript');
+  const nearBottom = el.scrollHeight - el.scrollTop - el.clientHeight < 120;
+  const results = toolResultsMap(S.items);
+  let html = '';
+  if (S.showFrom > 0) html += `<button class="load-more" id="loadMore">Show ${Math.min(250, S.showFrom)} earlier</button>`;
+  for (let i = S.showFrom; i < S.items.length; i++) html += itemHTML(S.items[i], results);
+  if (S.partial) html += `<div class="msg assistant"><div class="md">${md(S.partial)}</div></div>`;
+  const st = currentState();
+  if (st && (st.status === 'running' || st.status === 'starting')) html += `<div class="typing"><span class="dots"><span></span><span></span><span></span></span>${st.owner === 'remote' || st.owner === 'shared' ? `${appName(S.current)} is working` : 'Working on the Mac'}</div>`;
+  if (!S.items.length && !S.partial && !st) html = '<div class="msg system">No messages yet.</div>';
+  el.innerHTML = html;
+  const lm = $('#loadMore');
+  if (lm) lm.onclick = () => { const h = el.scrollHeight; S.showFrom = Math.max(0, S.showFrom - 250); renderTranscript(false); el.scrollTop = el.scrollHeight - h; };
+  if (scrollBottom || nearBottom) el.scrollTop = el.scrollHeight;
+  renderApprovals();
+}
+
+// ---------- live events ----------
+function connectSession(id) {
+  S.es?.close();
+  const es = new EventSource(`/api/events?session=${enc(id)}${TOKEN ? '&token=' + encodeURIComponent(TOKEN) : ''}`);
+  S.es = es;
+  es.addEventListener('transcript', (e) => {
+    const d = JSON.parse(e.data);
+    if (d.id !== S.current?.id) return;
+    // `from` = first changed item; everything after it is replaced (tool rows update in place).
+    if (d.from <= S.items.length) S.items.splice(d.from, Infinity, ...d.items);
+    else { refreshTranscript(false); return; }
+    if (S.showFrom > S.items.length) S.showFrom = Math.max(0, S.items.length - 250);
+    if (d.items.some((x) => x.kind === 'assistant')) S.partial = '';
+    renderTranscript(false);
+  });
+  es.addEventListener('partial', (e) => {
+    const d = JSON.parse(e.data);
+    if (d.id !== S.current?.id) return;
+    S.partial = d.text; renderTranscript(false);
+  });
+  es.addEventListener('state', (e) => {
+    const d = JSON.parse(e.data);
+    if (d.id !== S.current?.id) return;
+    S.runner = { ...(S.runner || {}), state: d.state, ...(d.model ? { model: d.model } : {}), ...(d.permissionMode ? { permissionMode: d.permissionMode } : {}) };
+    if (d.state === 'closed') { S.runner = null; loadSessions(true); }
+    renderChatHeader(); renderTranscript(false);
+  });
+  es.addEventListener('result', (e) => {
+    const d = JSON.parse(e.data);
+    if (d.id !== S.current?.id) return;
+    if (d.isError && d.text) showNotice(`${appName(S.current)} stopped: ${esc(d.text)}`, true);
+    setTimeout(() => refreshTranscript(false), 600);
+  });
+  es.addEventListener('error', (e) => {
+    if (!e.data) return;
+    const d = JSON.parse(e.data);
+    if (d.id !== S.current?.id) return;
+    showNotice(`<b>Error:</b> <span class="mono">${esc(d.message)}</span>`, true);
+    checkAuth();
+  });
+  hookApprovalEvents(es);
+}
+function connectGlobal() {
+  S.globalEs?.close();
+  const es = new EventSource(`/api/events${TOKEN ? '?token=' + encodeURIComponent(TOKEN) : ''}`);
+  S.globalEs = es;
+  let t = null;
+  es.addEventListener('sessions', () => { clearTimeout(t); t = setTimeout(() => loadSessions(true), 400); });
+  hookApprovalEvents(es);
+  es.onerror = () => { $('#hostName').textContent = 'Reconnecting…'; };
+  es.onopen = () => { api('/api/info').then((d) => { $('#hostName').textContent = d.host.replace(/\.local$/, ''); }).catch(() => {}); };
+}
+function hookApprovalEvents(es) {
+  es.addEventListener('approval', (e) => {
+    const a = JSON.parse(e.data);
+    const isNew = !S.approvals.has(a.id);
+    S.approvals.set(a.id, a);
+    renderApprovals();
+    if (isNew) notify(a);
+  });
+  es.addEventListener('approval_done', (e) => {
+    const d = JSON.parse(e.data);
+    S.approvals.delete(d.id); renderApprovals();
+  });
+}
+
+// ---------- approvals ----------
+function renderApprovals() {
+  const here = [...S.approvals.values()].filter((a) => a.sessionId === S.current?.id);
+  const other = [...S.approvals.values()].filter((a) => a.sessionId !== S.current?.id);
+  const box = $('#approvals');
+  box.innerHTML = here.map(approvalHTML).join('');
+  box.querySelectorAll('[data-act]').forEach((b) => b.onclick = () => answerApproval(b.closest('.approval'), b.dataset.act));
+  box.querySelectorAll('.opts button').forEach((b) => b.onclick = () => {
+    const q = b.closest('.q');
+    if (q.dataset.multi !== '1') q.querySelectorAll('.opts button').forEach((x) => x.classList.remove('on'));
+    b.classList.toggle('on');
+  });
+  const ban = $('#approvalBanner');
+  if (other.length) {
+    const titles = other.map((a) => S.sessions.find((s) => s.id === a.sessionId)?.title || 'a chat');
+    ban.innerHTML = `⚠︎ ${other.length} approval${other.length > 1 ? 's' : ''} waiting: ${esc(titles[0])}${other.length > 1 ? ' and more' : ''}`;
+    ban.onclick = () => openSession(other[0].sessionId);
+    ban.classList.remove('hidden');
+  } else ban.classList.add('hidden');
+  document.title = S.approvals.size ? `(${S.approvals.size}) Omni` : 'Omni';
+}
+function approvalHTML(a) {
+  if (a.tool === 'AskUserQuestion' && Array.isArray(a.input?.questions)) {
+    return `<div class="approval" data-id="${a.id}"><h4>${a.title && appOf({ id: a.sessionId }) !== 'claude' ? esc(a.title) : `${appName({ id: a.sessionId })} has a question`}</h4>
+      ${a.input.questions.map((q, qi) => `<div class="q" data-q="${qi}" data-multi="${q.multiSelect ? 1 : 0}">
+        <div class="qh">${esc(q.question)}</div>
+        <div class="opts">${(q.options || []).map((o) => `<button type="button" data-label="${esc(o.label)}">${esc(o.label)}<small>${esc(o.description || '')}</small></button>`).join('')}</div>
+        <input class="other" placeholder="Or type your own answer">
+      </div>`).join('')}
+      <div class="btns"><button data-act="deny">Skip</button><button class="primary" data-act="answer">Send answer</button></div></div>`;
+  }
+  if (a.tool === 'ExitPlanMode') {
+    return `<div class="approval" data-id="${a.id}"><h4>Claude's plan is ready</h4>
+      <div class="md" style="max-height:300px;overflow:auto;margin-bottom:10px">${md(a.input?.plan || '')}</div>
+      <div class="btns"><button data-act="deny">Keep planning</button><button class="primary" data-act="allow">Approve plan</button></div></div>`;
+  }
+  const title = a.title || `${appName({ id: a.sessionId })} wants to use ${a.tool}`;
+  return `<div class="approval" data-id="${a.id}"><h4>${esc(title)}</h4>
+    <pre>${esc(a.summary)}</pre>${a.blockedPath ? `<p class="muted mono">${esc(a.blockedPath)}</p>` : ''}
+    <div class="btns"><button data-act="deny">Deny</button>${a.canAlways ? '<button data-act="always">Always allow</button>' : ''}<button class="primary" data-act="allow">Allow</button></div></div>`;
+}
+async function answerApproval(card, act) {
+  const id = card.dataset.id;
+  const a = S.approvals.get(id);
+  const body = { decision: act === 'answer' ? 'allow' : act };
+  if (act === 'answer') {
+    const answers = {};
+    card.querySelectorAll('.q').forEach((q) => {
+      const qd = a.input.questions[+q.dataset.q];
+      const picked = [...q.querySelectorAll('.opts button.on')].map((b) => b.dataset.label);
+      const other = q.querySelector('.other').value.trim();
+      answers[qd.question] = other || picked.join(', ') || '[No preference]';
+    });
+    body.answers = answers;
+  }
+  if (act === 'deny' && a?.tool !== 'AskUserQuestion' && a?.tool !== 'ExitPlanMode') {
+    const why = prompt(`Tell ${appName({ id: a.sessionId })} what to do instead (optional):`, '');
+    if (why === null) return;
+    if (why) body.message = why;
+  }
+  card.querySelectorAll('button').forEach((b) => b.disabled = true);
+  try { await api(`/api/approvals/${id}`, { body }); } catch (e) { alert(e.message); }
+  S.approvals.delete(id); renderApprovals();
+}
+function notify(a) {
+  if (navigator.vibrate) navigator.vibrate(120);
+  if (document.visibilityState === 'visible' && a.sessionId === S.current?.id) return;
+  if ('Notification' in window && Notification.permission === 'granted') {
+    try {
+      const n = new Notification(`${appName({ id: a.sessionId })} needs you`, { body: a.title || a.tool, tag: 'cr-' + a.id });
+      n.onclick = () => { window.focus(); openSession(a.sessionId); };
+    } catch {}
+  }
+}
+
+// ---------- sending ----------
+const input = $('#input');
+input.addEventListener('input', autosize);
+function autosize() { input.style.height = 'auto'; input.style.height = Math.min(input.scrollHeight, 180) + 'px'; }
+input.addEventListener('keydown', (e) => {
+  if (e.key === 'Enter' && !e.shiftKey && !e.isComposing && matchMedia('(hover: hover)').matches) { e.preventDefault(); $('#composer').requestSubmit(); }
+});
+$('#composer').onsubmit = (e) => { e.preventDefault(); sendMessage({}); };
+async function sendMessage(extra) {
+  const text = input.value.trim();
+  if (!text && !S.attachments.length) return;
+  if (!S.current) return;
+  const id = S.current.id;
+  const images = S.attachments.map((a) => ({ type: a.type, data: a.data }));
+  $('#sendBtn').disabled = true;
+  try {
+    const d = await api(`/api/sessions/${enc(id)}/send`, { body: { text, images, clientId: S.pendingClientId || (S.pendingClientId = crypto.randomUUID?.() || String(Math.random())), ...(S.pendingMode ? { permissionMode: S.pendingMode } : {}), ...extra } });
+    S.pendingClientId = null;
+    input.value = ''; autosize(); S.attachments = []; renderAttachments(); hideNotice();
+    S.items.push({ kind: 'user', text, images: images.length });
+    if (d.id !== id) { await loadSessions(true); openSession(d.id); return; }
+    S.runner = { ...(S.runner || {}), state: 'running' };
+    renderChatHeader(); renderTranscript(true);
+    loadSessions(true);
+  } catch (e) {
+    if (e.status === 409 && e.data?.error === 'open_elsewhere') {
+      showNotice(`${esc(e.data.message)} To answer from here, the Mac app lets go of it (it picks the chat back up, with these messages, the next time you type in it there).
+        <div class="btns"><button class="primary" id="takeBtn">Take over and send</button><button id="forkBtn">Send as a copy</button></div>`);
+      $('#takeBtn').onclick = () => sendMessage({ takeover: true });
+      $('#forkBtn').onclick = () => sendMessage({ fork: true });
+    } else if (e.status === 409) {
+      showNotice(`${esc(e.data?.message || 'Busy')}<div class="btns"><button id="forkBtn">Send as a copy</button></div>`);
+      $('#forkBtn').onclick = () => sendMessage({ fork: true });
+    } else showNotice(esc(e.message), true);
+  } finally { $('#sendBtn').disabled = false; }
+}
+function showNotice(html, err) { const n = $('#notice'); n.innerHTML = html; n.classList.toggle('err', !!err); n.classList.remove('hidden'); }
+function hideNotice() { $('#notice').classList.add('hidden'); }
+
+$('#stopBtn').onclick = () => S.current && api(`/api/sessions/${enc(S.current.id)}/interrupt`, { body: {} }).catch(() => {});
+$('#menuBtn').onclick = (e) => { e.stopPropagation(); $('#chatMenu').classList.toggle('hidden'); };
+document.addEventListener('click', (e) => { if (!e.target.closest('#chatMenu') && !e.target.closest('#menuBtn')) $('#chatMenu').classList.add('hidden'); });
+function renderModeOptions() {
+  const a = appOf(S.current);
+  const p = providerInfo(a) || { modes: [] };
+  $('#modeLabel').firstChild.textContent = a === 'opencode' ? 'Agent\n' : 'Permissions\n';
+  $('#modeSel').innerHTML = (p.modes || []).map((m) => `<option value="${esc(m.id)}">${esc(m.label)}</option>`).join('');
+  $('#modeLabel').classList.toggle('hidden', !(p.modes || []).length);
+}
+$('#modeSel').onchange = async (e) => {
+  const mode = e.target.value;
+  S.pendingMode = mode; // sent with the next message, so it sticks even if nothing is running yet
+  S.current.permissionMode = mode;
+  // OpenCode switches agents on the chat itself; Claude and Codex change a running session.
+  if (appOf(S.current) === 'opencode' || (S.runner && S.runner.state !== 'closed' && !S.runner.shared))
+    await api(`/api/sessions/${enc(S.current.id)}/mode`, { body: { permissionMode: mode } }).catch(() => {});
+};
+$('#renameBtn').onclick = async () => {
+  const t = prompt(appOf(S.current) === 'claude' ? 'Rename chat (shown in Omni):' : `Rename chat (also renames it in ${appName(S.current)}):`, S.current.title);
+  if (!t) return;
+  await api(`/api/sessions/${enc(S.current.id)}/rename`, { body: { title: t } });
+  S.current.title = t; renderChatHeader(); loadSessions(true);
+};
+$('#copyIdBtn').onclick = () => { navigator.clipboard?.writeText(S.current.id.replace(/^(codex|opencode):/, '')); $('#chatMenu').classList.add('hidden'); };
+$('#releaseBtn').onclick = async () => { await api(`/api/sessions/${enc(S.current.id)}/release`, { body: {} }); S.runner = null; renderChatHeader(); $('#chatMenu').classList.add('hidden'); };
+
+// attachments
+$('#fileIn').onchange = async (e) => {
+  for (const f of e.target.files) {
+    const data = await shrinkImage(f);
+    S.attachments.push(data);
+  }
+  e.target.value = '';
+  renderAttachments();
+};
+function shrinkImage(file) {
+  return new Promise((resolve, reject) => {
+    const img = new Image();
+    img.onload = () => {
+      const max = 1800, k = Math.min(1, max / Math.max(img.width, img.height));
+      const c = document.createElement('canvas'); c.width = Math.round(img.width * k); c.height = Math.round(img.height * k);
+      c.getContext('2d').drawImage(img, 0, 0, c.width, c.height);
+      const url = c.toDataURL('image/jpeg', 0.85);
+      resolve({ type: 'image/jpeg', data: url.split(',')[1], url });
+      URL.revokeObjectURL(img.src);
+    };
+    img.onerror = reject;
+    img.src = URL.createObjectURL(file);
+  });
+}
+function renderAttachments() {
+  const row = $('#attachRow');
+  row.classList.toggle('hidden', !S.attachments.length);
+  row.innerHTML = S.attachments.map((a, i) => `<div class="thumb"><img src="${a.url}"><button type="button" data-i="${i}">✕</button></div>`).join('');
+  row.querySelectorAll('button').forEach((b) => b.onclick = () => { S.attachments.splice(+b.dataset.i, 1); renderAttachments(); });
+}
+
+// ---------- sheets ----------
+function openSheet(html) { $('#sheetCard').innerHTML = html; $('#sheet').classList.remove('hidden'); }
+function closeSheet() { $('#sheet').classList.add('hidden'); }
+$('#sheet').onclick = (e) => { if (e.target.id === 'sheet') closeSheet(); };
+
+$('#newBtn').onclick = async () => {
+  const [f, provs] = await Promise.all([api('/api/folders').catch(() => ({ folders: [], home: '' })), loadProviders()]);
+  let chosen = f.folders[0] || f.home;
+  let app = S.app !== 'all' && provs.some((p) => p.id === S.app && p.available) ? S.app : 'claude';
+  openSheet(`<h3>New chat</h3>
+    <div class="app-pick" id="nApp">${provs.map((p) => `<button type="button" data-p="${p.id}" ${p.available ? '' : `disabled title="${esc(p.error || 'Not available')}"`}><span class="pdot ${p.id}"></span>${esc(p.name)}</button>`).join('')}</div>
+    <label>Folder<input id="nFolder" value="${esc(chosen)}" autocapitalize="off" spellcheck="false"></label>
+    <div class="folder-list" id="nFolders"></div>
+    <div class="row">
+      <label>Model<select id="nModel"></select></label>
+      <label><span id="nModeL">Permissions</span><select id="nMode"></select></label>
+    </div>
+    <label>Message<textarea id="nText"></textarea></label>
+    <div class="btns"><button id="nCancel">Cancel</button><button class="primary" id="nGo">Start</button></div>`);
+  const pickApp = (id) => {
+    app = id;
+    const p = provs.find((x) => x.id === id);
+    $('#nApp').querySelectorAll('button').forEach((b) => b.classList.toggle('on', b.dataset.p === id));
+    $('#nModel').innerHTML = (p.models || []).map((m) => `<option value="${esc(m.id)}">${esc(m.label)}</option>`).join('');
+    $('#nMode').innerHTML = (p.modes || []).map((m) => `<option value="${esc(m.id)}">${esc(m.label)}</option>`).join('');
+    if (p.defaultMode) $('#nMode').value = p.defaultMode;
+    $('#nModeL').textContent = id === 'opencode' ? 'Agent' : 'Permissions';
+    $('#nText').placeholder = `What should ${p.name} do?`;
+  };
+  $('#nApp').onclick = (e) => { const b = e.target.closest('button'); if (b && !b.disabled) pickApp(b.dataset.p); };
+  pickApp(app);
+  const fl = $('#nFolders');
+  const showRecent = () => {
+    fl.innerHTML = `<div class="up" data-browse="${esc($('#nFolder').value || f.home)}">📁 Browse…</div>` +
+      f.folders.map((x) => `<div data-f="${esc(x)}" class="${x === $('#nFolder').value ? 'on' : ''}">${esc(shortPath(x))}</div>`).join('');
+  };
+  const browse = async (dir) => {
+    const d = await api('/api/browse?dir=' + encodeURIComponent(dir)).catch((e) => ({ error: e.message }));
+    if (d.error) return;
+    $('#nFolder').value = d.dir;
+    fl.innerHTML = `<div class="up" data-recent="1">★ Recent folders</div>` + (d.dir !== '/' ? `<div class="up" data-browse="${esc(d.parent)}">↑ ${esc(shortPath(d.parent))}</div>` : '') +
+      `<div class="on">${esc(shortPath(d.dir))}</div>` + d.dirs.map((x) => `<div data-browse="${esc(d.dir.replace(/\/$/, '') + '/' + x)}">📁 ${esc(x)}</div>`).join('');
+  };
+  fl.onclick = (e) => {
+    const t = e.target.closest('div'); if (!t) return;
+    if (t.dataset.recent) return showRecent();
+    if (t.dataset.browse) return browse(t.dataset.browse);
+    if (t.dataset.f) { $('#nFolder').value = t.dataset.f; showRecent(); }
+  };
+  showRecent();
+  $('#nCancel').onclick = closeSheet;
+  $('#nGo').onclick = async () => {
+    const text = $('#nText').value.trim();
+    if (!text) { $('#nText').focus(); return; }
+    $('#nGo').disabled = true;
+    try {
+      const d = await api('/api/sessions/new', { body: { provider: app, cwd: $('#nFolder').value.trim(), text, model: $('#nModel').value || undefined, permissionMode: $('#nMode').value } });
+      closeSheet();
+      await loadSessions(true);
+      openSession(d.id);
+    } catch (e) { alert(e.message); $('#nGo').disabled = false; }
+  };
+  setTimeout(() => $('#nText').focus(), 50);
+};
+
+$('#settingsBtn').onclick = async () => {
+  const a = await api('/api/auth').catch(() => ({}));
+  const canNotify = 'Notification' in window;
+  openSheet(`<h3>Settings</h3>
+    <div><b>Claude account on this Mac:</b> ${a.loggedIn ? `<span style="color:var(--ok)">signed in</span> <span class="muted">(${esc(a.method || '')})</span>` : '<span style="color:var(--warn)">not signed in</span>'}</div>
+    ${a.loggedIn ? '' : '<button class="primary" id="sLogin">Sign in to Claude</button>'}
+    <div id="sLoginBox"></div>
+    ${canNotify ? `<div><b>Alerts:</b> ${Notification.permission === 'granted' ? 'on' : `<button id="sNotify">Turn on approval alerts</button>`}</div>` : '<div class="muted">Alerts need the HTTPS address (see README) and Add to Home Screen.</div>'}
+    <div class="muted">Add this page to your Home Screen for a full-screen app.</div>
+    <div class="btns"><button id="sForget">Forget this device</button><button class="primary" id="sClose">Done</button></div>`);
+  $('#sClose').onclick = closeSheet;
+  $('#sForget').onclick = async () => { localStorage.removeItem('cr_token'); await fetch('/api/forget', { method: 'POST', headers: TOKEN ? { 'x-token': TOKEN } : {} }).catch(() => {}); location.reload(); };
+  if ($('#sNotify')) $('#sNotify').onclick = async () => { await Notification.requestPermission(); closeSheet(); };
+  if ($('#sLogin')) $('#sLogin').onclick = startLogin;
+};
+async function startLogin() {
+  const box = $('#sLoginBox');
+  box.innerHTML = '<p class="muted">Starting sign-in…</p>';
+  const d = await api('/api/auth/login', { body: {} }).catch((e) => ({ error: e.message }));
+  if (!d.url) { box.innerHTML = `<p class="err">Couldn't get a sign-in link.</p><pre class="mono">${esc(d.output || d.error || '')}</pre>`; return; }
+  box.innerHTML = `<p>1. <a href="${esc(d.url)}" target="_blank" rel="noopener">Open the Claude sign-in page</a> and approve.</p>
+    <p>2. Paste the code it shows you:</p>
+    <div class="row"><input id="sCode" placeholder="Code" autocapitalize="off" autocomplete="off"><button class="primary" id="sCodeGo" style="flex:none">Finish</button></div>`;
+  $('#sCodeGo').onclick = async () => {
+    const r = await api('/api/auth/code', { body: { code: $('#sCode').value } }).catch((e) => ({ error: e.message }));
+    box.innerHTML = r.loggedIn ? '<p style="color:var(--ok)">Signed in. You\'re all set.</p>' : `<p class="err">Not signed in yet.</p><pre class="mono">${esc(r.login?.output || r.error || '')}</pre>`;
+    checkAuth();
+  };
+}
+async function checkAuth() {
+  const a = await api('/api/auth').catch(() => null);
+  S.auth = a;
+  const b = $('#authBanner');
+  if (a && !a.loggedIn) {
+    b.innerHTML = 'Reading chats works, but sending needs this Mac\'s Claude Code sign-in. <br><button class="primary sm" id="bLogin">Sign in</button>';
+    b.classList.remove('hidden');
+    $('#bLogin').onclick = () => { $('#settingsBtn').click(); setTimeout(() => $('#sLogin')?.click(), 300); };
+  } else b.classList.add('hidden');
+}
+
+// ---------- boot ----------
+async function boot() {
+  // No saved key (e.g. a fresh Home Screen app)? The login cookie may still let us in.
+  try { await api('/api/info', { quiet: !TOKEN }); } catch { return; }
+  $('#pair').classList.add('hidden');
+  $('#app').classList.remove('hidden');
+  await loadSessions(true);
+  connectGlobal();
+  checkAuth();
+  loadProviders().then(() => { renderList(); if (S.current) { renderModeOptions(); renderChatHeader(); } });
+  const m = location.hash.match(/c=([^&]+)/);
+  if (m) openSession(decodeURIComponent(m[1]), { push: false });
+  setInterval(() => loadSessions(false), 10000);
+  setInterval(renderList, 60000);
+}
+document.addEventListener('visibilitychange', () => {
+  if (document.visibilityState === 'visible' && !$('#app').classList.contains('hidden')) {
+    loadSessions(true);
+    if (S.current) { connectSession(S.current.id); refreshTranscript(false); }
+    if (S.globalEs?.readyState === 2) connectGlobal();
+  }
+});
+if ('serviceWorker' in navigator && location.protocol === 'https:') navigator.serviceWorker.register('/sw.js').catch(() => {});
+boot();

@@ -1,0 +1,5 @@
+// Copy to Local.xcconfig (ignored by git) and fill in.
+// OMNI_TEAM: your Apple Developer Team ID (developer.apple.com › Membership).
+// OMNI_BUNDLE_ID: a bundle ID registered to that team, with Push Notifications turned on.
+OMNI_TEAM = ABCDE12345
+OMNI_BUNDLE_ID = com.yourname.omni

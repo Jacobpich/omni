@@ -1,0 +1,101 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content">
+<meta name="theme-color" content="#1a1915">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="apple-mobile-web-app-title" content="Omni">
+<link rel="manifest" href="/manifest.json">
+<link rel="icon" href="/icon-192.png">
+<link rel="apple-touch-icon" href="/icon-192.png">
+<link rel="stylesheet" href="/style.css">
+<title>Omni</title>
+</head>
+<body>
+<div id="pair" class="pair hidden">
+  <div class="pair-card">
+    <div class="logo">✳︎</div>
+    <h1>Omni</h1>
+    <p>Open the pair link from your Mac on this device, or paste the access key.</p>
+    <input id="pairKey" placeholder="Access key" autocomplete="off" autocapitalize="off" spellcheck="false">
+    <button id="pairBtn" class="primary">Connect</button>
+    <p id="pairErr" class="err"></p>
+  </div>
+</div>
+
+<div id="app" class="app hidden">
+  <aside id="listPane" class="list-pane">
+    <header class="bar">
+      <div class="brand"><span class="logo-sm">✳︎</span><span id="hostName">Omni</span></div>
+      <div class="bar-actions">
+        <button id="settingsBtn" class="icon-btn" title="Settings" aria-label="Settings">⚙︎</button>
+        <button id="newBtn" class="primary sm">＋ New</button>
+      </div>
+    </header>
+    <div id="authBanner" class="banner warn hidden"></div>
+    <div class="search-row">
+      <input id="search" type="search" placeholder="Search chats" autocomplete="off">
+    </div>
+    <div class="seg" id="appTabs">
+      <button data-p="all" class="on">All</button>
+      <button data-p="claude"><span class="pdot claude"></span>Claude</button>
+      <button data-p="codex"><span class="pdot codex"></span>Codex</button>
+      <button data-p="opencode"><span class="pdot opencode"></span>OpenCode</button>
+    </div>
+    <div class="chips" id="filters">
+      <button data-f="all" class="chip on">Recent</button>
+      <button data-f="active" class="chip">Active</button>
+      <button data-f="archived" class="chip">Archived</button>
+    </div>
+    <div id="approvalBanner" class="banner attn hidden"></div>
+    <ul id="sessionList" class="session-list"></ul>
+  </aside>
+
+  <main id="chatPane" class="chat-pane">
+    <div id="emptyChat" class="empty">
+      <div class="logo big">✳︎</div>
+      <p>Pick a chat, or start a new one.</p>
+    </div>
+    <div id="chat" class="chat hidden">
+      <header class="bar chat-bar">
+        <button id="backBtn" class="icon-btn back" aria-label="Back">‹</button>
+        <div class="chat-title">
+          <div id="chatTitle" class="title"></div>
+          <div id="chatSub" class="sub"></div>
+        </div>
+        <button id="stopBtn" class="danger sm hidden">Stop</button>
+        <button id="menuBtn" class="icon-btn" aria-label="Chat options">⋯</button>
+      </header>
+      <div id="chatMenu" class="menu hidden">
+        <label id="modeLabel">Permissions
+          <select id="modeSel"></select>
+        </label>
+        <button id="renameBtn">Rename</button>
+        <button id="copyIdBtn">Copy session ID</button>
+        <button id="releaseBtn">Release to Mac app</button>
+      </div>
+      <div id="transcript" class="transcript"></div>
+      <div id="approvals" class="approvals"></div>
+      <div id="notice" class="notice hidden"></div>
+      <form id="composer" class="composer">
+        <div id="attachRow" class="attach-row hidden"></div>
+        <div class="compose-row">
+          <label class="icon-btn attach" title="Attach photo">＋<input id="fileIn" type="file" accept="image/*" multiple hidden></label>
+          <textarea id="input" rows="1" placeholder="Message Claude…" enterkeyhint="send"></textarea>
+          <button id="sendBtn" class="send" type="submit" aria-label="Send">↑</button>
+        </div>
+      </form>
+    </div>
+  </main>
+</div>
+
+<div id="sheet" class="sheet hidden">
+  <div class="sheet-card" id="sheetCard"></div>
+</div>
+
+<script src="/app.js"></script>
+</body>
+</html>

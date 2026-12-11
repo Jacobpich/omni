@@ -1,0 +1,286 @@
+import Foundation
+import SwiftUI
+import UIKit
+
+struct PendingImage: Identifiable {
+    let id = UUID()
+    let preview: UIImage
+    let base64: String
+}
+
+@Observable
+@MainActor
+final class ChatModel {
+    let id: String
+    let app: AppModel
+
+    var summary: ChatSummary?
+    private var items: [Item] = []        // loaded part of the transcript, from `offset` on
+    var rows: [Item] = []                 // what's shown (tool results are folded into their tool row)
+    var toolResults: [String: Item] = [:]
+    var offset = 0                        // index of the first loaded item in the full transcript
+    var count: Int { items.count }
+    var partial = ""
+    var runnerState: String?
+    var shared = false                    // OpenCode: runs in OpenCode's service, shared with the OpenCode app
+    var permissionMode: String?
+    var model: String?
+    /// The model picked for this chat in the ⋯ menu; sent with each message so the next reply uses it.
+    var chosenModel: String? {
+        didSet { UserDefaults.standard.set(chosenModel, forKey: "chatModel." + id) }
+    }
+    var loading = true
+    var sending = false
+    var notice: String?
+    var noticeCanFork = false
+    var bump = 0                          // changes whenever content grows; drives auto-scroll
+    var activity: String?                 // what it's doing right now, in plain words ("Reading files")
+    var sentImages: [String: [UIImage]] = [:]   // photos sent from here, by message text, to show in the bubble
+
+    private var streamTask: Task<Void, Never>?
+    private var reloadTask: Task<Void, Never>?
+
+    init(id: String, app: AppModel) {
+        self.id = id
+        self.chosenModel = UserDefaults.standard.string(forKey: "chatModel." + id)
+        self.app = app
+        self.summary = app.session(id)
+    }
+
+    /// "claude", "codex" or "opencode".
+    var appId: String { summary?.app ?? appForId(id) }
+    var appTitle: String { appName(appId) }
+    var working: Bool { ["running", "starting", "needs_you"].contains(runnerState ?? "") }
+    /// The chat's live state from the list (kept fresh), else from when it was opened.
+    var live: LiveState? { app.session(id)?.live ?? summary?.live }
+    var macWorking: Bool { runnerState == nil && ["running", "starting"].contains(live?.status ?? "") && live?.owner != "remote" }
+    /// This phone holds the chat open (Claude and Codex), so it can be handed back to the Mac.
+    var held: Bool { runnerState != nil && !shared }
+
+    // MARK: loading
+
+    func start() {
+        Task { await load() }
+        connect()
+    }
+
+    func stop() {
+        streamTask?.cancel(); streamTask = nil
+    }
+
+    func load(limit: Int = 300) async {
+        guard let api = app.api else { return }
+        do {
+            let r: TranscriptResponse = try await api.get("/api/sessions/\(id)?limit=\(limit)")
+            if let s = r.session { summary = s }
+            offset = r.offset ?? 0
+            setItems(r.items)
+            if let run = r.runner {
+                runnerState = run.state
+                shared = run.shared == true
+                permissionMode = run.permissionMode
+                model = run.model
+                partial = run.partial ?? ""
+            } else {
+                runnerState = nil
+            }
+            loading = false
+            bump += 1
+        } catch {
+            loading = false
+            // A load cut off by a newer one (or by leaving the chat) isn't worth showing.
+            if error is CancellationError || (error as? URLError)?.code == .cancelled { return }
+            notice = error.localizedDescription
+        }
+    }
+
+    func loadEarlier() async {
+        await load(limit: offset + count + 300)
+    }
+
+    private func setItems(_ new: [Item]) {
+        items = new
+        rebuild()
+    }
+
+    /// Rows and tool results come from `items`; unchanged items keep their identity, so only changed rows redraw.
+    /// Tool steps are left out unless Settings says to show them.
+    func rebuild() {
+        var r: [Item] = [], res: [String: Item] = [:]
+        r.reserveCapacity(items.count)
+        let tools = app.showTools
+        for it in items {
+            if it.kind == "tool_result" {
+                if let t = it.toolUseId { res[t] = it }
+            } else if it.kind != "tool" || tools {
+                r.append(it)
+            }
+        }
+        rows = r
+        toolResults = res
+        // The last step, if it's a tool still going, says what it's up to.
+        if let last = items.last(where: { $0.kind != "tool_result" }), last.kind == "tool",
+           let tid = last.toolId, res[tid] == nil {
+            activity = activityText(last.name)
+        } else {
+            activity = nil
+        }
+    }
+
+    private func scheduleReload() {
+        reloadTask?.cancel()
+        reloadTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 250_000_000)
+            await self?.load(limit: max(300, (self?.count ?? 0) + 20))
+        }
+    }
+
+    // MARK: live updates
+
+    func connect() {
+        streamTask?.cancel()
+        guard let api = app.api else { return }
+        streamTask = Task { [weak self] in
+            var delay: UInt64 = 1
+            while !Task.isCancelled {
+                do {
+                    for try await (event, data) in api.events(session: self?.id) {
+                        delay = 1
+                        self?.handle(event, data)
+                    }
+                } catch {}
+                if Task.isCancelled { return }
+                try? await Task.sleep(nanoseconds: delay * 1_000_000_000)
+                delay = min(delay * 2, 10)
+                await self?.load(limit: max(300, (self?.count ?? 0) + 20))
+            }
+        }
+    }
+
+    private func handle(_ event: String, _ data: Data) {
+        let dec = JSONDecoder()
+        switch event {
+        case "transcript":
+            guard let d = try? dec.decode(TranscriptEvent.self, from: data), d.id == id else { return }
+            // `from` is the first item that changed; everything from there on is replaced,
+            // so tool rows update in place (running -> done) and our own echo of a sent message is swapped for the real one.
+            let rel = d.from - offset
+            if rel >= 0 && rel <= items.count {
+                items.replaceSubrange(rel..., with: d.items)
+                rebuild()
+                if d.items.contains(where: { $0.kind == "assistant" }) { partial = "" }
+                bump += 1
+            } else {
+                scheduleReload()
+            }
+        case "partial":
+            guard let d = try? dec.decode(PartialEvent.self, from: data), d.id == id else { return }
+            partial = d.text
+            bump += 1
+        case "state":
+            guard let d = try? dec.decode(StateEvent.self, from: data), d.id == id else { return }
+            runnerState = d.state == "closed" ? nil : d.state
+            if d.state == "closed" { shared = false }
+            if let m = d.model { model = m }
+            if let p = d.permissionMode { permissionMode = p }
+            if d.state == "closed" { Task { await app.refresh(); summary = app.session(id) } }
+        case "result":
+            guard let d = try? dec.decode(ResultEvent.self, from: data), d.id == id else { return }
+            if d.isError == true, let t = d.text { notice = "\(appTitle) stopped: \(t)" }
+            partial = ""
+        case "error":
+            guard let d = try? dec.decode(ErrorEvent.self, from: data), d.id == nil || d.id == id else { return }
+            notice = d.message
+            Task { await app.checkAuth() }
+        case "approval":
+            if let a = try? dec.decode(Approval.self, from: data) { app.addApproval(a) }
+        case "approval_done":
+            if let d = try? dec.decode(ApprovalDone.self, from: data) { app.approvals[d.id] = nil }
+        default: break
+        }
+    }
+
+    // MARK: actions
+
+    /// Returns the chat id to show afterwards (a copy gets a new id).
+    func send(_ text: String, images: [PendingImage], fork: Bool = false, clientId: String) async -> String? {
+        guard let api = app.api else { return nil }
+        sending = true
+        defer { sending = false }
+        // Show the message right away; the Mac's copy replaces it when it arrives.
+        var echo: UUID?
+        let key = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !images.isEmpty { sentImages[key] = images.map(\.preview) }
+        if !fork {
+            var it = Item(kind: "user", text: text, images: images.isEmpty ? nil : images.count)
+            it.pending = true
+            echo = it.localId
+            items.append(it)
+            rebuild()
+            bump += 1
+        }
+        func dropEcho() {
+            if let e = echo, let i = items.firstIndex(where: { $0.localId == e }) { items.remove(at: i); rebuild() }
+        }
+        var body: [String: Any] = [
+            "text": text,
+            "images": images.map { ["type": "image/jpeg", "data": $0.base64] },
+            "clientId": clientId,
+            "takeover": true,
+        ]
+        if fork { body["fork"] = true }
+        if let p = permissionMode ?? summary?.permissionMode { body["permissionMode"] = p }
+        if let m = chosenModel, !m.isEmpty { body["model"] = m }
+        do {
+            let r: SendResponse = try await api.post("/api/sessions/\(id)/send", body)
+            notice = nil
+            if r.id != id { dropEcho(); return r.id }
+            if let e = echo, let i = items.firstIndex(where: { $0.localId == e }) { items[i].pending = false; rebuild() }
+            if runnerState == nil || runnerState == "idle" { runnerState = "running" }
+            bump += 1
+            return id
+        } catch let e as APIError where e.status == 409 {
+            dropEcho()
+            notice = e.message
+            noticeCanFork = true
+            return nil
+        } catch {
+            dropEcho()
+            notice = error.localizedDescription
+            noticeCanFork = false
+            return nil
+        }
+    }
+
+    func interrupt() async {
+        guard let api = app.api else { return }
+        let _: OKResponse? = try? await api.post("/api/sessions/\(id)/interrupt")
+    }
+
+    func chooseModel(_ m: String) {
+        guard !m.isEmpty else { return }
+        chosenModel = m
+        model = m
+    }
+
+    func setMode(_ mode: String) async {
+        permissionMode = mode
+        // OpenCode switches the chat's agent right away; Claude and Codex change a chat this phone has open
+        // (otherwise the mode goes with the next message).
+        guard let api = app.api, appId == "opencode" || held else { return }
+        let _: OKResponse? = try? await api.post("/api/sessions/\(id)/mode", ["permissionMode": mode])
+    }
+
+    func release() async {
+        guard let api = app.api else { return }
+        let _: OKResponse? = try? await api.post("/api/sessions/\(id)/release")
+        runnerState = nil
+    }
+
+    func rename(_ title: String) async {
+        guard let api = app.api else { return }
+        let _: OKResponse? = try? await api.post("/api/sessions/\(id)/rename", ["title": title])
+        summary?.title = title
+        await app.refresh()
+    }
+}

@@ -1,0 +1,582 @@
+import SwiftUI
+import PhotosUI
+import UniformTypeIdentifiers
+
+struct ChatView: View {
+    let id: String
+    @Environment(AppModel.self) private var app
+    @State private var chat: ChatModel?
+
+    var body: some View {
+        Group {
+            if let chat { ChatContent(chat: chat) } else { ProgressView() }
+        }
+        .task {
+            if chat == nil {
+                let c = ChatModel(id: id, app: app)
+                chat = c
+                c.start()
+            }
+        }
+        .onAppear { app.markSeen(id); app.openChat = id }
+        .onDisappear { app.markSeen(id); chat?.stop(); if app.openChat == id { app.openChat = nil } }
+        .onChange(of: app.connected) { _, up in if up { chat?.connect(); Task { await chat?.load() } } }
+    }
+}
+
+private struct ChatContent: View {
+    @Bindable var chat: ChatModel
+    @Environment(AppModel.self) private var app
+    @State private var text = ""
+    @State private var images: [PendingImage] = []
+    @State private var dropping = false
+    @State private var picks: [PhotosPickerItem] = []
+    @State private var showLibrary = false
+    @State private var showCamera = false
+    @State private var atBottom = true
+    @State private var position = ScrollPosition(edge: .bottom)
+    @State private var geo = GeoBox()
+    @State private var renaming = false
+    @State private var macMessage: String?
+    @State private var newTitle = ""
+    @State private var clientId = UUID().uuidString
+    /// How many of the latest rows are laid out. They're laid out in full (not lazily), so the chat's height is
+    /// exact and it opens on the real bottom instead of blank space; earlier rows are one tap away.
+    @State private var window = 80
+
+    private var approvals: [Approval] { app.approvals.values.filter { $0.sessionId == chat.id }.sorted { $0.id < $1.id } }
+    private var title: String { chat.summary?.displayTitle ?? app.session(chat.id)?.displayTitle ?? "Chat" }
+
+    var body: some View {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 12) {
+                    if chat.rows.count > window || chat.offset > 0 {
+                        Button("Show earlier messages") {
+                            if chat.rows.count > window { window += 80 } else { Task { await chat.loadEarlier(); window += 80 } }
+                        }
+                        .font(.footnote).frame(maxWidth: .infinity)
+                    }
+                    if chat.loading && chat.rows.isEmpty {
+                        ProgressView().frame(maxWidth: .infinity).padding(.top, 40)
+                    }
+                    ForEach(chat.rows.suffix(window)) { item in
+                        MessageRow(item: item, result: item.toolId.flatMap { chat.toolResults[$0] },
+                                   photos: item.kind == "user" ? chat.sentImages[(item.text ?? "").trimmingCharacters(in: .whitespacesAndNewlines)] ?? [] : [])
+                    }
+                    if !chat.partial.isEmpty {
+                        MarkdownView(text: chat.partial)
+                    }
+                    if chat.working || chat.macWorking {
+                        HStack(spacing: 8) {
+                            if chat.runnerState == "needs_you" {
+                                Image(systemName: "exclamationmark.circle.fill").foregroundStyle(Color.needsYou)
+                            } else {
+                                Spinner(size: 14)
+                            }
+                            Text(chat.runnerState == "needs_you" ? "Waiting for you" : (chat.activity.map { "\($0)…" } ?? (chat.macWorking ? macWorkingText : "\(chat.appTitle) is thinking…")))
+                                .font(.footnote).foregroundStyle(.secondary)
+                                .contentTransition(.opacity)
+                                .animation(.easeInOut(duration: 0.2), value: chat.activity)
+                        }
+                        .padding(.top, 2)
+                    }
+                    Color.clear.frame(height: 1).id("bottom")
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 10)
+                .readingColumn()
+            }
+            .scrollPosition($position)
+            .scrollDismissesKeyboard(.interactively)
+            .defaultScrollAnchor(.bottom, for: .initialOffset)
+            // Rows are measured lazily, so the content height keeps changing as a chat opens; stay pinned to the
+            // real bottom through that (only while following the latest), instead of landing in empty space.
+            .defaultScrollAnchor(atBottom ? .bottom : nil, for: .sizeChanges)
+            // Follow new content only if the reader was at the bottom when they last scrolled.
+            // (Judging it on every geometry change would flip to "not at bottom" as soon as content grows.)
+            .onScrollGeometryChange(for: ScrollGeometry.self) { $0 } action: { _, g in geo.last = g }
+            .onScrollPhaseChange { old, new in
+                if new == .idle, old != .idle, let g = geo.last {
+                    atBottom = g.contentOffset.y + g.containerSize.height >= g.contentSize.height - 120
+                }
+            }
+            .onChange(of: chat.bump) { _, _ in
+                if atBottom { pinToBottom() }
+            }
+            .overlay(alignment: .bottomTrailing) {
+                if !atBottom {
+                    Button {
+                        atBottom = true
+                        withAnimation(.snappy) { pinToBottom() }
+                    } label: {
+                        Image(systemName: "arrow.down")
+                            .font(.system(size: 15, weight: .semibold))
+                            .frame(width: 38, height: 38)
+                            .background(.regularMaterial, in: Circle())
+                            .overlay(Circle().stroke(.quaternary))
+                            .shadow(color: .black.opacity(0.15), radius: 4, y: 2)
+                    }
+                    .buttonStyle(.plain)
+                    .padding(.trailing, 14).padding(.bottom, 10)
+                    .transition(.scale.combined(with: .opacity))
+                    .accessibilityLabel("Jump to latest")
+                }
+            }
+            .onChange(of: chat.loading) { _, loading in
+                if !loading { pinToBottom() }
+            }
+            .safeAreaInset(edge: .bottom, spacing: 0) {
+                VStack(spacing: 8) {
+                    if let n = chat.notice {
+                        NoticeView(text: n, canFork: chat.noticeCanFork) {
+                            chat.notice = nil
+                        } fork: {
+                            Task { await send(fork: true) }
+                        }
+                    }
+                    ForEach(approvals) { a in ApprovalCard(approval: a) }
+                    if approvals.isEmpty, chat.runnerState == nil, let live = chat.live, live.status == "needs_you" {
+                        MacWaitingBanner(text: waitingText(live.detail, app: chat.appId), where: whereText(live.owner))
+                    }
+                    composer
+                }
+                .padding(.horizontal, 10)
+                .padding(.top, 6)
+                .padding(.bottom, 6)
+                .readingColumn()
+                #if targetEnvironment(macCatalyst)
+                .padding(.bottom, 8)
+                .background(Color(.systemBackground).opacity(0.94))
+                #else
+                .background(.bar)
+                #endif
+            }
+        // Drop pictures anywhere on the chat (on a Mac: drag the screenshot thumbnail from the corner of the
+        // screen, or an image from Finder or a web page) and they join the message like pasted ones.
+        .onDrop(of: [.image, .fileURL], isTargeted: $dropping) { providers in takeDrop(providers) }
+        .overlay {
+            if dropping {
+                RoundedRectangle(cornerRadius: 16, style: .continuous)
+                    .strokeBorder(Color.accentColor, style: StrokeStyle(lineWidth: 2, dash: [8, 6]))
+                    .background(Color.accentColor.opacity(0.06), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+                    .overlay { Label("Drop to add to your message", systemImage: "photo.badge.plus").font(.headline) }
+                    .padding(10)
+                    .allowsHitTesting(false)
+            }
+        }
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            ToolbarItem(placement: .principal) {
+                VStack(spacing: 0) {
+                    Text(title).font(.subheadline.bold()).lineLimit(1)
+                    Text(subtitle).font(.caption2).foregroundStyle(.secondary).lineLimit(1)
+                }
+            }
+            ToolbarItemGroup(placement: .topBarTrailing) {
+                Menu {
+                    let modes = app.provider(chat.appId)?.modes ?? []
+                    if !modes.isEmpty {
+                        Picker(chat.appId == "opencode" ? "Agent" : "Permissions", selection: Binding(
+                            get: { chat.permissionMode ?? chat.summary?.permissionMode ?? app.provider(chat.appId)?.defaultMode ?? "default" },
+                            set: { m in Task { await chat.setMode(m) } })) {
+                            ForEach(modes) { Text($0.label).tag($0.id) }
+                        }
+                        .pickerStyle(.menu)
+                    }
+                    // Which model answers in this chat; applies from the next message.
+                    let models = (app.provider(chat.appId)?.models ?? []).filter { !$0.id.isEmpty && !$0.id.hasPrefix("profile:") }
+                    if !models.isEmpty {
+                        Picker("Model", systemImage: "cpu", selection: Binding(
+                            get: { chat.chosenModel ?? chat.model ?? chat.summary?.model ?? "" },
+                            set: { chat.chooseModel($0) })) {
+                            ForEach(models) { Text($0.label).tag($0.id) }
+                        }
+                        .pickerStyle(.menu)
+                    }
+                    Button("Rename", systemImage: "pencil") { newTitle = title; renaming = true }
+                    Button("Copy chat ID", systemImage: "doc.on.doc") {
+                        UIPasteboard.general.string = chat.id.replacingOccurrences(of: #"^(codex|opencode):"#, with: "", options: .regularExpression)
+                    }
+                    if chat.appId == "claude" {
+                        Button("Show on Mac", systemImage: "desktopcomputer.and.arrow.down") {
+                            Task { macMessage = await app.syncMac() }
+                        }
+                    }
+                    if chat.held {
+                        Button(chat.appId == "codex" ? "Let go so the Codex app can write" : "Hand back to the Mac", systemImage: "desktopcomputer") {
+                            Task { await chat.release() }
+                        }
+                    }
+                } label: { Image(systemName: "ellipsis.circle") }
+            }
+        }
+        .alert("Claude app on the Mac", isPresented: Binding(get: { macMessage != nil }, set: { if !$0 { macMessage = nil } })) {
+            Button("OK") { macMessage = nil }
+        } message: { Text(macMessage ?? "") }
+        .alert("Rename chat", isPresented: $renaming) {
+            TextField("Title", text: $newTitle)
+            Button("Cancel", role: .cancel) {}
+            Button("Save") { Task { await chat.rename(newTitle) } }
+        }
+        .onChange(of: picks) { _, items in Task { await loadPicks(items) } }
+        .onChange(of: text) { _, t in app.setDraft(chat.id, t) }
+        .task {
+            // Whatever was left in the box last time comes back.
+            if text.isEmpty, let d = app.drafts[chat.id] { text = d }
+            // Testing: `-demoImage` puts a sample photo and text in the box, to check the layout.
+            if ProcessInfo.processInfo.arguments.contains("-demoImage"), images.isEmpty {
+                let r = UIGraphicsImageRenderer(size: CGSize(width: 600, height: 1200)).image { c in
+                    UIColor.systemTeal.setFill(); c.fill(CGRect(x: 0, y: 0, width: 600, height: 1200))
+                    UIColor.white.setFill(); c.fill(CGRect(x: 60, y: 200, width: 480, height: 80))
+                }
+                addImages([r, r])
+                text = "Here's the screenshot, what's wrong with this?"
+            }
+        }
+        .onChange(of: app.showTools) { _, _ in chat.rebuild() }
+        .photosPicker(isPresented: $showLibrary, selection: $picks, maxSelectionCount: 6, matching: .images)
+        .fullScreenCover(isPresented: $showCamera) {
+            CameraPicker { img in addImages([img]) }.ignoresSafeArea()
+        }
+    }
+
+    /// Lazy rows are measured as they appear, so settle twice.
+    private func pinToBottom() {
+        // Scrolling to the last row makes it (and its real height) load; then settle on the true bottom.
+        if let last = chat.rows.last?.id { position.scrollTo(id: last, anchor: .bottom) } else { position.scrollTo(edge: .bottom) }
+        for delay in [0.1, 0.3, 0.7] {
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay) { if atBottom { position.scrollTo(edge: .bottom) } }
+        }
+    }
+
+    private var macWorkingText: String {
+        switch chat.live?.owner {
+        case "codex-app": "Running in the Codex app"
+        case "cli": "Running in a terminal"
+        default: "Running on the Mac"
+        }
+    }
+
+    private var subtitle: String {
+        var bits: [String] = []
+        if chat.appId != "claude" { bits.append(chat.appTitle) }
+        if let st = chat.runnerState { bits.append(st == "needs_you" ? "Needs you" : st == "idle" ? "Ready" : "Working") }
+        else if let live = chat.live {
+            let o = ownerLabel(live.owner)
+            bits.append(o.isEmpty ? statusLabel(live) : "\(statusLabel(live)) in \(o)")
+        }
+        if let m = chat.model ?? chat.summary?.model { bits.append(m.replacingOccurrences(of: "claude-", with: "")) }
+        bits.append(chat.summary?.shortPath ?? "")
+        return bits.filter { !$0.isEmpty }.joined(separator: " · ")
+    }
+
+    private var canSend: Bool {
+        !(text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && images.isEmpty)
+    }
+
+    private var composer: some View {
+        VStack(spacing: 8) {
+            // One box, as in the Claude and ChatGPT apps: photos on top, then the text, then + and Send.
+            VStack(alignment: .leading, spacing: 2) {
+                if !images.isEmpty {
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 10) {
+                            ForEach(images) { img in
+                                Image(uiImage: img.preview).resizable().scaledToFill()
+                                    .frame(width: 72, height: 72)
+                                    .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                                    .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).stroke(.quaternary))
+                                    .overlay(alignment: .topTrailing) {
+                                        Button { withAnimation(.snappy) { images.removeAll { $0.id == img.id } } } label: {
+                                            Image(systemName: "xmark.circle.fill").font(.system(size: 20)).symbolRenderingMode(.palette)
+                                                .foregroundStyle(.white, .black.opacity(0.7))
+                                        }
+                                        .padding(4)
+                                        .accessibilityLabel("Remove photo")
+                                    }
+                                    .transition(.scale.combined(with: .opacity))
+                            }
+                        }
+                        .padding(.horizontal, 12).padding(.top, 12).padding(.bottom, 2)
+                    }
+                }
+                ComposerField(text: $text, placeholder: "Message \(chat.appTitle)", onImages: { imgs in addImages(imgs) },
+                              onSubmit: { if canSend { Task { await send(fork: false) } } })
+                    .padding(.horizontal, 14)
+                    .padding(.top, images.isEmpty ? 4 : 0)
+                HStack(spacing: 8) {
+                    Menu {
+                        Button { showLibrary = true } label: { Label("Photo Library", systemImage: "photo.on.rectangle") }
+                        if UIImagePickerController.isSourceTypeAvailable(.camera) {
+                            Button { showCamera = true } label: { Label("Take Photo", systemImage: "camera") }
+                        }
+                        Button { pasteImages() } label: { Label("Paste Image", systemImage: "doc.on.clipboard") }
+                            .disabled(!UIPasteboard.general.hasImages)
+                    } label: {
+                        Image(systemName: "plus")
+                            .font(.system(size: 16, weight: .semibold))
+                            .foregroundStyle(.primary)
+                            .frame(width: 34, height: 34)
+                            .background(Color(.tertiarySystemFill), in: Circle())
+                    }
+                    .accessibilityLabel("Add photos")
+                    Spacer()
+                    sendButton
+                }
+                .padding(.horizontal, 8).padding(.bottom, 8)
+            }
+            .background(Color(.secondarySystemBackground), in: RoundedRectangle(cornerRadius: 24, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: 24, style: .continuous).stroke(Color(.separator).opacity(0.4), lineWidth: 0.5))
+        }
+        .animation(.snappy(duration: 0.25), value: images.count)
+    }
+
+    /// Send, or Stop while this phone's run is going and there's nothing typed (as in the Claude and ChatGPT apps).
+    @ViewBuilder private var sendButton: some View {
+        if chat.working && !canSend {
+            Button { Task { await chat.interrupt() } } label: {
+                Image(systemName: "stop.fill")
+                    .font(.system(size: 12, weight: .bold))
+                    .foregroundStyle(Color(.systemBackground))
+                    .frame(width: 34, height: 34)
+                    .background(Color(uiColor: .label), in: Circle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("Stop")
+        } else {
+            Button { Task { await send(fork: false) } } label: {
+                Image(systemName: "arrow.up").font(.system(size: 15, weight: .bold))
+                    .foregroundStyle(Color(.systemBackground))
+                    .frame(width: 34, height: 34)
+                    .background(canSend ? Color(uiColor: .label) : Color(uiColor: .systemGray3), in: Circle())
+            }
+            .buttonStyle(.plain)
+            .disabled(!canSend)
+            .accessibilityLabel("Send")
+        }
+    }
+
+    /// Images dropped on the chat: image data, or image files (a screenshot thumbnail drags its file).
+    private func takeDrop(_ providers: [NSItemProvider]) -> Bool {
+        var took = false
+        for p in providers {
+            if p.canLoadObject(ofClass: UIImage.self) {
+                took = true
+                _ = p.loadObject(ofClass: UIImage.self) { obj, _ in
+                    if let img = obj as? UIImage { DispatchQueue.main.async { addImages([img]) } }
+                }
+            } else if p.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier) {
+                took = true
+                _ = p.loadObject(ofClass: URL.self) { url, _ in
+                    guard let url, let img = UIImage(contentsOfFile: url.path) else { return }
+                    DispatchQueue.main.async { addImages([img]) }
+                }
+            }
+        }
+        return took
+    }
+
+    private func addImages(_ imgs: [UIImage]) {
+        let room = max(0, 8 - images.count)
+        let new = imgs.prefix(room).compactMap(pendingImage(from:))
+        guard !new.isEmpty else { return }
+        withAnimation(.snappy) { images.append(contentsOf: new) }
+    }
+
+    private func pasteImages() {
+        if let imgs = UIPasteboard.general.images, !imgs.isEmpty { addImages(imgs) }
+    }
+
+    /// Clears the box and shows the message at once; if the Mac turns it down, what was typed comes back.
+    private func send(fork: Bool) async {
+        let t = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        let imgs = images
+        guard !t.isEmpty || !imgs.isEmpty, !chat.sending else { return }
+        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+        text = ""; images = []
+        atBottom = true
+        pinToBottom()
+        let cid = fork ? UUID().uuidString : clientId
+        if let newId = await chat.send(t, images: imgs, fork: fork, clientId: cid) {
+            clientId = UUID().uuidString
+            if newId != chat.id {
+                await app.refresh()
+                app.path = [newId]
+            }
+        } else {
+            if text.isEmpty { text = t }
+            if images.isEmpty { images = imgs }
+        }
+    }
+
+    private func loadPicks(_ items: [PhotosPickerItem]) async {
+        guard !items.isEmpty else { return }
+        var imgs: [UIImage] = []
+        for item in items {
+            if let data = try? await item.loadTransferable(type: Data.self), let img = UIImage(data: data) { imgs.append(img) }
+        }
+        addImages(imgs)
+        picks = []
+    }
+}
+
+final class GeoBox { var last: ScrollGeometry? }
+
+/// The chat is stopped on a prompt in the Mac app or a terminal, which can't be answered from here.
+private struct MacWaitingBanner: View {
+    let text: String
+    let `where`: String
+
+    var body: some View {
+        HStack(alignment: .top, spacing: 10) {
+            Image(systemName: "exclamationmark.circle.fill").foregroundStyle(Color.needsYou).font(.title3)
+            VStack(alignment: .leading, spacing: 2) {
+                Text("\(text) \(`where`)").font(.subheadline.weight(.semibold))
+                Text("Answer it on the Mac. Once it's answered, you can keep going here.").font(.caption).foregroundStyle(.secondary)
+            }
+            Spacer(minLength: 0)
+        }
+        .padding(12)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Color.needsYou.opacity(0.10), in: RoundedRectangle(cornerRadius: 14))
+        .overlay(RoundedRectangle(cornerRadius: 14).stroke(Color.needsYou.opacity(0.5)))
+    }
+}
+
+private struct NoticeView: View {
+    let text: String
+    let canFork: Bool
+    let dismiss: () -> Void
+    let fork: () -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(alignment: .top) {
+                Text(text).font(.footnote)
+                Spacer()
+                Button(action: dismiss) { Image(systemName: "xmark").font(.caption) }.foregroundStyle(.secondary)
+            }
+            if canFork {
+                Button("Send as a separate copy instead", action: fork).font(.footnote.bold())
+            }
+        }
+        .padding(10)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Color(.secondarySystemBackground), in: RoundedRectangle(cornerRadius: 12))
+    }
+}
+
+// MARK: - Messages
+
+struct MessageRow: View {
+    let item: Item
+    let result: Item?
+    var photos: [UIImage] = []
+
+    var body: some View {
+        switch item.kind {
+        case "user":
+            HStack {
+                Spacer(minLength: 48)
+                VStack(alignment: .trailing, spacing: 6) {
+                    if !photos.isEmpty {
+                        HStack(spacing: 6) {
+                            ForEach(Array(photos.enumerated()), id: \.offset) { _, img in
+                                Image(uiImage: img).resizable().scaledToFill()
+                                    .frame(width: photos.count == 1 ? 180 : 96, height: photos.count == 1 ? 180 : 96)
+                                    .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+                            }
+                        }
+                    } else if let n = item.images, n > 0 {
+                        Label("\(n) photo\(n > 1 ? "s" : "")", systemImage: "photo").font(.caption).foregroundStyle(.secondary)
+                            .padding(.horizontal, 12).padding(.vertical, 6)
+                            .background(Color(.tertiarySystemFill), in: Capsule())
+                    }
+                    if let t = item.text, !t.isEmpty {
+                        Text(t).textSelection(.enabled)
+                            .padding(.horizontal, 14).padding(.vertical, 9)
+                            .background(Color(.tertiarySystemFill), in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+                    }
+                    if item.pending {
+                        Text("Sending…").font(.caption2).foregroundStyle(.secondary)
+                    }
+                }
+                .opacity(item.pending ? 0.6 : 1)
+                .animation(.easeOut(duration: 0.2), value: item.pending)
+            }
+        case "assistant":
+            MarkdownView(text: item.text ?? "")
+        case "tool":
+            ToolRow(item: item, result: result)
+        case "system":
+            Text(item.text ?? "").font(.caption).foregroundStyle(.secondary).frame(maxWidth: .infinity)
+        default:
+            EmptyView()
+        }
+    }
+}
+
+struct ToolRow: View {
+    let item: Item
+    let result: Item?
+    @State private var open = false
+
+    private var shortName: String {
+        let n = item.name ?? "Tool"
+        if n.hasPrefix("mcp__"), let last = n.components(separatedBy: "__").last { return last }
+        return n
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            Button { withAnimation(.snappy(duration: 0.2)) { open.toggle() } } label: {
+                HStack(spacing: 8) {
+                    Text(shortName).font(.caption.bold()).foregroundStyle(.primary)
+                    Text((item.summary ?? "").components(separatedBy: "\n").first ?? "")
+                        .font(.system(.caption, design: .monospaced)).foregroundStyle(.secondary).lineLimit(1)
+                    Spacer(minLength: 4)
+                    if let r = result {
+                        Image(systemName: r.isError == true ? "exclamationmark.triangle.fill" : "checkmark")
+                            .font(.caption2).foregroundStyle(r.isError == true ? Color.red : Color.secondary)
+                    } else {
+                        ProgressView().controlSize(.mini)
+                    }
+                }
+                .padding(.horizontal, 10).padding(.vertical, 7)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            if open {
+                Divider()
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text(item.summary ?? "").font(.system(.caption2, design: .monospaced))
+                        if let r = result?.text, !r.isEmpty {
+                            Divider()
+                            Text(r).font(.system(.caption2, design: .monospaced)).foregroundStyle(.secondary)
+                        }
+                    }
+                    .textSelection(.enabled)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(10)
+                }
+                .frame(maxHeight: 300)
+            }
+        }
+        .background(Color(.secondarySystemBackground).opacity(0.6), in: RoundedRectangle(cornerRadius: 10))
+        .overlay(RoundedRectangle(cornerRadius: 10).stroke(.quaternary))
+    }
+}
+
+extension View {
+    /// On a Mac the chat reads like Claude's: a centered column about two-thirds of the window wide
+    /// (never narrower than 560 points or wider than 880). On iPhone it fills the screen as before.
+    @ViewBuilder func readingColumn() -> some View {
+        #if targetEnvironment(macCatalyst)
+        self.containerRelativeFrame(.horizontal) { w, _ in min(w - 24, min(880, max(560, w * 0.68))) }
+            .frame(maxWidth: .infinity)
+        #else
+        self
+        #endif
+    }
+}
