@@ -286,6 +286,8 @@ private struct ChatContent: View {
         .onChange(of: calling) { _, on in
             if !on { chat.connect(); Task { await chat.load() } }
         }
+        // Replies in the app's own typeface: Claude's serif, Codex's sans, Forge's own sizes.
+        .environment(\.chatTypography, ChatTypography(app: chat.appId))
     }
 
     /// Lazy rows are measured as they appear, so settle twice.
