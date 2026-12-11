@@ -354,7 +354,7 @@ final class ChatModel {
         }
     }
 
-    /// "now" stops the Mac's turn and sends what's waiting; "cancel" drops one waiting message.
+    /// "now" stops the Mac's turn and sends what's waiting; "retry" tries a failed one again; "cancel" drops one.
     func waitingAction(_ action: String, qid: String? = nil) async {
         guard let api = app.api else { return }
         var body: [String: Any] = ["do": action]

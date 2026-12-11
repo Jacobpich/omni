@@ -1,6 +1,9 @@
 // The server itself, run for real in a throwaway home folder (see server-helper.mjs).
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
+import crypto from 'node:crypto';
+import os from 'node:os';
 import { startServer } from './server-helper.mjs';
 
 test('a WebSocket upgrade with a broken address is refused with 400, and the server stays up', async () => {
@@ -18,4 +21,61 @@ test('a WebSocket upgrade with a broken address is refused with 400, and the ser
     assert.match(await srv.raw('GET /api/voice/forge HTTP/1.1\r\nHost: a\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n'), /^HTTP\/1\.1 401 /);
     assert.ok(srv.alive());
   } finally { await srv.stop(); }
+});
+
+// ---------- messages waiting for the Mac ----------
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+async function until(check, ms = 20000) {
+  const end = Date.now() + ms;
+  for (;;) {
+    const v = await check();
+    if (v) return v;
+    if (Date.now() > end) throw new Error('timed out');
+    await sleep(250);
+  }
+}
+/** A process standing in for Claude Code on the Mac; `stubborn` ignores SIGTERM, so Omni can't take its chat. */
+function macProcess(stubborn) {
+  return spawn('/bin/sh', ['-c', `${stubborn ? "trap '' TERM; " : ''}while :; do sleep 1; done`], { stdio: 'ignore' });
+}
+
+test('a waiting message that fails leaves the queue, shows as failed with its text, and never blocks later sends', { timeout: 60000 }, async () => {
+  const id = crypto.randomUUID();
+  const srv = await startServer({ sessions: { [id]: { title: 'Waiting test', cwd: os.tmpdir(), createdAt: Date.now() } } });
+  const mac = macProcess(true);
+  const sse = await srv.listen(id);
+  try {
+    srv.macChat(id, mac.pid, 'busy');
+    // Working on the Mac: both wait there.
+    const a = await srv.post(`/api/sessions/${id}/send`, { text: 'first message' });
+    assert.equal(a.status, 200); assert.equal(a.body.waiting, true);
+    const b = await srv.post(`/api/sessions/${id}/send`, { text: 'second message' });
+    assert.equal(b.body.waiting, true);
+    // The Mac's turn ends, but the chat can't be taken from it (the process won't quit): delivery fails.
+    srv.macChat(id, mac.pid, 'idle');
+    const list = await until(async () => { const w = (await srv.get(`/api/sessions/${id}`)).body.waiting; return w.length === 2 && w.every((x) => x.failed) && w; });
+    assert.deepEqual(list.map((x) => [x.text, x.failed]), [['first message', true], ['second message', true]]);
+    assert.match(list[0].error, /release/);
+    // The phone and the web page heard about it over SSE.
+    const told = sse.events.filter((e) => e.event === 'waiting' && e.data.id === id).at(-1);
+    assert.deepEqual(told.data.items.map((x) => [x.text, x.failed]), [['first message', true], ['second message', true]]);
+
+    // The chat is free on the Mac now. A new message goes straight out: the failed ones don't make it queue.
+    mac.kill('SIGKILL');
+    await until(async () => !(await srv.get(`/api/sessions/${id}`)).body.session.live);
+    const c = await srv.post(`/api/sessions/${id}/send`, { text: 'third message' });
+    assert.equal(c.status, 200, c.text);
+    assert.equal(c.body.id, id);
+    assert.equal(c.body.waiting, undefined);
+
+    // Dismiss one, retry the other.
+    assert.equal((await srv.post(`/api/sessions/${id}/waiting`, { do: 'dismiss', qid: list[1].qid })).status, 200);
+    assert.deepEqual((await srv.get(`/api/sessions/${id}`)).body.waiting.map((x) => x.text), ['first message']);
+    const r = await srv.post(`/api/sessions/${id}/waiting`, { do: 'retry', qid: list[0].qid });
+    assert.equal(r.status, 200, r.text);
+    assert.deepEqual((await srv.get(`/api/sessions/${id}`)).body.waiting, []);
+    assert.equal((await srv.post(`/api/sessions/${id}/waiting`, { do: 'retry', qid: list[0].qid })).status, 404);
+    assert.ok(srv.alive(), srv.log());
+  } finally { sse.close(); mac.kill('SIGKILL'); await srv.stop(); }
 });

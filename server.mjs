@@ -876,9 +876,30 @@ class Runner {
 // A message sent while the chat is working in the Claude app or a terminal on the Mac waits here (on the Mac,
 // so leaving the chat on the phone doesn't lose it) and goes out as soon as that turn ends. "Send now" stops
 // the Mac's turn and sends it; Cancel drops it.
-const waitingMsgs = new Map(); // chat id -> [{ qid, text, images, at, model, permissionMode, error }]
-const waitingList = (id) => (waitingMsgs.get(id) || []).map(({ qid, text, images, at, error }) => ({ qid, text, images: images?.length || 0, at, error: error || null }));
+// A message that couldn't be delivered leaves the queue at once, so it never holds up later sends. It stays in
+// the chat's list as failed, with its text, for the person to Retry or dismiss.
+const waitingMsgs = new Map(); // chat id -> [{ qid, text, images, at, model, permissionMode }], still to go
+const failedMsgs = new Map();  // chat id -> [{ qid, text, images, at, model, permissionMode, error }], couldn't go
+const waitingList = (id) => [
+  ...(failedMsgs.get(id) || []).map(({ qid, text, images, at, error }) => ({ qid, text, images: images?.length || 0, at, error, failed: true })),
+  ...(waitingMsgs.get(id) || []).map(({ qid, text, images, at }) => ({ qid, text, images: images?.length || 0, at, error: null, failed: false })),
+];
 function emitWaiting(id) { emit('waiting', { id, items: waitingList(id) }, id); }
+const setList = (map, id, list) => { if (list.length) map.set(id, list); else map.delete(id); };
+/// Puts failed messages (all of them, or the one with `qid`) back at the front of the queue, oldest first.
+function requeueFailed(id, qid) {
+  const failed = failedMsgs.get(id) || [];
+  const back = failed.filter((q) => !qid || q.qid === qid).map(({ error, ...q }) => q);
+  if (!back.length) return 0;
+  setList(failedMsgs, id, failed.filter((q) => qid && q.qid !== qid));
+  waitingMsgs.set(id, [...back, ...(waitingMsgs.get(id) || [])]);
+  return back.length;
+}
+/// Drops a waiting or failed message.
+function dropWaiting(id, qid) {
+  setList(waitingMsgs, id, (waitingMsgs.get(id) || []).filter((q) => q.qid !== qid));
+  setList(failedMsgs, id, (failedMsgs.get(id) || []).filter((q) => q.qid !== qid));
+}
 let waitingT = null, delivering = false;
 function watchWaiting() { if (!waitingT) waitingT = setInterval(deliverWaiting, 2000); }
 async function deliverWaiting() {
@@ -889,7 +910,6 @@ async function deliverWaiting() {
     const live = liveProcesses();
     for (const [id, list] of [...waitingMsgs]) {
       if (!list.length) { waitingMsgs.delete(id); continue; }
-      if (list.some((q) => q.error)) continue;               // a failed one waits for Send now
       // Claude Code's own status: 'busy' while it works, 'waiting' on a prompt in the Mac app.
       const st = live.get(id)?.status;
       if (st === 'busy' || st === 'waiting') continue;
@@ -897,11 +917,14 @@ async function deliverWaiting() {
     }
   } finally { delivering = false; }
 }
-/** Sends a chat's waiting messages, in order. `stopMac` stops a turn still running on the Mac first. */
+/**
+ * Sends a chat's waiting messages, in order. `stopMac` stops a turn still running on the Mac first. If they
+ * can't go, they move to the chat's failed list (out of the queue) and the error is returned; null when sent.
+ */
 async function sendWaiting(id, stopMac) {
-  const list = waitingMsgs.get(id) || [];
-  if (!list.length) return;
   while (starting.has(id)) await starting.get(id);
+  const list = waitingMsgs.get(id) || [];
+  if (!list.length) return null;
   let release; starting.set(id, new Promise((r) => { release = r; }));
   waitingMsgs.delete(id);
   try {
@@ -916,9 +939,12 @@ async function sendWaiting(id, stopMac) {
       rest = list.slice(1);
     }
     for (const q of rest) r.send(q.text, q.images);
+    return null;
   } catch (e) {
     const message = e?.body?.message || e?.body?.error || e?.message || String(e);
-    waitingMsgs.set(id, [...list.map((q, i) => (i === 0 ? { ...q, error: message } : q)), ...(waitingMsgs.get(id) || [])]);
+    console.log(`chat ${id}: ${list.length} waiting message${list.length > 1 ? 's' : ''} couldn't be sent: ${message}`);
+    failedMsgs.set(id, [...(failedMsgs.get(id) || []), ...list.map((q) => ({ ...q, error: message }))]);
+    return message;
   } finally {
     starting.delete(id); release();
     emitWaiting(id);
@@ -1582,17 +1608,21 @@ code{word-break:break-all;font-size:12px;color:#a29f94;display:block;max-width:3
       return send(res, 200, { session: s || { id }, items, total: all.length, offset, runner: r ? { state: r.state, permissionMode: r.permissionMode, model: r.model, partial: r.partial } : null, waiting: waitingList(id) });
     }
     if (action === 'waiting' && req.method === 'POST') {
-      // { qid, do: 'cancel' } drops a waiting message; { do: 'now' } stops the Mac's turn and sends them all.
+      // { qid, do: 'cancel' } (or 'dismiss') drops a waiting or failed message. { do: 'now' } stops the Mac's
+      // turn and sends them all, failed ones too. { qid, do: 'retry' } tries a failed one again: it waits for
+      // the Mac's turn to end if one's still going, else it goes now.
       const b = await body(req);
-      if (b.do === 'cancel') {
-        const left = (waitingMsgs.get(id) || []).filter((q) => q.qid !== b.qid);
-        if (left.length) waitingMsgs.set(id, left); else waitingMsgs.delete(id);
+      if (b.do === 'cancel' || b.do === 'dismiss') {
+        dropWaiting(id, b.qid);
         emitWaiting(id);
         return send(res, 200, { ok: true });
       }
-      if (b.do === 'now') {
-        await sendWaiting(id, true);
-        const failed = waitingMsgs.get(id)?.[0]?.error;
+      if (b.do === 'now' || b.do === 'retry') {
+        if (b.do === 'retry' && !requeueFailed(id, b.qid)) return send(res, 404, { error: 'That message is gone.' });
+        if (b.do === 'now') requeueFailed(id);
+        const st = liveProcesses().get(id)?.status;
+        if (b.do === 'retry' && (st === 'busy' || st === 'waiting')) { emitWaiting(id); watchWaiting(); return send(res, 200, { ok: true, waiting: true }); }
+        const failed = await sendWaiting(id, b.do === 'now');
         return failed ? send(res, 500, { error: failed }) : send(res, 200, { ok: true });
       }
       return send(res, 400, { error: 'Unknown action' });
@@ -1625,8 +1655,8 @@ code{word-break:break-all;font-size:12px;color:#a29f94;display:block;max-width:3
         const fresh = await sessionIndex(true);
         const cur = fresh.find(x => x.id === id) || s;
         if (!cur) return send(res, 404, { error: 'Unknown chat' });
-        // Working on the Mac: the message waits on the Mac and goes out when that turn ends
-        // (or earlier messages are still waiting, so this one lines up behind them).
+        // Working on the Mac: the message waits on the Mac and goes out when that turn ends (or earlier messages
+        // are still waiting, so this one lines up behind them; failed ones aren't waiting and don't count).
         if (!b.fork && b.wait !== false && ((cur.live && cur.live.owner !== 'remote' && (cur.live.status === 'running' || cur.live.status === 'needs_you')) || waitingMsgs.get(id)?.length)) {
           const q = { qid: crypto.randomUUID(), text: b.text || '', images: b.images || [], at: Date.now(), model: b.model, permissionMode: b.permissionMode };
           waitingMsgs.set(id, [...(waitingMsgs.get(id) || []), q]);

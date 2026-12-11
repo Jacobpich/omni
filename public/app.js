@@ -815,17 +815,21 @@ async function sendMessage(extra) {
   } finally { $('#sendBtn').disabled = false; }
 }
 // Messages sent while the chat was working on the Mac wait there and go out when that turn ends.
+// One that couldn't be sent is out of the queue: it shows with why, its text kept, to Retry or Dismiss.
 function renderWaiting() {
-  const w = S.waiting || [];
-  if (!w.length) { if ($('#notice').dataset.waiting) { delete $('#notice').dataset.waiting; hideNotice(); } return; }
-  const err = w.find((x) => x.error)?.error;
-  showNotice(`${w.length === 1 ? 'Your message' : `${w.length} messages`} will send when ${appName(S.current)} finishes on the Mac:` +
-    w.map((x) => `<div class="btns"><span style="flex:1">${esc(x.text || '(photos)')}</span><button data-cancel="${esc(x.qid)}">Cancel</button></div>`).join('') +
-    (err ? `<div>Couldn't send: ${esc(err)}</div>` : '') +
-    `<div class="btns"><button class="primary" id="sendNowBtn">Stop the Mac and send now</button></div>`, !!err);
+  const all = S.waiting || [];
+  if (!all.length) { if ($('#notice').dataset.waiting) { delete $('#notice').dataset.waiting; hideNotice(); } return; }
+  const failed = all.filter((x) => x.failed ?? !!x.error), w = all.filter((x) => !(x.failed ?? !!x.error));
+  showNotice(failed.map((x) => `<div>Couldn't send: ${esc(x.error || 'unknown error')}</div>
+      <div class="btns"><span style="flex:1">${esc(x.text || '(photos)')}</span><button data-cancel="${esc(x.qid)}">Dismiss</button><button class="primary" data-retry="${esc(x.qid)}">Retry</button></div>`).join('') +
+    (w.length ? `${w.length === 1 ? 'Your message' : `${w.length} messages`} will send when ${appName(S.current)} finishes on the Mac:` +
+      w.map((x) => `<div class="btns"><span style="flex:1">${esc(x.text || '(photos)')}</span><button data-cancel="${esc(x.qid)}">Cancel</button></div>`).join('') +
+      `<div class="btns"><button class="primary" id="sendNowBtn">Stop the Mac and send now</button></div>` : ''), failed.length > 0);
   $('#notice').dataset.waiting = '1';
   const id = S.current.id;
-  $('#sendNowBtn').onclick = () => api(`/api/sessions/${enc(id)}/waiting`, { body: { do: 'now' } }).catch((e) => showNotice(esc(e.message), true));
+  const act = (body) => api(`/api/sessions/${enc(id)}/waiting`, { body }).catch((e) => showNotice(esc(e.message), true));
+  if ($('#sendNowBtn')) $('#sendNowBtn').onclick = () => act({ do: 'now' });
+  for (const b of $('#notice').querySelectorAll('[data-retry]')) b.onclick = () => act({ do: 'retry', qid: b.dataset.retry });
   for (const b of $('#notice').querySelectorAll('[data-cancel]')) b.onclick = () => api(`/api/sessions/${enc(id)}/waiting`, { body: { do: 'cancel', qid: b.dataset.cancel } }).catch(() => {});
 }
 function showNotice(html, err) { const n = $('#notice'); n.innerHTML = html; n.classList.toggle('err', !!err); n.classList.remove('hidden'); }

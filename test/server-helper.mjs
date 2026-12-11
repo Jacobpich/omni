@@ -72,6 +72,31 @@ export async function startServer({ config = {}, sessions = {}, env = {} } = {})
       s.on('end', done); s.on('error', done); s.on('close', done);
       s.write(text);
     }),
+    /** Listens to /api/events (for one chat with `session`); `events` fills with { event, data } as they come. */
+    async listen(session) {
+      const ac = new AbortController();
+      const res = await fetch(`${base}/api/events${session ? `?session=${encodeURIComponent(session)}` : ''}`, { headers: { 'x-token': token }, signal: ac.signal });
+      const events = [];
+      (async () => {
+        let buf = '';
+        try {
+          for await (const chunk of res.body) {
+            buf += Buffer.from(chunk).toString();
+            let i;
+            while ((i = buf.indexOf('\n\n')) >= 0) {
+              const block = buf.slice(0, i); buf = buf.slice(i + 2);
+              const ev = block.match(/^event: (.+)$/m)?.[1], data = block.match(/^data: (.+)$/m)?.[1];
+              if (ev && data) events.push({ event: ev, data: JSON.parse(data) });
+            }
+          }
+        } catch {}
+      })();
+      return { events, close: () => ac.abort() };
+    },
+    /** A Claude Code process "on the Mac" for chat `id`, as Claude Code records it in ~/.claude/sessions. */
+    macChat(id, pid, status) {
+      fs.writeFileSync(path.join(home, '.claude', 'sessions', `${pid}.json`), JSON.stringify({ sessionId: id, pid, status, entrypoint: 'cli', updatedAt: Date.now() }));
+    },
     async stop() {
       if (srv.alive()) { proc.kill('SIGKILL'); await new Promise((r) => proc.once('exit', r)); }
       fs.rmSync(home, { recursive: true, force: true });

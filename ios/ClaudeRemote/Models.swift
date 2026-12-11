@@ -153,12 +153,15 @@ struct TranscriptResponse: Codable {
 }
 
 /// A message sent while the chat was working on the Mac; the Mac sends it when that turn ends.
+/// `failed`: it couldn't be sent (`error` says why). It's out of the queue, kept to Retry or dismiss.
 struct WaitingMessage: Codable, Identifiable, Hashable {
     var qid: String
     var text: String
     var images: Int?
     var error: String?
+    var failed: Bool?
     var id: String { qid }
+    var didFail: Bool { failed ?? (error != nil) }
 }
 struct WaitingEvent: Codable { var id: String; var items: [WaitingMessage] }
 
