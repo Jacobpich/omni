@@ -10,6 +10,7 @@ import readline from 'node:readline';
 import { spawn, execFile } from 'node:child_process';
 import { Feed, clip, oneLine, genericToolSummary, saveUpload, HttpError, HOME, sleep, projectOf, isScratchFolder, readHead } from './common.mjs';
 import { codexRequest, shellText } from './decisions.mjs';
+import { codexAgents } from './subagents.mjs';
 
 const CODEX_HOME = process.env.CODEX_HOME || path.join(HOME, '.codex');
 const FORGE_HOME = process.env.FORGE_HOME || path.join(HOME, '.forge');
@@ -264,6 +265,7 @@ export class CodexProvider {
     this.locks = { at: 0, map: new Map(), running: null };
     this.cmdCache = new Map();
     this.parents = new Map();   // threadId -> the thread it was forked or spawned from (or null)
+    this.extra = new Map();     // threads read on their own (sub-agents' threads), which the chat list leaves out
     this.runners = new Map();   // threadId -> CodexRunner
     this.starting = new Map();
     this.cache = new Map();     // threadId -> { turns: Map, order: [], items, loaded, stamp }
@@ -400,10 +402,11 @@ export class CodexProvider {
 
   async thread(tid) {
     if (!this.threads.has(tid)) await this.list().catch(() => {});
-    let t = this.threads.get(tid) || this.runners.get(tid)?.thread;
+    let t = this.threads.get(tid) || this.runners.get(tid)?.thread || this.extra.get(tid);
     if (!t) {
       try { t = (await (await this.readerRpc()).call('thread/read', { threadId: tid }))?.thread; } catch {}
-      if (t) this.threads.set(tid, t);
+      if (t?.parentThreadId) { this.extra.set(tid, t); if (this.extra.size > 50) this.extra.delete(this.extra.keys().next().value); }
+      else if (t) this.threads.set(tid, t);
     }
     return t;
   }
@@ -443,7 +446,10 @@ export class CodexProvider {
     })();
     try { return await c.loading; } catch (e) { this.cache.delete(tid); throw e; } finally { c.loading = null; }
   }
-  rebuild(c) { c.items = c.order.flatMap((id) => normalizeTurn(c.turns.get(id))); }
+  rebuild(c) {
+    c.items = c.order.flatMap((id) => normalizeTurn(c.turns.get(id)));
+    c.agents = codexAgents(c.order.map((id) => c.turns.get(id)));
+  }
 
   /** Re-reads the newest turns (cheap) and merges them in. */
   async refreshRecent(tid) {
@@ -456,7 +462,7 @@ export class CodexProvider {
       c.turns.set(turn.id, turn);
     }
     this.rebuild(c);
-    const t = this.threads.get(tid) || this.runners.get(tid)?.thread;
+    const t = this.threads.get(tid) || this.runners.get(tid)?.thread || this.extra.get(tid);
     if (t) c.stamp = this.stamp(t);
     return c.items;
   }
@@ -467,7 +473,7 @@ export class CodexProvider {
     if (f.refreshT) return;
     f.refreshT = setTimeout(async () => {
       f.refreshT = null;
-      try { f.feed.update(await this.refreshRecent(tid)); } catch (e) { console.error(`${this.id} refresh`, tid, e.message); }
+      try { f.feed.update(await this.refreshRecent(tid)); this.emitAgents(tid, f); } catch (e) { console.error(`${this.id} refresh`, tid, e.message); }
     }, ms);
   }
 
@@ -480,7 +486,7 @@ export class CodexProvider {
     // Chats driven elsewhere (Codex app, terminal) are followed through their saved history.
     f.timer = setInterval(async () => {
       if (this.rpcFor(tid)) return; // our own runner reports changes as they happen
-      const t = this.threads.get(tid);
+      const t = this.threads.get(tid) || this.extra.get(tid);
       const c = this.cache.get(tid);
       if (!t || !c?.loaded) return;
       const s = this.stamp(t);
@@ -511,7 +517,26 @@ export class CodexProvider {
     return {
       session: this.summary(t, await this.lockMap()), items: offset ? all.slice(offset) : all, total: all.length, offset,
       runner: r && !r.closed ? { state: r.pending.size ? 'needs_you' : r.state, model: r.model, permissionMode: r.mode, partial: r.partial } : null,
+      agents: c.agents || [], activity: null,
     };
+  }
+
+  /** A sub-agent's thread, read only, with what its row in the parent chat shows. */
+  async readAgent(parent, agentTid, limit) {
+    const pc = this.cache.get(parent)?.loaded ? this.cache.get(parent) : await this.load(parent).catch(() => null);
+    const agent = (pc?.agents || []).find((a) => a.agentId === agentTid);
+    if (!agent) throw new HttpError(404, { error: 'No such agent' });
+    const r = await this.read(agentTid, limit);
+    return { agent, items: r.items, total: r.total, offset: r.offset, stream: this.prefix + agentTid, agents: r.agents };
+  }
+
+  /** The parent chat's agent rows follow its sub-agents as they start and finish. */
+  emitAgents(tid, f) {
+    const agents = this.cache.get(tid)?.agents || [];
+    const key = JSON.stringify(agents.map((a) => [a.state, a.summary]));
+    if (!agents.length || key === f.agentsKey) return;
+    f.agentsKey = key;
+    this.ctx.emit('agents', { id: this.prefix + tid, agents, activity: null }, this.prefix + tid);
   }
 
   // ---------- running chats ----------
@@ -888,8 +913,13 @@ export function normalizeTurn(turn) {
         items.push({ kind: 'tool_result', uuid, toolUseId: it.id, isError: false, text: '' });
         break;
       case 'collabAgentToolCall':
+        // A spawned agent gets a row of its own (keyed by its thread); other calls to agents are tool steps.
+        if (it.tool === 'spawnAgent' && it.receiverThreadIds?.length) { for (const tid of it.receiverThreadIds) items.push({ kind: 'agent', uuid: `${uuid}:${tid}`, id: tid, name: 'Agent', summary: oneLine(it.prompt || 'Agent', 100) }); break; }
         items.push({ kind: 'tool', uuid, id: it.id, name: 'Agent', summary: clip(it.prompt || String(it.tool || ''), 1500) });
         if (it.status && it.status !== 'inProgress') items.push({ kind: 'tool_result', uuid, toolUseId: it.id, isError: it.status === 'failed', text: '' });
+        break;
+      case 'subAgentActivity':
+        if (it.kind === 'started' && it.agentThreadId) items.push({ kind: 'agent', uuid, id: it.agentThreadId, name: 'Agent', summary: it.agentPath || 'Agent' });
         break;
       case 'contextCompaction':
         items.push({ kind: 'system', uuid, text: 'Conversation compacted' });

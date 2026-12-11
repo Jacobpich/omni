@@ -27,6 +27,7 @@ import { findClaudeFolders } from './providers/claude-folders.mjs';
 import { Suggestions, textKey } from './providers/suggest.mjs';
 import { kindOf, claudeDecision, claudeForm, formResult } from './providers/decisions.mjs';
 import { ForgeVoice, refuseUpgrade } from './providers/voice.mjs';
+import { AgentTracker, AGENT_TOOLS, honestStatus } from './providers/subagents.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const HOME = os.homedir();
@@ -267,7 +268,7 @@ const clients = new Set(); // {res, session}
 function emit(event, data, sessionId = null) {
   const line = `event: ${event}\ndata: ${JSON.stringify(data)}\n\n`;
   for (const c of clients) {
-    if (sessionId === null || c.session === sessionId || event === 'approval') c.res.write(line);
+    if (sessionId === null || c.session === sessionId || c.stream === sessionId || event === 'approval') c.res.write(line);
   }
 }
 setInterval(() => { for (const c of clients) c.res.write(': ping\n\n'); }, 20000);
@@ -288,7 +289,7 @@ function liveProcesses() {
       const id = acct.prefix + rec.sessionId;
       const prev = out.get(id);
       if (prev && prev.updatedAt > (rec.updatedAt || 0)) continue;
-      out.set(id, { pid: rec.pid, status: rec.status || 'idle', waitingFor: rec.waitingFor || null, since: rec.statusUpdatedAt || 0, entrypoint: rec.entrypoint || '', updatedAt: rec.updatedAt || 0, name: rec.name });
+      out.set(id, { pid: rec.pid, status: rec.status || 'idle', waitingFor: rec.waitingFor || null, since: rec.statusUpdatedAt || 0, entrypoint: rec.entrypoint || '', updatedAt: rec.updatedAt || 0, name: rec.name, startedAt: rec.startedAt || 0 });
     }
   }
   return out;
@@ -395,11 +396,12 @@ async function claudeIndex() {
   for (const s of byId.values()) {
     const runner = runners.get(s.id);
     const lp = live.get(s.id);
-    if (runner && !runner.closed) s.live = { owner: 'remote', status: runner.state };
+    if (runner && !runner.closed) s.live = { owner: 'remote', status: runner.state, ...runner.bgInfo() };
     else if (lp) s.live = { owner: lp.entrypoint.includes('desktop') ? 'desktop' : 'cli', pid: lp.pid, since: lp.since || null,
       // Claude writes "waiting" (with what for: a permission dialog, a question…) when it's stopped on the person.
       status: lp.status === 'busy' ? 'running' : lp.status === 'waiting' ? 'needs_you' : 'idle', detail: lp.status === 'waiting' ? lp.waitingFor : null };
     else s.live = null;
+    if (lp && s.live?.status === 'running' && s.live.owner !== 'remote') honestLive(s.live, s.id, lp, s.cwd);
     if ((runner?.pending.size || pendingApprovals(s.id)) && s.live) s.live.status = 'needs_you';
     s.permissionMode = (runner && !runner.closed && runner.permissionMode) || chatModes()[s.id] || s.permissionMode || null;
     if (s.title) s.title = String(s.title).replace(/\s+/g, ' ').slice(0, 140);
@@ -501,7 +503,7 @@ function normalize(messages) {
     } else if (m.type === 'assistant') {
       for (const c of content) {
         if (c.type === 'text' && c.text?.trim()) items.push({ kind: 'assistant', uuid: m.uuid, text: c.text });
-        else if (c.type === 'tool_use') items.push({ kind: 'tool', uuid: m.uuid, id: c.id, name: c.name, summary: clip(toolSummary(c.name, c.input), 1500) });
+        else if (c.type === 'tool_use') items.push({ kind: AGENT_TOOLS.has(c.name) ? 'agent' : 'tool', uuid: m.uuid, id: c.id, name: c.name, summary: clip(toolSummary(c.name, c.input), 1500) });
       }
     }
   }
@@ -510,8 +512,8 @@ function normalize(messages) {
 
 // Incremental JSONL reader: only new bytes are parsed after the first read.
 const tcache = new Map(); // id -> { file, offset, rest: Buffer, items, toolIdx }
-function entryToMessage(d) {
-  if (!d || d.isSidechain || d.isMeta || d.isCompactSummary) return null;
+function entryToMessage(d, sidechain = false) {
+  if (!d || (d.isSidechain && !sidechain) || d.isMeta || d.isCompactSummary) return null;
   // Slash commands run on the chat (e.g. a model switch from the phone) show as a small note, not as your message.
   if (d.type === 'user' && typeof d.message?.content === 'string') {
     const c = d.message.content.trim();
@@ -525,6 +527,7 @@ function entryToMessage(d) {
   if (d.type === 'attachment' && d.attachment?.type === 'queued_command' && d.attachment.commandMode === 'prompt') {
     const p = d.attachment.prompt;
     if (typeof p !== 'string' && !Array.isArray(p)) return null;
+    if (!sidechain && typeof p === 'string' && p.trimStart().startsWith('<agent-message')) return null;   // a sub-agent's report, shown on its row
     return { type: 'user', uuid: d.uuid, message: { role: 'user', content: p }, parent_tool_use_id: null };
   }
   if (d.type === 'system' && d.subtype === 'compact_boundary') return { type: 'system', uuid: d.uuid, message: { content: 'Conversation compacted' }, parent_tool_use_id: null };
@@ -535,12 +538,12 @@ function readTranscriptSync(id) {
   if (!c || !c.file) {
     const file = transcriptFile(id);
     if (!file) return [];
-    c = { file, offset: 0, rest: Buffer.alloc(0), items: [] };
+    c = { file, offset: 0, rest: Buffer.alloc(0), items: [], agents: new AgentTracker() };
     tcache.set(id, c);
     if (tcache.size > 40) tcache.delete(tcache.keys().next().value);
   }
   let st; try { st = fs.statSync(c.file); } catch { return c.items; }
-  if (st.size < c.offset) { c.offset = 0; c.rest = Buffer.alloc(0); c.items = []; }
+  if (st.size < c.offset) { c.offset = 0; c.rest = Buffer.alloc(0); c.items = []; c.agents = new AgentTracker(); }
   if (st.size > c.offset) {
     const buf = Buffer.alloc(st.size - c.offset);
     const fd = fs.openSync(c.file, 'r');
@@ -552,8 +555,9 @@ function readTranscriptSync(id) {
     c.rest = all.subarray(lastNL + 1);
     const msgs = [];
     for (const line of all.subarray(0, lastNL).toString('utf8').split('\n')) {
+      if (line.startsWith('{"type":"queue-operation"')) { try { c.agents.add(JSON.parse(line)); } catch {} continue; }   // notifications, hand-backs
       if (!line || (!line.includes('"type":"user"') && !line.includes('"type":"assistant"') && !line.includes('compact_boundary') && !line.includes('"queued_command"'))) continue;
-      try { const m = entryToMessage(JSON.parse(line)); if (m) msgs.push(m); } catch {}
+      try { const d = JSON.parse(line); c.agents.add(d); const m = entryToMessage(d); if (m) msgs.push(m); } catch {}
     }
     if (msgs.length) c.items.push(...normalize(msgs));
   }
@@ -596,12 +600,226 @@ function watchSession(id) {
     }
   };
   w.timer = setInterval(tick, 400);
+  w.agentTimer = setInterval(() => pulseAgents(id, w), 1000);
   tick();
 }
 function unwatchSession(id) {
   const w = watchers.get(id);
   if (!w) return;
-  if (--w.count <= 0) { clearInterval(w.timer); watchers.delete(id); }
+  if (--w.count <= 0) { clearInterval(w.timer); clearInterval(w.agentTimer); watchers.delete(id); }
+}
+
+// ---------- sub-agents ----------
+// A Claude chat's sub-agents come from its transcript (providers/subagents.mjs). Each one's own transcript is
+// <chat folder>/<chat id>/subagents/agent-<agent id>.jsonl, and it runs only inside the chat's Claude Code process.
+
+/** Whether a Claude Code process has this chat open (Omni's own, the Mac app's or a terminal's), and since when. */
+let procCache = { at: 0, map: new Map() };
+function chatProc(id) {
+  if (Date.now() - procCache.at > 2000) {
+    const map = new Map();
+    for (const acct of CLAUDE_ACCOUNTS) {
+      let files = [];
+      try { files = fs.readdirSync(acct.liveDir).filter((f) => /^\d+\.json$/.test(f)); } catch {}
+      for (const f of files) {
+        const rec = loadJSON(path.join(acct.liveDir, f), null);
+        if (!rec?.sessionId || !rec.pid || !pidAlive(rec.pid)) continue;
+        // Two processes can have one chat open (Omni's and the Mac app's): agents from the older one still run.
+        const key = acct.prefix + rec.sessionId, since = rec.startedAt || 0;
+        map.set(key, map.has(key) ? Math.min(map.get(key), since) : since);
+      }
+    }
+    procCache = { at: Date.now(), map };
+  }
+  if (procCache.map.has(id)) return { alive: true, since: procCache.map.get(id) };
+  const r = runners.get(id);
+  return r && !r.closed ? { alive: true, since: r.startedAt } : { alive: false, since: 0 };
+}
+
+const subagentFile = (mainFile, agentId) => path.join(mainFile.replace(/\.jsonl$/, ''), 'subagents', `agent-${agentId}.jsonl`);
+
+/** Reads the new part of a JSONL file: the complete lines since the last read. `c` = { file, offset, rest }. */
+function newLines(c) {
+  let st; try { st = fs.statSync(c.file); } catch { return []; }
+  if (st.size < c.offset) { c.offset = 0; c.rest = Buffer.alloc(0); c.reset = true; }
+  if (st.size <= c.offset) return [];
+  const buf = Buffer.alloc(st.size - c.offset);
+  const fd = fs.openSync(c.file, 'r');
+  try { fs.readSync(fd, buf, 0, buf.length, c.offset); } finally { fs.closeSync(fd); }
+  c.offset = st.size;
+  const all = c.rest.length ? Buffer.concat([c.rest, buf]) : buf;
+  const nl = all.lastIndexOf(10);
+  if (nl === -1) { c.rest = all; return []; }
+  c.rest = all.subarray(nl + 1);
+  return all.subarray(0, nl).toString('utf8').split('\n');
+}
+
+/** How far a running agent has got: how many tools it has used and the latest one. */
+const progress = new Map(); // agent file -> { file, offset, rest, toolUses, last }
+function agentProgress(mainFile, agentId) {
+  const file = subagentFile(mainFile, agentId);
+  let p = progress.get(file);
+  if (!p) {
+    p = { file, offset: 0, rest: Buffer.alloc(0), toolUses: 0, last: null };
+    progress.set(file, p);
+    if (progress.size > 100) progress.delete(progress.keys().next().value);
+  }
+  for (const line of newLines(p)) {
+    if (!line.includes('"tool_use"') || !line.includes('"type":"assistant"')) continue;
+    try { for (const c of JSON.parse(line).message?.content || []) if (c?.type === 'tool_use') { p.toolUses++; p.last = c.name; } } catch {}
+  }
+  return { toolUses: p.toolUses, last: p.last };
+}
+
+/** A chat's sub-agents as the phone shows them, and what still runs in the background. */
+function chatAgents(id) {
+  const c = tcache.get(id);
+  if (!c?.agents) return { agents: [], activity: null };
+  const proc = chatProc(id);
+  const agents = c.agents.list(proc);
+  for (const a of agents) if (a.state === 'running' && a.agentId) Object.assign(a, agentProgress(c.file, a.agentId));
+  return { agents, activity: c.agents.activity(proc) };
+}
+
+/** While a chat is open: its agents' rows follow along (started, working, done), and so does its state in the list. */
+function pulseAgents(id, w) {
+  const c = tcache.get(id);
+  if (!c?.agents?.agents.size && !c?.agents?.tasks.size) return;
+  const { agents, activity } = chatAgents(id);
+  const key = JSON.stringify([agents.map((a) => [a.state, a.agentId, a.summary, a.toolUses, a.last]), activity]);
+  if (key === w.agentsKey) return;
+  const first = w.agentsKey === undefined;
+  w.agentsKey = key;
+  emit('agents', { id, agents, activity }, id);
+  if (!first) { indexCache.at = 0; scheduleSessionsEvent(); }
+}
+
+/** A sub-agent's own transcript as chat items, read the same way as a chat's (only new lines after the first read). */
+const acache = new Map(); // "<chat>/agents/<agent>" -> { file, offset, rest, items, agents }
+function readAgentTranscriptSync(id, agentId) {
+  const key = `${id}/agents/${agentId}`;
+  let c = acache.get(key);
+  if (!c) {
+    const main = tcache.get(id)?.file || transcriptFile(id);
+    const file = main && subagentFile(main, agentId);
+    if (!file || !fs.existsSync(file)) return null;
+    c = { file, offset: 0, rest: Buffer.alloc(0), items: [], agents: new AgentTracker({ sidechain: true }) };
+    acache.set(key, c);
+    if (acache.size > 20) acache.delete(acache.keys().next().value);
+  }
+  const lines = newLines(c);
+  if (c.reset) { c.reset = false; c.items = []; c.agents = new AgentTracker({ sidechain: true }); }
+  const msgs = [];
+  for (const line of lines) {
+    if (!line) continue;
+    try { const d = JSON.parse(line); c.agents.add(d); const m = entryToMessage(d, true); if (m) msgs.push(m); } catch {}
+  }
+  if (msgs.length) c.items.push(...normalize(msgs));
+  return c;
+}
+
+/** What the phone shows about one agent: from the chat's list, or (an agent's own agent) from its meta file. */
+function agentInfo(id, agentId, file) {
+  const tr = tcache.get(id)?.agents;
+  const proc = chatProc(id);
+  const a = tr?.list(proc).find((x) => x.agentId === agentId);
+  if (a) return { ...a, report: tr.agent(agentId)?.report || null };
+  const meta = loadJSON(file.replace(/\.jsonl$/, '.meta.json'), {});
+  return { id: meta.toolUseId || agentId, agentId, description: meta.description || 'Agent', type: meta.agentType || 'general-purpose',
+    background: meta.requestShape === 'background', state: meta.finished ? 'done' : proc.alive ? 'running' : 'stopped',
+    startedAt: null, endedAt: null, summary: null, toolUses: null, report: null };
+}
+
+/** Follows a sub-agent's transcript while its page is open; events go out under its own id. */
+const agentWatchers = new Map(); // key -> { count, timer, size, len, ver }
+function watchAgent(id, agentId) {
+  const key = `${id}/agents/${agentId}`;
+  let w = agentWatchers.get(key);
+  if (w) { w.count++; return key; }
+  w = { count: 1, len: -1, ver: -1 };
+  agentWatchers.set(key, w);
+  const tick = () => {
+    const c = readAgentTranscriptSync(id, agentId);
+    if (!c) return;
+    if (w.len !== -1 && c.items.length !== w.len) {
+      const from = Math.min(w.len, c.items.length);
+      emit('transcript', { id: key, from, items: c.items.slice(from), total: c.items.length }, key);
+    }
+    w.len = c.items.length;
+    if (c.agents.version !== w.ver) {
+      w.ver = c.agents.version;
+      if (c.agents.agents.size) emit('agents', { id: key, agents: c.agents.list(chatProc(id)), activity: null }, key);
+    }
+  };
+  w.timer = setInterval(tick, 500);
+  tick();
+  return key;
+}
+function unwatchAgent(key) {
+  const w = agentWatchers.get(key);
+  if (w && --w.count <= 0) { clearInterval(w.timer); agentWatchers.delete(key); }
+}
+
+/** The last `bytes` of a file as whole lines. */
+function tailLines(file, bytes) {
+  let fd;
+  try {
+    fd = fs.openSync(file, 'r');
+    const size = fs.fstatSync(fd).size, start = Math.max(0, size - bytes);
+    const buf = Buffer.alloc(size - start);
+    fs.readSync(fd, buf, 0, buf.length, start);
+    const lines = buf.toString('utf8').split('\n');
+    if (start > 0) lines.shift();
+    return lines;
+  } catch { return []; } finally { if (fd != null) try { fs.closeSync(fd); } catch {} }
+}
+
+/**
+ * A chat working in the Mac app or a terminal that's only waiting on its background agents says so. Claude Code
+ * keeps such a chat "busy" until they finish. Read from the chat's transcript if a phone has it open, else from its
+ * last lines (has the main agent finished its turn?) and its agents' own files (which haven't finished yet).
+ */
+const macBgCache = new Map(); // chat id -> { key, act }
+function macActivity(id, lp, cwd) {
+  const proc = { alive: true, since: lp.startedAt || 0 };
+  if (tcache.get(id)?.agents) { readTranscriptSync(id); return tcache.get(id).agents.activity(proc); }
+  const acct = accountOf(id);
+  const guess = acct && cwd ? path.join(acct.projectsDir, cwd.replace(/[^a-zA-Z0-9]/g, '-'), rawId(id) + '.jsonl') : null;
+  const file = guess && fs.existsSync(guess) ? guess : transcriptFile(id);
+  let st; try { st = fs.statSync(file); } catch { return null; }
+  const key = `${st.size}:${st.mtimeMs}:${proc.since}`;
+  const hit = macBgCache.get(id);
+  if (hit?.key === key) return hit.act;
+  const t = new AgentTracker();
+  for (const line of tailLines(file, 512 * 1024)) {
+    if (line.startsWith('{"type":"queue-operation"') || line.includes('"type":"user"') || line.includes('"type":"assistant"') || line.includes('"queued_command"')) {
+      try { t.add(JSON.parse(line)); } catch {}
+    }
+  }
+  const act = t.activity(proc);
+  if (t.mainIdle) {
+    // Agents started earlier than these lines: running until their meta file says finished (or a notification
+    // here ended them), and only if this process ran them.
+    const dir = path.join(file.replace(/\.jsonl$/, ''), 'subagents');
+    let n = 0;
+    try {
+      for (const f of fs.readdirSync(dir)) {
+        const m = f.match(/^agent-([\w-]+)\.meta\.json$/);
+        if (!m || t.ended.has(m[1])) continue;
+        if (loadJSON(path.join(dir, f), {}).finished) continue;
+        try { if (fs.statSync(path.join(dir, `agent-${m[1]}.jsonl`)).mtimeMs >= proc.since - 5000) n++; } catch {}
+      }
+    } catch {}
+    act.agents = Math.max(act.agents, n);
+  }
+  macBgCache.set(id, { key, act });
+  if (macBgCache.size > 50) macBgCache.delete(macBgCache.keys().next().value);
+  return act;
+}
+function honestLive(live, id, lp, cwd) {
+  const act = macActivity(id, lp, cwd);
+  const st = honestStatus(live.status, act);
+  if (st !== live.status) { live.status = st; live.background = { agents: act.agents, tasks: act.tasks }; }
 }
 
 // ---------- runners (sessions this server is driving) ----------
@@ -704,7 +922,11 @@ class Runner {
     this.dones = new Map(); // approval id -> resolver
     this.partial = '';
     this.lastActive = Date.now();
+    this.startedAt = Date.now();
     this.permissionMode = permissionMode || 'default';
+    // Claude Code keeps a turn open while background agents run. These tell "working" from "waiting on them".
+    this.bg = new Map();      // background task id -> its task_started / background_tasks_changed entry
+    this.mainDone = false;    // the main agent's last message ended its turn
     const opts = {
       cwd,
       model: model || undefined,
@@ -743,16 +965,43 @@ class Runner {
     if (text) content.push({ type: 'text', text });
     this.queue.push({ type: 'user', message: { role: 'user', content }, parent_tool_use_id: null, session_id: this.raw });
     this.lastActive = Date.now();
+    this.mainDone = false;
     this.setState('running');
     this.wake?.();
   }
+  /// 'background' stands in for 'running' while the main agent has finished and only background work runs.
   setState(s) {
-    if (this.state === s) return;
-    if (this.state === 'running' && s === 'idle') noteMacBehind(this.id);
-    this.state = s;
-    emit('state', { id: this.id, state: s, permissionMode: this.permissionMode }, this.id);
+    this.base = s;
+    const bg = this.bgCounts();
+    const shown = s === 'running' && this.mainDone && bg.agents + bg.tasks > 0 ? 'background' : s;
+    const key = shown === 'background' ? `${bg.agents}/${bg.tasks}` : '';
+    if (this.state === shown && (this.bgKey || '') === key) return;
+    if ((this.state === 'running' || this.state === 'background') && shown === 'idle') noteMacBehind(this.id);
+    this.state = shown;
+    this.bgKey = key;
+    emit('state', { id: this.id, state: shown, permissionMode: this.permissionMode, ...this.bgInfo() }, this.id);
     indexCache.at = 0;
     emit('sessions', {});
+  }
+  bgCounts() {
+    let agents = 0, tasks = 0;
+    for (const t of this.bg.values()) { if (/agent/.test(t.task_type || '') || t.subagent_type) agents++; else tasks++; }
+    return { agents, tasks };
+  }
+  bgInfo() { return this.state === 'background' ? { background: this.bgCounts() } : {}; }
+  noteMain(done) { if (this.mainDone !== done) { this.mainDone = done; this.setState(this.base || this.state); } }
+  /// Background agents and commands, from the level message (CLIs that send it) or the start and end edges.
+  noteTask(m) {
+    if (m.subtype === 'background_tasks_changed') {
+      this.bgLevel = true;
+      this.bg = new Map((m.tasks || []).filter((t) => !t.ambient).map((t) => [t.task_id, t]));
+    } else if (!this.bgLevel) {
+      const end = m.subtype === 'task_notification' || (m.subtype === 'task_updated' && ['completed', 'failed', 'killed'].includes(m.patch?.status));
+      if (end) this.bg.delete(m.task_id);
+      else if (m.subtype === 'task_started') { (this.known ||= new Map()).set(m.task_id, m); if (m.is_backgrounded && !m.ambient) this.bg.set(m.task_id, m); }
+      else if (m.subtype === 'task_updated' && m.patch?.is_backgrounded) this.bg.set(m.task_id, this.known?.get(m.task_id) || { task_id: m.task_id });
+    }
+    this.setState(this.base || this.state);
   }
   async loop() {
     try {
@@ -769,6 +1018,9 @@ class Runner {
             }, 120);
           } else if (ev?.type === 'message_start') {
             this.partial = '';
+            this.noteMain(false);
+          } else if (ev?.type === 'message_delta' && ev.delta?.stop_reason) {
+            this.noteMain(!['tool_use', 'pause_turn'].includes(ev.delta.stop_reason));
           }
         } else if (m.type === 'assistant') {
           this.partial = '';
@@ -792,6 +1044,8 @@ class Runner {
         } else if (m.type === 'system' && m.subtype === 'init') {
           this.model = m.model;
           emit('state', { id: this.id, state: this.state, model: m.model, permissionMode: this.permissionMode }, this.id);
+        } else if (m.type === 'system' && ['background_tasks_changed', 'task_started', 'task_updated', 'task_notification'].includes(m.subtype)) {
+          this.noteTask(m);
         } else if (m.type === 'system' && m.subtype === 'session_state_changed') {
           this.setState(m.state === 'requires_action' ? 'needs_you' : m.state);
         } else if (m.type === 'system' && m.subtype === 'status' && m.permissionMode && m.permissionMode !== this.permissionMode) {
@@ -1344,15 +1598,25 @@ code{word-break:break-all;font-size:12px;color:#a29f94;display:block;max-width:3
     const rt = session ? route(session) : null;
     if (session && rt) rt.p.watch(rt.raw);
     else if (session && rt === null) watchSession(session);
+    // A sub-agent's page (opened from its row) follows its own transcript too, under its own id.
+    const agent = url.searchParams.get('agent');
+    if (session && agent && /^[\w-]{1,80}$/.test(agent)) {
+      if (rt) { c.stream = rt.p.prefix + agent; rt.p.watch(agent); }
+      else if (rt === null) c.stream = watchAgent(session, agent);
+    }
     for (const a of approvals.values()) res.write(`event: approval\ndata: ${JSON.stringify(a.payload)}\n\n`);
     if (session && rt) {
       for (const [ev, d] of rt.p.hello(rt.raw)) res.write(`event: ${ev}\ndata: ${JSON.stringify(d)}\n\n`);
     } else if (session && runners.has(session)) {
       const r = runners.get(session);
-      res.write(`event: state\ndata: ${JSON.stringify({ id: session, state: r.state, model: r.model, permissionMode: r.permissionMode })}\n\n`);
+      res.write(`event: state\ndata: ${JSON.stringify({ id: session, state: r.state, model: r.model, permissionMode: r.permissionMode, ...r.bgInfo() })}\n\n`);
       if (r.partial) res.write(`event: partial\ndata: ${JSON.stringify({ id: session, text: r.partial })}\n\n`);
     }
-    req.on('close', () => { clients.delete(c); if (session && rt) rt.p.unwatch(rt.raw); else if (session && rt === null) unwatchSession(session); });
+    req.on('close', () => {
+      clients.delete(c);
+      if (session && rt) rt.p.unwatch(rt.raw); else if (session && rt === null) unwatchSession(session);
+      if (c.stream) { if (rt) rt.p.unwatch(agent); else unwatchAgent(c.stream); }
+    });
     return;
   }
 
@@ -1527,7 +1791,22 @@ code{word-break:break-all;font-size:12px;color:#a29f94;display:block;max-width:3
     return send(res, 200, { id });
   }
 
-  let m = p.match(/^\/api\/sessions\/((?:codex|forge)(?::|%3A)[\w.%-]+)(?:\/(\w+))?$/i);
+  // A sub-agent's own transcript (read only), with what its row shows and the agents it started in turn.
+  let m = p.match(/^\/api\/sessions\/([^/]+)\/agents\/([\w-]{1,80})$/);
+  if (m && req.method === 'GET') {
+    const id = decodeURIComponent(m[1]), agentId = m[2], limit = Number(url.searchParams.get('limit')) || 0;
+    const rt = route(id);
+    if (rt) return send(res, 200, await rt.p.readAgent(rt.raw, agentId, limit));
+    if (rt === undefined || !accountOf(id) || !/^(claude-[\w-]+:)?[0-9a-f-]{36}$/.test(id)) return send(res, 404, { error: 'Unknown chat' });
+    readTranscriptSync(id);
+    const c = readAgentTranscriptSync(id, agentId);
+    if (!c) return send(res, 404, { error: 'No such agent' });
+    const offset = limit && c.items.length > limit ? c.items.length - limit : 0;
+    return send(res, 200, { agent: agentInfo(id, agentId, c.file), items: c.items.slice(offset), total: c.items.length, offset,
+      stream: `${id}/agents/${agentId}`, agents: c.agents.list(chatProc(id)) });
+  }
+
+  m = p.match(/^\/api\/sessions\/((?:codex|forge)(?::|%3A)[\w.%-]+)(?:\/(\w+))?$/i);
   if (m) {
     const id = decodeURIComponent(m[1]);
     const action = m[2];
@@ -1571,7 +1850,7 @@ code{word-break:break-all;font-size:12px;color:#a29f94;display:block;max-width:3
       const offset = limit && all.length > limit ? all.length - limit : 0;
       const items = offset ? all.slice(offset) : all;
       const r = runners.get(id);
-      return send(res, 200, { session: s || { id }, items, total: all.length, offset, runner: r ? { state: r.state, permissionMode: r.permissionMode, model: r.model, partial: r.partial } : null, waiting: waitingList(id) });
+      return send(res, 200, { session: s || { id }, items, total: all.length, offset, runner: r ? { state: r.state, permissionMode: r.permissionMode, model: r.model, partial: r.partial, ...r.bgInfo() } : null, waiting: waitingList(id), ...chatAgents(id) });
     }
     if (action === 'waiting' && req.method === 'POST') {
       // { qid, do: 'cancel' } drops a waiting message; { do: 'now' } stops the Mac's turn and sends them all.
@@ -1785,7 +2064,7 @@ async function shutdown() {
   if (shuttingDown) return; shuttingDown = true;
   try { loginProc?.kill(); } catch {}
   const end = Date.now() + 10 * 60 * 1000;
-  const busy = () => [...runners.values()].some(r => r.state === 'running' || r.state === 'starting' || r.pending.size) || PROVIDERS.codex?.busyCount() > 0;
+  const busy = () => [...runners.values()].some(r => r.state === 'running' || r.state === 'starting' || r.state === 'background' || r.pending.size) || PROVIDERS.codex?.busyCount() > 0;
   while (Date.now() < end && busy()) await new Promise(r => setTimeout(r, 1000));
   for (const r of runners.values()) r.close();
   PROVIDERS.codex?.closeAll();
