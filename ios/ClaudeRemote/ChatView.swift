@@ -27,7 +27,8 @@ struct ChatView: View {
 private struct ChatContent: View {
     @Bindable var chat: ChatModel
     @Environment(AppModel.self) private var app
-    @State private var text = ""
+    /// What's typed. The chat itself never reads it, only its box does: typing redraws the box, not the conversation.
+    @State private var draft = TypedText()
     @State private var attachments = PendingAttachments()
     @State private var showLibrary = false
     @State private var showCamera = false
@@ -108,7 +109,9 @@ private struct ChatContent: View {
                                  hint: isClaudeApp(chat.appId) && app.approveFromMac == false
                                     ? "To answer Claude's prompts from here, switch on Settings › Notifications › Also prompts from the Mac's Claude app." : nil)
             }
-            composer
+            ChatComposer(chat: chat, draft: draft, attachments: attachments, showLibrary: $showLibrary, showCamera: $showCamera) {
+                await send(fork: false)
+            }
         }
         .onChange(of: chat.bump) { _, _ in scroller.contentChanged() }
         .onChange(of: chat.loading) { _, loading in
@@ -185,11 +188,10 @@ private struct ChatContent: View {
             Button("Cancel", role: .cancel) {}
             Button("Save") { Task { await chat.rename(newTitle) } }
         }
-        .onChange(of: text) { _, t in app.setDraft(chat.id, t) }
         .task {
             attachments.onError = { [chat] message in chat.notice = message; chat.noticeCanFork = false }
             // Whatever was left in the box last time comes back.
-            if text.isEmpty, let d = app.drafts[chat.id] { text = d }
+            if draft.text.isEmpty, let d = app.draft(chat.id) { draft.text = d }
             // Testing: `-demoImage` puts a sample photo and text in the box, to check the layout.
             if ProcessInfo.processInfo.arguments.contains("-demoImage"), attachments.items.isEmpty {
                 let r = UIGraphicsImageRenderer(size: CGSize(width: 600, height: 1200)).image { c in
@@ -197,7 +199,7 @@ private struct ChatContent: View {
                     UIColor.white.setFill(); c.fill(CGRect(x: 60, y: 200, width: 480, height: 80))
                 }
                 attachments.add([r, r])
-                text = "Here's the screenshot, what's wrong with this?"
+                draft.text = "Here's the screenshot, what's wrong with this?"
             }
             // Testing: `-demoVideo <file>` adds that video, as if picked from the library.
             let args = ProcessInfo.processInfo.arguments
@@ -239,35 +241,13 @@ private struct ChatContent: View {
         return bits.filter { !$0.isEmpty }.joined(separator: " · ")
     }
 
-    private var canSend: Bool {
-        attachments.preparing == 0 && !(text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && attachments.items.isEmpty)
-    }
-
-    /// One box, as in the Claude, ChatGPT and Codex apps (and the new-chat screen): photos on top, then the text,
-    /// then +, the model, the permission shield and Send.
-    private var composer: some View {
-        MessageBox(text: $text, placeholder: "Message \(chat.appTitle)", attachments: attachments,
-                   suggestion: chat.working || !attachments.items.isEmpty ? nil : chat.suggestion,
-                   onSubmit: { if canSend { Task { await send(fork: false) } } }) {
-            AddMenu(attachments: attachments, library: $showLibrary, camera: $showCamera)
-            ModelMenu(chat: chat)
-            Spacer(minLength: 4)
-            PermissionMenu(modes: app.provider(chat.appId)?.modes ?? [],
-                           current: chat.permissionMode ?? chat.summary?.permissionMode ?? app.provider(chat.appId)?.defaultMode ?? "default",
-                           app: chat.appId) { m in Task { await chat.setMode(m) } }
-            SendButton(canSend: canSend, stop: chat.working ? { Task { await chat.interrupt() } } : nil) {
-                Task { await send(fork: false) }
-            }
-        }
-    }
-
     /// Clears the box and shows the message at once; if the Mac turns it down, what was typed comes back.
     private func send(fork: Bool) async {
-        let t = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        let t = draft.text.trimmingCharacters(in: .whitespacesAndNewlines)
         let imgs = attachments.items
         guard !t.isEmpty || !imgs.isEmpty, !chat.sending else { return }
         UIImpactFeedbackGenerator(style: .light).impactOccurred()
-        text = ""; attachments.items = []
+        draft.text = ""; attachments.items = []
         scroller.follow()
         let cid = fork ? UUID().uuidString : clientId
         if let newId = await chat.send(t, images: imgs, fork: fork, clientId: cid) {
@@ -277,9 +257,45 @@ private struct ChatContent: View {
                 app.path = [newId]
             }
         } else {
-            if text.isEmpty { text = t }
+            if draft.text.isEmpty { draft.text = t }
             if attachments.items.isEmpty { attachments.items = imgs }
         }
+    }
+}
+
+/// What's typed in a chat's message box.
+@Observable @MainActor final class TypedText { var text = "" }
+
+/// One box, as in the Claude, ChatGPT and Codex apps (and the new-chat screen): photos on top, then the text,
+/// then +, the model, the permission shield and Send.
+private struct ChatComposer: View {
+    let chat: ChatModel
+    @Bindable var draft: TypedText
+    let attachments: PendingAttachments
+    @Binding var showLibrary: Bool
+    @Binding var showCamera: Bool
+    let send: () async -> Void
+    @Environment(AppModel.self) private var app
+
+    private var canSend: Bool {
+        attachments.preparing == 0 && !(draft.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && attachments.items.isEmpty)
+    }
+
+    var body: some View {
+        MessageBox(text: $draft.text, placeholder: "Message \(chat.appTitle)", attachments: attachments,
+                   suggestion: chat.working || !attachments.items.isEmpty ? nil : chat.suggestion,
+                   onSubmit: { if canSend { Task { await send() } } }) {
+            AddMenu(attachments: attachments, library: $showLibrary, camera: $showCamera)
+            ModelMenu(chat: chat)
+            Spacer(minLength: 4)
+            PermissionMenu(modes: app.provider(chat.appId)?.modes ?? [],
+                           current: chat.permissionMode ?? chat.summary?.permissionMode ?? app.provider(chat.appId)?.defaultMode ?? "default",
+                           app: chat.appId) { m in Task { await chat.setMode(m) } }
+            SendButton(canSend: canSend, stop: chat.working ? { Task { await chat.interrupt() } } : nil) {
+                Task { await send() }
+            }
+        }
+        .onChange(of: draft.text) { _, t in app.setDraft(chat.id, t) }
     }
 }
 

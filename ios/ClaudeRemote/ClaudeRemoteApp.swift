@@ -33,6 +33,7 @@ struct ClaudeRemoteApp: App {
                 }
         }
         .onChange(of: phase) { _, p in
+            if p != .active { app.saveDrafts() }
             switch p {
             case .active: if app.isPaired { app.restart() }
             case .background: app.stop(); WidgetCenter.shared.reloadAllTimelines()

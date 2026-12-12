@@ -2022,6 +2022,16 @@ code{word-break:break-all;font-size:12px;color:#a29f94;display:block;max-width:3
   // Terminal (its own key check is the one above; the switch is checked in there).
   if (await terminals.handle(req, res, url, { send, body })) return;
 
+  // Where Omni for Mac was stuck when it froze (function names only), kept so a beach ball can be explained.
+  if (p === '/api/client-log' && req.method === 'POST') {
+    const file = path.join(DATA_DIR, 'client-log.txt');
+    const text = String((await body(req, 128 * 1024)).text || '').slice(0, 60_000);
+    try { if (fs.statSync(file).size > 2_000_000) fs.renameSync(file, file + '.old'); } catch {}
+    try { fs.appendFileSync(file, text.endsWith('\n') ? text : text + '\n', { mode: 0o600 }); } catch {}
+    if (text.startsWith('FREEZE')) console.log(`omni app: ${text.split('\n')[0].slice(0, 200)}`);
+    return send(res, 200, { ok: true });
+  }
+
   if (p === '/api/folders' && req.method === 'GET') {
     const list = await sessionIndex();
     const counts = new Map();

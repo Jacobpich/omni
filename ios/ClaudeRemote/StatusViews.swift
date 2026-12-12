@@ -14,32 +14,117 @@ struct PulseDot: View {
     var size: CGFloat = 10
 
     var body: some View {
-        TimelineView(.animation) { t in
-            let p = (sin(t.date.timeIntervalSinceReferenceDate * 4) + 1) / 2   // 0…1
-            ZStack {
-                Circle().fill(color.opacity(0.28)).frame(width: size * (1.5 + 0.5 * p), height: size * (1.5 + 0.5 * p))
-                Circle().fill(color).frame(width: size, height: size)
+        ZStack {
+            MovingLayer(kind: .pulse, color: UIColor(color), size: size).frame(width: size * 2, height: size * 2)
+            Circle().fill(color).frame(width: size, height: size)
+        }
+        // As wide as the halo at rest, so it doesn't push its neighbours about.
+        .frame(width: size * 2, height: size * 2)
+    }
+}
+
+/// The halo of a pulsing dot or a spinning arc, moved by Core Animation instead of by redrawing: a SwiftUI clock
+/// animation makes the whole window update on every frame for as long as any chat is working.
+private struct MovingLayer: UIViewRepresentable {
+    enum Kind { case pulse, spin }
+    let kind: Kind
+    let color: UIColor
+    let size: CGFloat
+
+    func makeUIView(context: Context) -> MovingView { MovingView(kind: kind) }
+    func updateUIView(_ v: MovingView, context: Context) { v.set(color: color, size: size) }
+    func sizeThatFits(_ p: ProposedViewSize, uiView: MovingView, context: Context) -> CGSize? {
+        kind == .pulse ? CGSize(width: size * 2, height: size * 2) : CGSize(width: size, height: size)
+    }
+
+    final class MovingView: UIView {
+        private let kind: Kind
+        private let shape = CAShapeLayer()
+        private var color: UIColor = .clear
+        private var size: CGFloat = 0
+
+        init(kind: Kind) {
+            self.kind = kind
+            super.init(frame: .zero)
+            isUserInteractionEnabled = false
+            layer.addSublayer(shape)
+            registerForTraitChanges([UITraitUserInterfaceStyle.self]) { (v: MovingView, _) in v.paint() }
+            // Animations are dropped while the app is in the background.
+            NotificationCenter.default.addObserver(self, selector: #selector(run), name: UIApplication.willEnterForegroundNotification, object: nil)
+        }
+        required init?(coder: NSCoder) { fatalError("not used") }
+
+        func set(color: UIColor, size: CGFloat) {
+            guard color != self.color || size != self.size else { return }
+            self.color = color; self.size = size
+            paint(); setNeedsLayout()
+        }
+
+        private func paint() {
+            let c = color.resolvedColor(with: traitCollection)
+            switch kind {
+            case .pulse: shape.fillColor = c.withAlphaComponent(0.28).cgColor
+            case .spin: shape.fillColor = nil; shape.strokeColor = c.cgColor
+            }
+        }
+
+        override func layoutSubviews() {
+            super.layoutSubviews()
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            let side = kind == .pulse ? size * 2 : size
+            shape.bounds = CGRect(x: 0, y: 0, width: side, height: side)
+            shape.position = CGPoint(x: bounds.midX, y: bounds.midY)
+            shape.path = UIBezierPath(ovalIn: shape.bounds).cgPath
+            if kind == .spin {
+                shape.lineWidth = max(1.6, size * 0.15)
+                shape.lineCap = .round
+                shape.strokeStart = 0.08; shape.strokeEnd = 0.78
+            }
+            CATransaction.commit()
+            run()
+        }
+
+        // List cells are reused and leave the screen: start again each time it's shown.
+        override func didMoveToWindow() { super.didMoveToWindow(); run() }
+
+        @objc private func run() {
+            shape.removeAllAnimations()
+            guard window != nil else { return }
+            // Started from the clock, so every dot pulses (and every arc turns) together.
+            let now = CACurrentMediaTime()
+            switch kind {
+            case .pulse:
+                let a = CABasicAnimation(keyPath: "transform.scale")
+                a.fromValue = 0.75; a.toValue = 1.0
+                a.duration = .pi / 4
+                a.autoreverses = true
+                a.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+                a.repeatCount = .infinity
+                a.timeOffset = now.truncatingRemainder(dividingBy: .pi / 2)
+                shape.add(a, forKey: "move")
+            case .spin:
+                let a = CABasicAnimation(keyPath: "transform.rotation.z")
+                a.fromValue = 0; a.toValue = 2 * Double.pi
+                a.duration = 0.9
+                a.repeatCount = .infinity
+                a.timeOffset = now.truncatingRemainder(dividingBy: 0.9)
+                shape.add(a, forKey: "move")
             }
         }
     }
 }
 
-/// A spinning arc. Drawn from the clock, so it keeps turning inside reused list cells
-/// (a repeatForever animation or ProgressView can stall there).
+/// A spinning arc.
 struct Spinner: View {
     var color: Color = .working
     var size: CGFloat = 14
 
     var body: some View {
-        TimelineView(.animation) { t in
-            let turn = t.date.timeIntervalSinceReferenceDate.truncatingRemainder(dividingBy: 0.9) / 0.9
-            Circle()
-                .trim(from: 0.08, to: 0.78)
-                .stroke(color, style: StrokeStyle(lineWidth: max(1.6, size * 0.15), lineCap: .round))
-                .rotationEffect(.degrees(turn * 360))
-                .frame(width: size, height: size)
-        }
-        .accessibilityLabel("Working")
+        MovingLayer(kind: .spin, color: UIColor(color), size: size)
+            .frame(width: size, height: size)
+            .accessibilityElement()
+            .accessibilityLabel("Working")
     }
 }
 

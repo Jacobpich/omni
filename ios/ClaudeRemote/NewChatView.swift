@@ -96,7 +96,7 @@ struct NewChatView: View {
         .onChange(of: app.newChatRequest) { _, _ in Task { await loadFolders() } }
         .task {
             attachments.onError = { message in error = message }
-            if text.isEmpty, let d = app.drafts[Self.draftKey] { text = d }
+            if text.isEmpty, let d = app.draft(Self.draftKey) { text = d }
             followList()
             if app.providers.isEmpty { await app.loadProviders(); followList() }
             await loadFolders()

@@ -144,6 +144,8 @@ final class AppModel {
     var seen: [String: Double] = (UserDefaults.standard.dictionary(forKey: "seen") as? [String: Double]) ?? [:]
     /// Text left in a chat's message box, kept until it's sent or cleared.
     var drafts: [String: String] = (UserDefaults.standard.dictionary(forKey: "drafts") as? [String: String]) ?? [:]
+    @ObservationIgnored private var newDrafts: [String: String?] = [:]
+    @ObservationIgnored private var draftSave: Task<Void, Never>?
     /// Chats marked unread by hand.
     var markedUnread: Set<String> = Set(UserDefaults.standard.stringArray(forKey: "markedUnread") ?? [])
 
@@ -313,6 +315,11 @@ final class AppModel {
     func restart() {
         stop()
         guard let api else { return }
+        #if targetEnvironment(macCatalyst)
+        FreezeWatch.shared.start { text in
+            Task.detached { let _: [String: Bool]? = try? await api.post("/api/client-log", ["text": text]) }
+        }
+        #endif
         Task { await refresh(); await checkAuth(); await loadProviders(); await setupNotifications() }
         Task { await loadApps(); await loadApps(phone: true) }   // cached list first, then what the phone has now
         streamTask = Task { [weak self] in
@@ -388,7 +395,7 @@ final class AppModel {
             let first = sessions.isEmpty
             let wasWaiting = Set(sessions.filter(\.isWaiting).map(\.id))
             let wasWorking = Set(sessions.filter(\.isWorking).map(\.id))
-            sessions = r.sessions
+            if r.sessions != sessions { sessions = r.sessions }   // the same list again redraws nothing
             // Until the Mac can send real push notifications, Omni notifies by itself while it's open.
             if !first, notify, push?.ready != true {
                 for c in sessions where c.id != openChat {
@@ -747,11 +754,33 @@ final class AppModel {
         return URL(string: p, relativeTo: URL(string: baseURL))
     }
 
+    /// Called on every key. The sidebar shows drafts and they're written to disk, so both wait for a pause in typing;
+    /// emptying the box (sending) counts at once.
     func setDraft(_ id: String, _ text: String) {
         let keep = text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : text
-        guard drafts[id] != keep else { return }
-        drafts[id] = keep
-        UserDefaults.standard.set(drafts, forKey: "drafts")
+        newDrafts[id] = .some(keep)
+        draftSave?.cancel()
+        guard keep != nil else { return saveDrafts() }
+        draftSave = Task { [weak self] in
+            try? await Task.sleep(for: .milliseconds(700))
+            if !Task.isCancelled { self?.saveDrafts() }
+        }
+    }
+
+    /// What was left in a box, including what hasn't been saved yet.
+    func draft(_ id: String) -> String? {
+        if let d = newDrafts[id] { return d }
+        return drafts[id]
+    }
+
+    func saveDrafts() {
+        draftSave?.cancel(); draftSave = nil
+        var all = drafts
+        for (id, t) in newDrafts { all[id] = t }
+        newDrafts = [:]
+        guard all != drafts else { return }
+        drafts = all
+        UserDefaults.standard.set(all, forKey: "drafts")
     }
 
     func markSeen(_ id: String) {

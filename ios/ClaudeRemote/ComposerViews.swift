@@ -83,7 +83,8 @@ struct ComposerField: UIViewRepresentable {
     var focus: Int? = nil
 
     func makeUIView(context: Context) -> PasteTextView {
-        let v = PasteTextView()
+        let v = PasteTextView.make()
+        v.maxLines = maxLines
         v.delegate = context.coordinator
         v.font = .preferredFont(forTextStyle: .body)
         v.adjustsFontForContentSizeCategory = true
@@ -122,18 +123,9 @@ struct ComposerField: UIViewRepresentable {
     }
 
     func sizeThatFits(_ proposal: ProposedViewSize, uiView v: PasteTextView, context: Context) -> CGSize? {
-        let w = proposal.width ?? 280
-        var fit = v.sizeThatFits(CGSize(width: w, height: .greatestFiniteMagnitude))
-        let line = v.font?.lineHeight ?? 22
-        let cap = line * CGFloat(maxLines) + v.textContainerInset.top + v.textContainerInset.bottom
-        // A suggestion can run to a few lines; the empty box grows to show it.
-        if v.text.isEmpty, !v.placeholder.isHidden {
-            let ph = v.placeholder.sizeThatFits(CGSize(width: w, height: .greatestFiniteMagnitude)).height
-            fit.height = max(fit.height, ph + v.textContainerInset.top + v.textContainerInset.bottom)
-        }
-        let scroll = fit.height > cap
-        if v.isScrollEnabled != scroll { DispatchQueue.main.async { v.isScrollEnabled = scroll } }
-        return CGSize(width: w, height: min(fit.height, cap))
+        // Only measures. SwiftUI may try several widths in one go, so nothing about the box may change from here.
+        let w = proposal.width.flatMap { $0.isFinite && $0 > 0 ? $0 : nil } ?? 280
+        return CGSize(width: w, height: v.boxHeight(width: w))
     }
 
     func makeCoordinator() -> Coordinator { Coordinator(parent: self) }
@@ -150,6 +142,66 @@ struct ComposerField: UIViewRepresentable {
 }
 
 final class PasteTextView: UITextView {
+    var maxLines = 6
+    /// A layout of its own for measuring, so measuring never touches the one on screen.
+    private let ruler: (storage: NSTextStorage, layout: NSLayoutManager, box: NSTextContainer) = {
+        let s = NSTextStorage(), l = NSLayoutManager(), c = NSTextContainer()
+        c.lineFragmentPadding = 0
+        s.addLayoutManager(l); l.addTextContainer(c)
+        return (s, l, c)
+    }()
+    private var measured: (text: String, font: UIFont?, width: CGFloat, height: CGFloat)?
+
+    /// With the older text layout (TextKit 1): its heights are exact. The newer one estimates them, and its estimate
+    /// changes with whether the box scrolls, which is what decides whether the box scrolls.
+    static func make() -> PasteTextView {
+        let s = NSTextStorage(), l = NSLayoutManager(), c = NSTextContainer(size: CGSize(width: 0, height: CGFloat.greatestFiniteMagnitude))
+        c.widthTracksTextView = true
+        s.addLayoutManager(l); l.addTextContainer(c)
+        return PasteTextView(frame: .zero, textContainer: c)
+    }
+
+    private var lineHeight: CGFloat { font?.lineHeight ?? 22 }
+    private var insets: CGFloat { textContainerInset.top + textContainerInset.bottom }
+    private var cap: CGFloat { (lineHeight * CGFloat(maxLines) + insets).rounded(.up) }
+
+    /// The text's full height at `width`. Depends on the text, font and width and nothing else.
+    private func textHeight(width: CGFloat) -> CGFloat {
+        let t = text ?? ""
+        if let m = measured, m.width == width, m.font == font, m.text == t { return m.height }
+        // Far past the six lines it can show: no need to lay out a whole pasted file.
+        let sample = t.utf16.count > 20_000 ? String(t.prefix(20_000)) : t
+        ruler.storage.setAttributedString(NSAttributedString(string: sample, attributes: [.font: font ?? .preferredFont(forTextStyle: .body)]))
+        ruler.box.size = CGSize(width: width, height: .greatestFiniteMagnitude)
+        ruler.layout.ensureLayout(for: ruler.box)
+        var h = ruler.layout.usedRect(for: ruler.box).height
+        if sample.isEmpty { h = lineHeight }
+        h = (h + insets).rounded(.up)
+        measured = (t, font, width, h)
+        return h
+    }
+
+    /// How tall the box is at `width`: the text (or the gray suggestion), up to six lines.
+    func boxHeight(width: CGFloat) -> CGFloat {
+        var h = textHeight(width: width)
+        // A suggestion can run to a few lines; the empty box grows to show it.
+        if text.isEmpty, !placeholder.isHidden {
+            h = max(h, placeholder.sizeThatFits(CGSize(width: width, height: .greatestFiniteMagnitude)).height + insets)
+        }
+        return min(h, cap)
+    }
+
+    /// Scrolls once there's more than it can show. Decided here, at the width the box really has.
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        guard bounds.width > 0 else { return }
+        let scroll = textHeight(width: bounds.width) > cap
+        if isScrollEnabled != scroll {
+            isScrollEnabled = scroll
+            if scroll { scrollRangeToVisible(selectedRange) } else { contentOffset = .zero }
+        }
+    }
+
     var onImages: (([UIImage]) -> Void)?
     var onVideo: ((URL) -> Void)?
     private var clipboardVideoType: String? {
@@ -255,7 +307,8 @@ final class PasteTextView: UITextView {
     }
 
     override func canPerformAction(_ action: Selector, withSender sender: Any?) -> Bool {
-        if action == #selector(paste(_:)), UIPasteboard.general.hasImages || clipboardVideoType != nil { return true }
+        // Always on offer, without looking at the clipboard: it can be another device's, and asking waits for it.
+        if action == #selector(paste(_:)) { return true }
         return super.canPerformAction(action, withSender: sender)
     }
 
@@ -322,8 +375,12 @@ final class PendingAttachments {
         withAnimation(.snappy) { items.removeAll { $0.id == id } }
     }
 
+    /// The picture on the clipboard, fetched in the background: it may have to come from another device.
     func paste() {
-        if let imgs = UIPasteboard.general.images, !imgs.isEmpty { add(imgs) }
+        Task {
+            let imgs = await Task.detached { UIPasteboard.general.images ?? [] }.value
+            if imgs.isEmpty { onError("There's no picture on the clipboard.") } else { add(imgs) }
+        }
     }
 
     func load(_ picks: [PhotosPickerItem]) async {
@@ -522,8 +579,9 @@ struct AddMenu: View {
             if UIImagePickerController.isSourceTypeAvailable(.camera) {
                 Button { camera = true } label: { Label("Take Photo", systemImage: "camera") }
             }
+            // Never grayed out by looking at the clipboard here: this is redrawn while you type, and the clipboard
+            // can be another device's (Universal Clipboard), which the whole app would then wait for.
             Button { attachments.paste() } label: { Label("Paste Image", systemImage: "doc.on.clipboard") }
-                .disabled(!UIPasteboard.general.hasImages)
         } label: {
             Image(systemName: "plus")
                 .font(.title3)
