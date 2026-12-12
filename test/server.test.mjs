@@ -313,3 +313,64 @@ test('a running sub-agent starts its progress and history over after truncation'
   assert.deepEqual(await progress(), [1, 'Glob']);
   assert.deepEqual(await tools(), ['Glob']);
 });
+
+test('desktop refresh tracks edits, moves, and deletion without mixing accounts or losing Omni titles', async (t) => {
+  const accounts = [{ dir: '~/.claude', appDir: '~/personal' }, { dir: '~/work-cli', appDir: '~/work', name: 'Work' }];
+  const srv = await startServer({ config: { claudeAccounts: accounts } });
+  t.after(() => srv.stop());
+  const parent = crypto.randomUUID(), child = crypto.randomUUID();
+  const folder = account => path.join(srv.home, account, 'claude-code-sessions', 'user', 'org');
+  const record = (account, name, data) => {
+    const file = path.join(folder(account), 'local_' + name + '.json');
+    fs.mkdirSync(folder(account), { recursive: true });
+    fs.writeFileSync(file, JSON.stringify({ sessionId: 'local_' + name, ...data }));
+    return file;
+  };
+  const list = async () => new Map((await srv.get('/api/sessions?fresh=1')).body.sessions.map(s => [s.id, s]));
+  const personal = record('personal', 'a', { cliSessionId: parent, title: 'Mine' });
+  const work = record('work', 'a', { cliSessionId: parent, title: 'Work' });
+  record('work', 'b', { cliSessionId: child, title: 'Fork', forkedFromSessionId: 'local_a' });
+  let chats = await list();
+  assert.equal(chats.get('claude-work:' + child).parentId, 'claude-work:' + parent);
+  assert.equal(chats.get(parent).title, 'Mine');
+  assert.equal(chats.get('claude-work:' + parent).title, 'Work');
+  fs.writeFileSync(work + '.tmp', fs.readFileSync(work, 'utf8').replace('Work', 'Team'));
+  fs.renameSync(work + '.tmp', work);
+  fs.unlinkSync(personal);
+  chats = await list();
+  assert.equal(chats.has(parent), false);
+  assert.equal(chats.get('claude-work:' + parent).title, 'Team');
+  const route = '/api/sessions/' + encodeURIComponent('claude-work:' + parent) + '/rename';
+  assert.equal((await srv.post(route, { title: 'From Omni' })).status, 200);
+  fs.renameSync(work, path.join(folder('work'), 'local_moved.json'));
+  assert.equal((await list()).get('claude-work:' + parent).title, 'From Omni');
+  fs.writeFileSync(path.join(folder('work'), 'local_moved.json'), '{');
+  assert.equal((await list()).get('claude-work:' + child).parentId, undefined);
+});
+
+test('overlapping status checks share one Claude invocation and a later check sees a changed login', async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'omni-status-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const bin = path.join(dir, 'claude'), log = path.join(dir, 'calls');
+  fs.writeFileSync(bin, `#!/bin/sh
+echo check >> "$STATUS_DIR/calls"
+if [ -f "$STATUS_DIR/logout" ]; then
+  echo '{"loggedIn":false,"authMethod":"none"}'
+  exit 1
+fi
+sleep 0.2
+echo '{"loggedIn":true,"authMethod":"test","loginExpiresAt":123}'
+`, { mode: 0o700 });
+  const srv = await startServer({ env: { OMNI_CLAUDE_BIN: bin, STATUS_DIR: dir } });
+  t.after(() => srv.stop());
+  const responses = await Promise.all([srv.get('/api/auth'), srv.get('/api/auth'), srv.get('/api/auth')]);
+  for (const { body } of responses) {
+    assert.equal(body.loggedIn, true);
+    assert.equal(body.expiresAt, 123);
+  }
+  assert.equal(fs.readFileSync(log, 'utf8'), 'check\n');
+  fs.writeFileSync(path.join(dir, 'logout'), '');
+  const { body } = await srv.get('/api/auth');
+  assert.equal(body.loggedIn, false);
+  assert.equal(body.method, 'none');
+});

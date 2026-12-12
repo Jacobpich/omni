@@ -9,7 +9,8 @@ import fsp from 'node:fs/promises';
 import path from 'node:path';
 import os from 'node:os';
 import crypto from 'node:crypto';
-import { spawn, execFileSync } from 'node:child_process';
+import { spawn, execFile, execFileSync } from 'node:child_process';
+import { promisify } from 'node:util';
 import { fileURLToPath } from 'node:url';
 import { Worker } from 'node:worker_threads';
 import { query, listSessions } from '@anthropic-ai/claude-agent-sdk';
@@ -24,6 +25,7 @@ import { PermissionHook } from './providers/permhook.mjs';
 import { Usage } from './providers/usage.mjs';
 import { Accounts } from './providers/accounts.mjs';
 import { setClaudeProjectDirs } from './providers/links.mjs';
+import { DesktopSessions } from './providers/claude-desktop.mjs';
 import { findClaudeFolders } from './providers/claude-folders.mjs';
 import { Suggestions, textKey } from './providers/suggest.mjs';
 import { kindOf, acceptsDecision, claudeDecision, claudeForm, formResult, macPromptGate, MAC_AWAY_AFTER } from './providers/decisions.mjs';
@@ -337,43 +339,7 @@ function liveProcesses() {
   return out;
 }
 
-/// Every Claude desktop app chat record file, with the account it belongs to.
-function* desktopFiles() {
-  for (const acct of CLAUDE_ACCOUNTS) {
-    if (!acct.desktopDir) continue;
-    let users = [];
-    try { users = fs.readdirSync(acct.desktopDir); } catch { continue; }
-    for (const u of users) {
-      let orgs = [];
-      try { orgs = fs.readdirSync(path.join(acct.desktopDir, u)); } catch { continue; }
-      for (const o of orgs) {
-        const dir = path.join(acct.desktopDir, u, o);
-        let files = [];
-        try { files = fs.readdirSync(dir).filter(f => f.startsWith('local_') && f.endsWith('.json')); } catch { continue; }
-        for (const f of files) yield { acct, file: path.join(dir, f) };
-      }
-    }
-  }
-}
-
-/// The desktop app's chats, by chat id (with its account prefix).
-function desktopRecords() {
-  const out = new Map();
-  for (const { acct, file } of desktopFiles()) {
-    const r = loadJSON(file, null);
-    if (!r?.cliSessionId) continue;
-    out.set(acct.prefix + r.cliSessionId, {
-      title: r.title, cwd: r.cwd, archived: !!r.isArchived, model: r.model, effort: r.effort,
-      permissionMode: r.permissionMode, lastActivity: r.lastActivityAt || r.createdAt, createdAt: r.createdAt,
-      desktopId: acct.prefix + r.sessionId, spawnedFrom: r.spawnedFrom?.sessionId ? acct.prefix + r.spawnedFrom.sessionId : null,
-      forkedFrom: r.forkedFromSessionId ? acct.prefix + r.forkedFromSessionId : null, originCwd: r.originCwd || null,
-      // What the desktop app's sidebar shows: a one-line summary of the last turn, and when the chat was last looked at.
-      preview: r.postTurnSummary?.status_detail || null, outcome: r.postTurnSummary?.status_category || null,
-      needsAction: r.postTurnSummary?.needs_action || null, seenAt: r.lastFocusedAt || null, turnEndAt: r.lastTurnEdgeAt || null,
-    });
-  }
-  return out;
-}
+const desktop = new DesktopSessions(CLAUDE_ACCOUNTS);
 
 let indexCache = { at: 0, list: [] };
 let indexBuilding = null;
@@ -399,15 +365,22 @@ async function sessionIndex(force = false) {
   try { return await indexBuilding; } finally { indexBuilding = null; }
 }
 async function claudeIndex() {
-  const lists = await Promise.all(CLAUDE_ACCOUNTS.map((a) => listClaudeSessions(a, { includeProgrammatic: true })
-    .then((l) => (Array.isArray(l) ? l : []).map((s) => ({ ...s, id: a.prefix + s.sessionId })))));
-  const [desk, live] = [desktopRecords(), liveProcesses()];
+  const [desk, ...lists] = await Promise.all([
+    desktop.list(),
+    ...CLAUDE_ACCOUNTS.map(account => listClaudeSessions(account, { includeProgrammatic: true })),
+  ]);
+  const live = liveProcesses();
   const byId = new Map();
-  for (const s of lists.flat()) {
-    byId.set(s.id, {
-      id: s.id, title: s.customTitle || s.summary || s.firstPrompt || 'Untitled', cwd: s.cwd,
-      lastActivity: s.lastModified, createdAt: s.createdAt, archived: !!s.archived, source: 'cli', branch: s.gitBranch,
-    });
+  for (const [index, sessions] of lists.entries()) {
+    if (!Array.isArray(sessions)) continue;
+    const { prefix } = CLAUDE_ACCOUNTS[index];
+    for (const s of sessions) {
+      const id = prefix + s.sessionId;
+      byId.set(id, {
+        id, title: s.customTitle || s.summary || s.firstPrompt || 'Untitled', cwd: s.cwd,
+        lastActivity: s.lastModified, createdAt: s.createdAt, archived: !!s.archived, source: 'cli', branch: s.gitBranch,
+      });
+    }
   }
   for (const [id, d] of desk) {
     const base = byId.get(id) || { id };
@@ -419,7 +392,8 @@ async function claudeIndex() {
   // The desktop app nests a chat under the chat that started (or forked) it; record ids are local_…, ours are
   // CLI ids. A chat another chat launched also says so in the first line of its transcript, which covers an
   // account without the desktop app.
-  const cliOf = new Map([...desk].map(([cli, d]) => [d.desktopId, cli]));
+  const cliOf = new Map();
+  for (const [id, record] of desk) cliOf.set(record.desktopId, id);
   for (const [id, d] of desk) {
     const parent = cliOf.get(d.spawnedFrom) || cliOf.get(d.forkedFrom);
     if (parent && parent !== id && byId.has(id)) byId.get(id).parentId = parent;
@@ -444,7 +418,7 @@ async function claudeIndex() {
       status: lp.status === 'busy' ? 'running' : lp.status === 'waiting' ? 'needs_you' : 'idle', detail: lp.status === 'waiting' ? lp.waitingFor : null };
     else s.live = null;
     if (lp && (s.live?.status === 'running' || s.live?.status === 'idle') && s.live.owner !== 'remote') honestLive(s.live, s.id, lp, s.cwd);
-    if ((runner?.pending.size || pendingApprovals(s.id)) && s.live) s.live.status = 'needs_you';
+    if (s.live && (runner?.pending.size || pendingApprovals(s.id))) s.live.status = 'needs_you';
     s.permissionMode = (runner && !runner.closed && runner.permissionMode) || chatModes()[s.id] || s.permissionMode || null;
     if (s.title) s.title = String(s.title).replace(/\s+/g, ' ').slice(0, 140);
     const acct = accountOf(s.id) || CLAUDE_ACCOUNTS[0];
@@ -471,8 +445,13 @@ function launchedBy(id, cwd) {
   if (!acct) return null;
   // Claude Code keeps a chat's transcript in a folder named after its working folder.
   const file = path.join(acct.projectsDir, cwd.replace(/[^a-zA-Z0-9]/g, '-'), rawId(id) + '.jsonl');
+  // Desktop records can outlive their transcripts. Avoid opening every missing file.
+  if (!fs.existsSync(file)) {
+    launchedFrom.set(id, null);
+    return null;
+  }
   const head = readHead(file);
-  if (!head) { if (!fs.existsSync(file)) launchedFrom.set(id, null); return null; }
+  if (!head) return null;
   let parent = null;
   try {
     const first = JSON.parse(head.slice(0, head.indexOf('\n')));
@@ -1237,10 +1216,12 @@ async function waitForExit(pid, ms) {
 const macSync = { running: false, at: 0, behindAt: 0, error: null };
 if (remoteState.autoMacSync === undefined) remoteState.autoMacSync = true;
 // Names changed in Omni before renames reached the Mac: send them over at the next sync.
-setTimeout(() => {
-  const recs = desktopRecords();
-  for (const [id, v] of Object.entries(remoteState.sessions || {})) {
-    if (v.title && !v.renamedAt && recs.has(id) && recs.get(id).title !== v.title) v.renamedAt = Date.now();
+setTimeout(async () => {
+  const pending = Object.entries(remoteState.sessions).filter(([, chat]) => chat.title && !chat.renamedAt);
+  if (!pending.length) return;
+  const records = await desktop.list();
+  for (const [id, chat] of pending) {
+    if (records.has(id) && records.get(id).title !== chat.title) chat.renamedAt = Date.now();
   }
 }, 0);
 
@@ -1316,8 +1297,12 @@ async function holdPermission(req, res, b) {
 function desktopBusy() {
   return [...liveProcesses().values()].filter(p => p.entrypoint === 'claude-desktop' && p.status !== 'idle');
 }
-function noteMacBehind(id) {
-  if (desktopRecords().has(id)) { macSync.behindAt = Date.now(); macSync.behind = true; }
+async function noteMacBehind(id) {
+  const at = Date.now();
+  if (await desktop.has(id) && at >= macSync.at) {
+    macSync.behindAt = Math.max(at, macSync.behindAt);
+    macSync.behind = true;
+  }
 }
 
 /// Write names changed in Omni into the Claude app's chat records (only while the app is closed).
@@ -1326,7 +1311,7 @@ function applyTitlesToDesktop() {
   const want = Object.entries(remoteState.sessions || {}).filter(([, v]) => v.renamedAt && v.title && !(v.macTitleAt >= v.renamedAt));
   if (!want.length) return 0;
   const byId = new Map(want);
-  for (const { acct, file } of desktopFiles()) {
+  for (const { acct, file } of desktop.files()) {
     const r = loadJSON(file, null);
     const v = r?.cliSessionId && byId.get(acct.prefix + r.cliSessionId);
     if (!v) continue;
@@ -1387,16 +1372,36 @@ function macSyncStatus() {
 // ---------- auth (Claude Code login for this Mac) ----------
 let loginProc = null;
 let loginState = { running: false, url: null, output: '' };
-function authStatus(acct = CLAUDE_ACCOUNTS[0]) {
+const runFile = promisify(execFile);
+const authChecks = new Map();
+
+// Only share a check while it runs. A completed answer can immediately go stale on login or logout.
+function authStatus(account = CLAUDE_ACCOUNTS[0]) {
+  if (!authChecks.has(account)) {
+    const check = readAuthStatus(account).finally(() => {
+      if (authChecks.get(account) === check) authChecks.delete(account);
+    });
+    authChecks.set(account, check);
+  }
+  return authChecks.get(account);
+}
+
+async function readAuthStatus(account) {
   try {
-    const out = execFileSync(cliBin(), ['auth', 'status'], { env: claudeEnv(acct), timeout: 15000 }).toString();
-    const j = JSON.parse(out);
-    return { loggedIn: !!j.loggedIn, method: j.authMethod, expiresAt: j.loginExpiresAt };
-  } catch (e) {
-    try { const j = JSON.parse(e.stdout?.toString() || ''); return { loggedIn: !!j.loggedIn, method: j.authMethod }; } catch {}
-    return { loggedIn: false, error: String(e.message || e).slice(0, 300) };
+    const { stdout } = await runFile(cliBin(), ['auth', 'status'], { env: claudeEnv(account), timeout: 15000 });
+    const status = JSON.parse(stdout);
+    return { loggedIn: !!status.loggedIn, method: status.authMethod, expiresAt: status.loginExpiresAt };
+  } catch (error) {
+    // Claude also returns structured status on a nonzero exit when signed out.
+    try {
+      const status = JSON.parse(error.stdout);
+      return { loggedIn: !!status.loggedIn, method: status.authMethod };
+    } catch {
+      return { loggedIn: false, error: String(error.message || error).slice(0, 300) };
+    }
   }
 }
+
 function startLogin() {
   if (loginProc) return loginState;
   const urlFile = path.join(DATA_DIR, 'login-url.txt');
@@ -1414,7 +1419,13 @@ function startLogin() {
   loginProc.stdout.on('data', onData);
   loginProc.stderr.on('data', onData);
   const poll = setInterval(() => { try { const u = fs.readFileSync(urlFile, 'utf8').trim(); if (u && !loginState.url) loginState.url = u; } catch {} }, 500);
-  loginProc.on('exit', (code) => { clearInterval(poll); loginState.running = false; loginState.exitCode = code; loginProc = null; });
+  loginProc.on('exit', (code) => {
+    clearInterval(poll);
+    authChecks.delete(CLAUDE_ACCOUNTS[0]);
+    loginState.running = false;
+    loginState.exitCode = code;
+    loginProc = null;
+  });
   return loginState;
 }
 
@@ -1558,7 +1569,9 @@ code{word-break:break-all;font-size:12px;color:#a29f94;display:block;max-width:3
       let bin = null;
       try { bin = cliBin(); } catch {}
       const found = !!bin?.startsWith('/');
-      const claudes = CLAUDE_ACCOUNTS.map((a) => ({ a, st: found ? authStatus(a) : { loggedIn: false } }));
+      const claudes = await Promise.all(CLAUDE_ACCOUNTS.map(async a => ({
+        a, st: found ? await authStatus(a) : { loggedIn: false },
+      })));
       const claude = found ? { path: bin, found: true, ...claudes[0].st } : { path: null, found: false, loggedIn: false };
       // What the window shows under "AI tools": exactly what the server will run.
       const tools = [
@@ -1848,7 +1861,7 @@ code{word-break:break-all;font-size:12px;color:#a29f94;display:block;max-width:3
     } catch (e) { return send(res, 400, { error: String(e.message) }); }
   }
 
-  if (p === '/api/auth' && req.method === 'GET') return send(res, 200, { ...authStatus(), login: loginState });
+  if (p === '/api/auth' && req.method === 'GET') return send(res, 200, { ...await authStatus(), login: loginState });
   // Signing in to Claude from the phone relays the Claude sign-in, so only the owner's own copy offers it.
   if ((p === '/api/auth/login' || p === '/api/auth/code') && !OWNER) return send(res, 403, { error: 'Sign in to Claude Code on the Mac itself: open Terminal, run claude, then type /login.' });
   if (p === '/api/auth/login' && req.method === 'POST') { startLogin(); await new Promise(r => setTimeout(r, 2500)); return send(res, 200, loginState); }
@@ -1857,7 +1870,8 @@ code{word-break:break-all;font-size:12px;color:#a29f94;display:block;max-width:3
     if (!loginProc) return send(res, 400, { error: 'No sign-in in progress' });
     loginProc.stdin.write(String(code).trim() + '\n');
     await new Promise(r => setTimeout(r, 4000));
-    return send(res, 200, { ...authStatus(), login: loginState });
+    authChecks.delete(CLAUDE_ACCOUNTS[0]);
+    return send(res, 200, { ...await authStatus(), login: loginState });
   }
 
   if (p === '/api/sessions/new' && req.method === 'POST') {
@@ -2092,8 +2106,8 @@ code{word-break:break-all;font-size:12px;color:#a29f94;display:block;max-width:3
     if (action === 'rename' && req.method === 'POST') {
       const b = await body(req);
       remoteState.sessions[id] = { ...(remoteState.sessions[id] || { cwd: s?.cwd, createdAt: Date.now() }), title: String(b.title || '').slice(0, 120), renamedAt: Date.now() };
-      if (desktopRecords().has(id)) { macSync.behind = true; macSync.behindAt = Date.now(); }
       saveState(); indexCache.at = 0; emit('sessions', {});
+      await noteMacBehind(id);
       return send(res, 200, { ok: true });
     }
   }
