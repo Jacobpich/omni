@@ -195,6 +195,8 @@ final class PasteTextView: UITextView {
     override func layoutSubviews() {
         super.layoutSubviews()
         guard bounds.width > 0 else { return }
+        // Or it stays wrapped for a width the box only passed through (the panel beside the chat closing).
+        if placeholder.preferredMaxLayoutWidth != bounds.width { placeholder.preferredMaxLayoutWidth = bounds.width }
         let scroll = textHeight(width: bounds.width) > cap
         if isScrollEnabled != scroll {
             isScrollEnabled = scroll

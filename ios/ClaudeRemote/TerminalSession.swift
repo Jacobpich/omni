@@ -228,24 +228,14 @@ extension AppModel {
         } catch {}
     }
 
-    /// Opens a new terminal on the Mac (in `folder`, or the last folder used there) and shows it.
-    func openTerminal(in folder: String? = nil) async {
-        guard let api else { return }
+    /// Starts a shell on the Mac (in `folder`, or the last folder used there). Its id.
+    func newTerminal(in folder: String?) async throws -> String {
+        guard let api else { throw APIError(status: 0, code: nil, message: "Connect to your Mac first.") }
         var body: [String: Any] = TerminalSize.estimate()
         if let folder, !folder.isEmpty { body["cwd"] = folder }
-        do {
-            let r: TerminalCreated = try await api.post("/api/terminals", body)
-            terminals.insert(r.terminal, at: 0)
-            showTerminal(r.terminal.id)
-        } catch {
-            terminalError = (error as? APIError)?.message ?? error.localizedDescription
-        }
-    }
-
-    /// Shows a terminal that's open on the Mac (reattaching to it).
-    func showTerminal(_ id: String) {
-        let key = "terminal:" + id
-        if path.last != key { path.append(key) }
+        let r: TerminalCreated = try await api.post("/api/terminals", body)
+        terminals.insert(r.terminal, at: 0)
+        return r.terminal.id
     }
 
     /// The session for a terminal: kept while its screen is open elsewhere in the app too.
@@ -283,17 +273,22 @@ enum TerminalSize {
     }
     static func font(_ size: CGFloat = current) -> UIFont { .monospacedSystemFont(ofSize: size, weight: .regular) }
 
-    /// Columns and rows for a new terminal before its screen is laid out, from the window and text size.
-    static func estimate() -> [String: Any] {
-        let f = font()
-        let cell = ("W" as NSString).size(withAttributes: [.font: f])
+    /// The room a terminal will have, before it's laid out: from the window and the panel's width.
+    static func room() -> CGSize {
         let bounds = UIApplication.shared.connectedScenes.compactMap { ($0 as? UIWindowScene)?.coordinateSpace.bounds }.first
             ?? CGRect(x: 0, y: 0, width: 390, height: 844)
         #if targetEnvironment(macCatalyst)
-        let width = max(300, bounds.width - 440), height = max(200, bounds.height - 120)
+        let panel = UserDefaults.standard.double(forKey: "panelWidth")
+        return CGSize(width: (panel > 0 ? panel : 560) - 16, height: max(200, bounds.height - 90))
         #else
-        let width = bounds.width - 8, height = bounds.height * 0.5
+        return CGSize(width: bounds.width - 16, height: bounds.height * 0.5)
         #endif
-        return ["cols": max(20, Int(width / max(cell.width, 1))), "rows": max(5, Int(height / max(f.lineHeight, 1)))]
+    }
+
+    /// Columns and rows for a new terminal, from the same.
+    static func estimate() -> [String: Any] {
+        let f = font(), r = room()
+        let cell = ("W" as NSString).size(withAttributes: [.font: f])
+        return ["cols": max(20, Int(r.width / max(cell.width, 1))), "rows": max(5, Int(r.height / max(f.lineHeight, 1)))]
     }
 }

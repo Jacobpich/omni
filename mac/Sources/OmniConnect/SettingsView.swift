@@ -343,8 +343,8 @@ struct TerminalGroup: View {
 
     var body: some View {
         let setting = model.status?.terminal
-        Box(title: "Terminal", footer: error ?? "Turning it off closes any terminal that's open.") {
-            Row(title: "Allow Terminal from paired devices", detail: detail(setting), last: true) {
+        Box(title: "Terminal and tools", footer: error ?? "Turning it off closes anything that's open.") {
+            Row(title: "Allow Terminal, Files and Browser from paired devices", detail: detail(setting), last: true) {
                 Toggle("", isOn: Binding(get: { on ?? setting?.on ?? false }, set: { save($0) }))
                     .toggleStyle(.switch).labelsHidden().disabled(setting == nil || busy)
             }
@@ -354,7 +354,7 @@ struct TerminalGroup: View {
     private func detail(_ s: TerminalSetting?) -> String {
         guard let s else { return "Needs Omni's server running." }
         let open = s.open ?? 0
-        let base = "Signed-in phones can open a shell on this Mac as you."
+        let base = "Signed-in devices can open a shell, files, local web pages and iOS simulators on this Mac as you."
         return open == 0 ? base : base + (open == 1 ? " 1 terminal is open." : " \(open) terminals are open.")
     }
 

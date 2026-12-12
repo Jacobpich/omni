@@ -9,6 +9,9 @@ import SwiftUI
 /// the chat side of the window whenever no chat is open, and New chat (⌘N) brings it back.
 struct NewChatView: View {
     var embedded = false
+    /// The panel's side chat: which folder and app it starts in, instead of the last ones used.
+    var side: SideChatStart? = nil
+    @Environment(\.sideChatOpened) private var sideChatOpened
     @Environment(AppModel.self) private var app
     @Environment(\.dismiss) private var dismiss
     @State private var appId = "claude"
@@ -29,7 +32,7 @@ struct NewChatView: View {
     @ScaledMetric(relativeTo: .subheadline) private var iconSide: CGFloat = 18
 
     /// What's typed here is kept, like a chat's draft, in case the screen is closed by mistake.
-    private static let draftKey = "new-chat"
+    private var draftKey: String { side == nil ? "new-chat" : "side-chat" }
 
     private var provider: ProviderInfo? { app.provider(appId) }
     private var unavailable: Bool { provider?.available == false }
@@ -58,7 +61,7 @@ struct NewChatView: View {
                 }
                 contextLine.padding(.horizontal, 6)
                 MessageBox(text: $text, placeholder: "Ask \(who)", attachments: attachments,
-                           focus: embedded ? app.newChatRequest : 0,
+                           focus: embedded && side == nil ? app.newChatRequest : 0,
                            onSubmit: { Task { await start() } }) {
                     AddMenu(attachments: attachments, library: $library, camera: $camera)
                     modelPicker
@@ -86,9 +89,11 @@ struct NewChatView: View {
         #if targetEnvironment(macCatalyst)
         .navigationBarTitleDisplayMode(.inline)
         .macTitleBar()
+        .toolbar { if side == nil { ToolbarItem(placement: .topBarTrailing) { if app.terminalAllowed != nil { PanelButton() } } } }
+        .onChange(of: folder, initial: true) { _, f in if side == nil { app.panel.newChatFolder = f } }
         #endif
         .onChange(of: appId) { _, id in pickDefaults(id) }
-        .onChange(of: text) { _, t in app.setDraft(Self.draftKey, t) }
+        .onChange(of: text) { _, t in app.setDraft(draftKey, t) }
         // Mac: the app picked in the sidebar is the one a new chat starts in, until something's typed.
         .onChange(of: app.appFilter) { _, f in
             if f != "all", app.appIds.contains(f), text.isEmpty, attachments.isEmpty { appId = f }
@@ -96,7 +101,7 @@ struct NewChatView: View {
         .onChange(of: app.newChatRequest) { _, _ in Task { await loadFolders() } }
         .task {
             attachments.onError = { message in error = message }
-            if text.isEmpty, let d = app.draft(Self.draftKey) { text = d }
+            if text.isEmpty, let d = app.draft(draftKey) { text = d }
             followList()
             if app.providers.isEmpty { await app.loadProviders(); followList() }
             await loadFolders()
@@ -237,6 +242,7 @@ struct NewChatView: View {
         guard let api = app.api, let f: FoldersResponse = try? await api.get("/api/folders") else { return }
         recent = f.folders
         home = f.home ?? home
+        if folder.isEmpty, let s = side?.folder, !s.isEmpty { folder = s }
         if folder.isEmpty { folder = f.folders.first ?? f.home ?? "" }
     }
 
@@ -271,7 +277,8 @@ struct NewChatView: View {
 
     /// Start in the app the list shows (a second Claude account is only known once the Mac lists its apps).
     private func followList() {
-        if app.appFilter != "all", app.appIds.contains(app.appFilter) { appId = app.appFilter }
+        if let a = side?.app, app.appIds.contains(a) { appId = a }
+        else if app.appFilter != "all", app.appIds.contains(app.appFilter) { appId = app.appFilter }
         pickDefaults(appId)
     }
 
@@ -305,9 +312,11 @@ struct NewChatView: View {
             UIImpactFeedbackGenerator(style: .light).impactOccurred()
             text = ""
             attachments.items = []
-            app.setDraft(Self.draftKey, "")
+            app.setDraft(draftKey, "")
             await app.refresh()
             if !embedded { dismiss() }
+            if let sideChatOpened { sideChatOpened(r.id); return }
+            app.panel.adoptNewChat(r.id)
             app.path = [r.id]
         } catch {
             self.error = error.localizedDescription

@@ -2,169 +2,182 @@ import SwiftUI
 import UIKit
 import SwiftTerm
 
-/// A shell on the Mac, full screen: SwiftTerm draws it, the Mac runs it. Leaving the screen leaves the shell
-/// running there; coming back picks it up again with its scrollback.
-struct TerminalScreen: View {
-    let id: String
-    @Environment(AppModel.self) private var app
-    @Environment(\.scenePhase) private var scenePhase
-    @Environment(\.dismiss) private var dismiss
+/// A Terminal tab: one shell on the Mac, and its screen here. SwiftTerm draws it, the Mac runs it. The screen is kept
+/// while the tab is, so going to another tab or chat and back changes nothing in it.
+@Observable @MainActor
+final class PanelTerminal {
+    /// The shell's id on the Mac, once it has one.
+    private(set) var id: String?
+    private(set) var session: TerminalSession?
+    private(set) var error: String?
+    @ObservationIgnored let controller = TerminalController()
+    @ObservationIgnored private weak var app: AppModel?
+    private let folder: String
+    private static let shells: Set<String> = ["zsh", "bash", "sh", "fish", "login", "-zsh", "-bash"]
+
+    init(app: AppModel, folder: String, id: String? = nil) {
+        self.app = app
+        self.folder = folder
+        self.id = id
+    }
+
+    /// The program in front, or just "Terminal" while it's the shell itself.
+    var title: String {
+        guard let c = session?.command, !c.isEmpty, !Self.shells.contains(c) else { return "Terminal" }
+        return c
+    }
+    /// Closing it would end something that's running.
+    var busy: Bool {
+        guard let s = session, !s.isEnded, let c = s.command, !c.isEmpty else { return false }
+        return !Self.shells.contains(c)
+    }
+
+    /// Starts a new shell on the Mac in the tab's folder.
+    func create() {
+        error = nil
+        id = nil
+        session = nil
+        Task {
+            do {
+                guard let app else { return }
+                id = try await app.newTerminal(in: folder)
+                attach()
+                app.panel.save()
+            } catch { self.error = error.localizedDescription }
+        }
+    }
+
+    /// Joins the shell, or picks it up again with its scrollback.
+    func attach() {
+        guard let id, let app else { return }
+        if session == nil, let s = app.terminalSession(id) {
+            controller.join(s)
+            session = s
+        }
+        session?.connect()
+    }
+
+    func resume() { if session != nil { attach() } }
+    func pause() { session?.disconnect() }
+
+    func close() async {
+        controller.end()
+        if let id { await app?.closeTerminal(id) }
+    }
+}
+
+struct PanelTerminalView: View {
+    let terminal: PanelTerminal
     @Environment(\.colorScheme) private var scheme
-    @State private var controller = TerminalController()
-    @State private var session: TerminalSession?
-    @State private var confirmClose = false
 
     var body: some View {
-        Group {
-            if let session {
-                TerminalSurface(session: session, controller: controller)
-                    .padding(.leading, 4)
-                    .background(SwiftUI.Color(uiColor: TerminalTheme.background(scheme)).ignoresSafeArea())
-                    .overlay(alignment: .bottom) { endedBar(session) }
-                    .overlay { if session.phase == .connecting { ProgressView() } }
-            } else {
-                ContentUnavailableView("Not connected", systemImage: "apple.terminal", description: Text("Connect to your Mac first."))
+        ZStack {
+            if let e = terminal.error {
+                PanelMessage(icon: "terminal", title: "Couldn't open a terminal", text: e, button: "Try Again") { terminal.create() }
+            } else if let s = terminal.session {
+                TerminalSurface(controller: terminal.controller, ended: s.isEnded)
+                    .padding(.leading, 12)
+                    .padding(.trailing, 4)
+                    .padding(.top, 2)
+                    .opacity(s.phase == .connecting ? 0 : 1)
+                    .safeAreaInset(edge: .bottom, spacing: 0) { status(s) }
             }
         }
-        .navigationBarTitleDisplayMode(.inline)
-        #if targetEnvironment(macCatalyst)
-        .toolbarBackground(SwiftUI.Color(uiColor: TerminalTheme.background(scheme)), for: .navigationBar)
-        .toolbarBackground(.visible, for: .navigationBar)
-        #endif
-        .toolbar {
-            ToolbarItem(placement: .principal) {
-                VStack(spacing: 0) {
-                    Text(title).font(.subheadline.bold()).lineLimit(1)
-                    Text(subtitle).font(.caption2).foregroundStyle(.secondary).lineLimit(1).truncationMode(.head)
-                }
-            }
-            ToolbarItem(placement: .topBarTrailing) { menu }
-        }
-        .confirmationDialog("Close this terminal?", isPresented: $confirmClose, titleVisibility: .visible) {
-            Button("Close Terminal", role: .destructive) { close() }
-        } message: {
-            Text("This ends the shell on the Mac and everything running in it.")
-        }
-        .task {
-            if session == nil { session = app.terminalSession(id) }
-            session?.connect()
-        }
-        .onDisappear { session?.disconnect() }
-        .onChange(of: scenePhase) { _, p in
-            if p == .active { session?.connect() } else if p == .background { session?.disconnect() }
-        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(SwiftUI.Color(uiColor: TerminalTheme.background(scheme)))
+        .onAppear { terminal.attach(); terminal.controller.focus() }
     }
 
-    private var title: String { session?.command ?? app.terminals.first { $0.id == id }?.command ?? "Terminal" }
-
-    private var subtitle: String {
-        switch session?.phase {
-        case .reconnecting?: return "Reconnecting…"
-        case .connecting?: return "Connecting…"
-        default: return TerminalInfo.short(session?.folder ?? app.terminals.first { $0.id == id }?.cwd)
+    /// Only when there's something to say: the connection dropped, or the shell is gone.
+    @ViewBuilder private func status(_ s: TerminalSession) -> some View {
+        switch s.phase {
+        case .reconnecting:
+            HStack(spacing: 8) { Spinner(size: 12); Text("Reconnecting…"); Spacer() }
+                .font(.footnote).foregroundStyle(.secondary)
+                .padding(.horizontal, 14).padding(.vertical, 8)
+        case .ended(let why):
+            HStack(spacing: 12) {
+                Text(why).foregroundStyle(.secondary).lineLimit(2)
+                Spacer(minLength: 8)
+                Button("New Terminal") { terminal.create() }.buttonStyle(.bordered).controlSize(.small)
+            }
+            .font(.footnote)
+            .padding(.horizontal, 14).padding(.vertical, 8)
+        default: EmptyView()
         }
     }
+}
 
-    private var menu: some View {
-        Menu {
-            Button("Paste", systemImage: "doc.on.clipboard") { controller.paste() }
-                .disabled(session?.phase != .live)
-            Section("Text Size") {
-                Button("Bigger", systemImage: "textformat.size.larger") { controller.changeFont(by: 1) }
-                    .keyboardShortcut("+", modifiers: .command)
-                Button("Smaller", systemImage: "textformat.size.smaller") { controller.changeFont(by: -1) }
-                    .keyboardShortcut("-", modifiers: .command)
-            }
-            Section {
-                Button("New Terminal Here", systemImage: "plus") {
-                    Task { await app.openTerminal(in: session?.folder) }
-                }
-                let others = app.terminals.filter { $0.id != id }
-                if !others.isEmpty {
-                    Menu("Open Terminals", systemImage: "apple.terminal") {
-                        ForEach(others) { t in
-                            Button { app.showTerminal(t.id) } label: {
-                                Text(t.title)
-                                Text(t.shortFolder)
-                            }
-                        }
-                    }
-                }
-            }
-            Section {
-                Button("Close Terminal", systemImage: "xmark.circle", role: .destructive) { confirmClose = true }
-            }
-        } label: { Image(systemName: "ellipsis.circle") }
-        .accessibilityLabel("Terminal options")
-    }
-
-    /// Shown once the shell is gone: why, and what to do next.
-    @ViewBuilder private func endedBar(_ session: TerminalSession) -> some View {
-        if case .ended(let why) = session.phase {
-            VStack(spacing: 0) {
-                Divider()
-                HStack(spacing: 16) {
-                    Text(why).font(.subheadline).foregroundStyle(.secondary).lineLimit(2)
-                    Spacer(minLength: 8)
-                    Button("New Terminal") { Task { await app.openTerminal(in: session.folder) } }
-                    Button("Done") { leave() }.bold()
-                }
-                .padding(.horizontal, 16).padding(.vertical, 12)
-            }
-            .background(.bar)
+struct TerminalMenuItems: View {
+    let terminal: PanelTerminal
+    var body: some View {
+        let live = terminal.session?.phase == .live
+        Button("Paste", systemImage: "doc.on.clipboard") { terminal.controller.paste() }.disabled(!live)
+        Button("Clear", systemImage: "eraser") { terminal.session?.send(Data([0x0c])) }
+            .keyboardShortcut("k", modifiers: .command).disabled(!live)
+        if let f = terminal.session?.folder {
+            Button("Copy Folder Path", systemImage: "folder") { UIPasteboard.general.string = f }
         }
-    }
-
-    private func close() {
-        Task {
-            await app.closeTerminal(id)
-            leave()
+        Section("Text Size") {
+            Button("Bigger", systemImage: "textformat.size.larger") { terminal.controller.changeFont(by: 1) }
+                .keyboardShortcut("+", modifiers: .command)
+            Button("Smaller", systemImage: "textformat.size.smaller") { terminal.controller.changeFont(by: -1) }
+                .keyboardShortcut("-", modifiers: .command)
         }
-    }
-
-    private func leave() {
-        app.terminalSessions[id] = nil
-        if let i = app.path.lastIndex(of: "terminal:" + id) { app.path.remove(at: i) } else { dismiss() }
     }
 }
 
 // MARK: - The terminal itself
 
-/// SwiftTerm's terminal view, fed by the session.
-struct TerminalSurface: UIViewRepresentable {
-    let session: TerminalSession
+/// Holds a view that outlives its place on screen (a terminal, a web page) and keeps it the box's size. It isn't
+/// resized until the box has a size, so a terminal never hears of one that isn't real.
+final class FillBox: UIView {
+    private let inner: UIView
+    init(_ inner: UIView) {
+        self.inner = inner
+        super.init(frame: .zero)
+        inner.removeFromSuperview()
+        inner.autoresizingMask = []
+        addSubview(inner)
+    }
+    required init?(coder: NSCoder) { fatalError("not used") }
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        if inner.superview === self, bounds.width > 40, bounds.height > 20, inner.frame != bounds { inner.frame = bounds }
+    }
+}
+
+/// Puts the tab's own SwiftTerm view on screen.
+private struct TerminalSurface: UIViewRepresentable {
     let controller: TerminalController
+    let ended: Bool
     @Environment(\.colorScheme) private var scheme
 
-    func makeUIView(context: Context) -> TerminalView {
-        let view = TerminalView(frame: CGRect(x: 0, y: 0, width: 320, height: 480), font: TerminalSize.font())
-        controller.attach(view, session: session)
-        return view
+    func makeUIView(context: Context) -> UIView {
+        FillBox(controller.view)
     }
 
-    func updateUIView(_ view: TerminalView, context: Context) {
+    func updateUIView(_ box: UIView, context: Context) {
         controller.applyTheme(scheme)
-        if case .ended = session.phase, view.isFirstResponder { _ = view.resignFirstResponder() }
-    }
-
-    static func dismantleUIView(_ view: TerminalView, coordinator: ()) {
-        view.updateUiClosed()
+        if ended, controller.view.isFirstResponder { _ = controller.view.resignFirstResponder() }
     }
 }
 
 /// Connects SwiftTerm's view to the session: output in, keys and size out, colours, text size and the key row.
 @MainActor
 final class TerminalController: NSObject {
-    weak var view: TerminalView?
+    /// Made the size it's expected to get, so what arrives before it's shown wraps right; its real one goes to the Mac
+    /// once it's laid out (sizeChanged).
+    private(set) lazy var view: TerminalView = make()
     weak var session: TerminalSession?
     private var keyRow: TerminalKeyRow?
     private var scheme: ColorScheme?
     private var pinchStart: CGFloat = TerminalSize.current
 
-    func attach(_ view: TerminalView, session: TerminalSession) {
-        self.view = view
-        self.session = session
+    private func make() -> TerminalView {
+        let view = TerminalView(frame: CGRect(origin: .zero, size: TerminalSize.room()), font: TerminalSize.font())
         view.terminalDelegate = self
+        view.focusEffect = nil               // no Mac focus border around it; the cursor shows where typing goes
         view.optionAsMetaKey = true
         view.allowMouseReporting = false     // a drag scrolls back through output instead
         view.getTerminal().changeHistorySize(10_000)
@@ -174,31 +187,48 @@ final class TerminalController: NSObject {
         view.inputAccessoryView = row
         #endif
         view.addGestureRecognizer(UIPinchGestureRecognizer(target: self, action: #selector(pinched(_:))))
-        session.onOutput = { [weak view] data in
-            view?.feed(byteArray: ArraySlice([UInt8](data)))
+        return view
+    }
+
+    func join(_ session: TerminalSession) {
+        self.session = session
+        view.getTerminal().resetToInitialState()
+        if let s = scheme { scheme = nil; applyTheme(s) }
+        session.onOutput = { [weak self] data in
+            self?.view.feed(byteArray: ArraySlice([UInt8](data)))
         }
-        session.onReset = { [weak self, weak view] in
-            guard let view else { return }
+        session.onReset = { [weak self] in
+            guard let view = self?.view else { return }
             view.getTerminal().resetToInitialState()
             if let s = self?.scheme { self?.scheme = nil; self?.applyTheme(s) }
             // The Mac's idea of the size may be another device's: send this screen's.
+            // (One that hasn't been on screen yet has no size of its own to send.)
             let t = view.getTerminal()
-            self?.session?.resize(cols: t.cols, rows: t.rows)
+            if view.window != nil { self?.session?.resize(cols: t.cols, rows: t.rows) }
         }
-        // The size goes to the Mac once SwiftUI has laid the view out (sizeChanged), not this placeholder frame's.
-        // The keyboard comes up straight away, like Terminal.
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { [weak view] in _ = view?.becomeFirstResponder() }
     }
 
+    /// Ready to type into straight away, like Terminal.
+    func focus() {
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { [weak self] in
+            guard let self, view.window != nil else { return }
+            _ = view.becomeFirstResponder()
+        }
+    }
+
+    /// The tab is closing.
+    func end() { view.updateUiClosed() }
+
     func applyTheme(_ scheme: ColorScheme) {
-        guard let view, scheme != self.scheme else { return }
+        guard scheme != self.scheme else { return }
         self.scheme = scheme
         let bg = TerminalTheme.background(scheme), fg = TerminalTheme.foreground(scheme)
         view.nativeBackgroundColor = bg
         view.nativeForegroundColor = fg
         view.backgroundColor = bg
         view.layer.backgroundColor = bg.cgColor
-        view.caretColor = UIColor.tintColor
+        view.caretColor = fg.withAlphaComponent(0.75)
+        view.caretTextColor = bg
         view.selectedTextBackgroundColor = UIColor.tintColor.withAlphaComponent(scheme == .dark ? 0.45 : 0.28)
         view.indicatorStyle = scheme == .dark ? .white : .black
         view.installColors(TerminalTheme.palette(scheme))
@@ -208,7 +238,7 @@ final class TerminalController: NSObject {
     }
 
     func paste() {
-        view?.paste(nil)
+        view.paste(nil)
     }
 
     func changeFont(by step: CGFloat) {
@@ -217,14 +247,14 @@ final class TerminalController: NSObject {
 
     private func setFont(_ size: CGFloat) {
         let s = min(max(size.rounded(), TerminalSize.range.lowerBound), TerminalSize.range.upperBound)
-        guard let view, s != view.font.pointSize else { return }
+        guard s != view.font.pointSize else { return }
         UserDefaults.standard.set(Double(s), forKey: TerminalSize.key)
         view.font = TerminalSize.font(s)
     }
 
     @objc private func pinched(_ g: UIPinchGestureRecognizer) {
         switch g.state {
-        case .began: pinchStart = view?.font.pointSize ?? TerminalSize.current
+        case .began: pinchStart = view.font.pointSize
         case .changed: setFont(pinchStart * g.scale)
         default: break
         }
@@ -238,7 +268,7 @@ extension TerminalController: @preconcurrency TerminalViewDelegate {
     }
 
     func sizeChanged(source: TerminalView, newCols: Int, newRows: Int) {
-        session?.resize(cols: newCols, rows: newRows)
+        if source.superview != nil { session?.resize(cols: newCols, rows: newRows) }
     }
 
     func setTerminalTitle(source: TerminalView, title: String) {}
@@ -429,12 +459,9 @@ final class TerminalKeyRow: UIInputView, UIInputViewAudioFeedback {
 /// The terminal's colours, following the app's light and dark appearance. The 16 ANSI colours are tuned so
 /// `ls -G`, git and compiler output stay readable on either background.
 enum TerminalTheme {
+    /// The chat's own grey, so the terminal is part of the page rather than a box on it.
     static func background(_ s: ColorScheme) -> UIColor {
-        #if targetEnvironment(macCatalyst)
-        s == .dark ? UIColor(white: 0.11, alpha: 1) : .white
-        #else
-        s == .dark ? .black : .white
-        #endif
+        UIColor.systemBackground.resolvedColor(with: UITraitCollection(userInterfaceStyle: s == .dark ? .dark : .light))
     }
 
     static func foreground(_ s: ColorScheme) -> UIColor {

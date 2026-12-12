@@ -131,8 +131,8 @@ final class AppModel {
     var terminalAllowed: Bool?
     var terminals: [TerminalInfo] = []
     var terminalFolder: String?
-    /// Why a terminal couldn't be opened, for an alert.
-    var terminalError: String?
+    /// The panel beside a chat (SidePanel.swift).
+    let panel = SidePanel()
     @ObservationIgnored var terminalSessions: [String: TerminalSession] = [:]
 
     /// Show each command, file read and search in chats. Off: only the conversation, plus one line saying what it's doing.
@@ -156,6 +156,7 @@ final class AppModel {
     var isPaired: Bool { api != nil }
 
     init() {
+        panel.attach(self)
         // Testing: `-pair <link>` launch argument pairs without the "Open in…" prompt.
         let args = ProcessInfo.processInfo.arguments
         // The last app list shows instantly; a fresh one replaces it once the Mac answers.

@@ -106,7 +106,7 @@ function scanModes(map, tail, buf) {
 }
 
 export class Terminals {
-  /// `allowed()`: the "Allow Terminal from paired devices" switch. `idleMs`: how long a shell nobody's
+  /// `allowed()`: the "Allow Terminal, Files and Browser from paired devices" switch. `idleMs`: how long a shell nobody's
   /// attached to keeps running.
   constructor({ allowed = () => true, idleMs = IDLE_MS, home = os.homedir(), log = console.log } = {}) {
     this.allowed = allowed;
@@ -427,11 +427,11 @@ export class Terminals {
   }
 }
 
-const OFF_TEXT = 'Terminal is turned off on this Mac. Turn on "Allow Terminal from paired devices" in Omni Connect › Settings › Phone.';
+const OFF_TEXT = 'Terminal is turned off on this Mac. Turn on "Allow Terminal, Files and Browser from paired devices" in Omni Connect › Settings › Phone.';
 
 /// A browser always says which page opened a connection; one from another site is turned away, so a page
 /// elsewhere can't use this Mac's login cookie to open a shell. The apps send no Origin.
-function sameOrigin(req) {
+export function sameOrigin(req) {
   const o = req.headers.origin;
   if (!o) return true;
   try { return new URL(o).host === String(req.headers.host || ''); } catch { return false; }
