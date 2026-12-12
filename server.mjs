@@ -2182,7 +2182,7 @@ code{word-break:break-all;font-size:12px;color:#a29f94;display:block;max-width:3
         if (b.do === 'retry' && !requeueFailed(id, b.qid)) return send(res, 404, { error: 'That message is gone.' });
         if (b.do === 'now') requeueFailed(id);
         const out = await sendProviderWaiting(id, rt);
-        if (out?.held) return send(res, 409, { error: 'busy', locked: true, message: `${out.held.split('. Close it')[0]}. Your message goes by itself about a minute after you close the chat there.` });
+        if (out?.held) return send(res, 409, { error: 'busy', locked: true, message: `${out.held.split(' on your Mac has this chat open')[0]} still has this chat open on your Mac. Your message goes by itself about a minute after you close it there.` });
         return out?.error ? send(res, 500, { error: out.error }) : send(res, 200, { ok: true });
       }
       return send(res, 400, { error: 'Unknown action' });

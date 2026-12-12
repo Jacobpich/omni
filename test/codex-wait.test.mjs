@@ -90,7 +90,8 @@ test('a message to a Codex chat open in another program waits, then goes when it
     // "Send now" can't take a chat from the program that has it open: it keeps waiting and says why.
     const now = await srv.post(`/api/sessions/${id}/waiting`, { do: 'now' });
     assert.equal(now.status, 409);
-    assert.match(now.body.message, /goes by itself/);
+    assert.match(now.body.message, /still has this chat open on your Mac\. Your message goes by itself/);
+    assert.doesNotMatch(now.body.message, /only one program|separate copy/);
     w = (await srv.get(`/api/sessions/${id}?limit=1`)).body.waiting;
     assert.deepEqual(w.map((x) => [x.text, x.failed]), [['from the phone', false]]);
 
