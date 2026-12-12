@@ -272,8 +272,8 @@ const suggestions = new Suggestions({ enabled: suggestOn() });
 const permHook = new PermissionHook({ port: config.port, rank: EDITION === 'connect' ? 1 : 2, settingsFiles: ACCOUNTS_ON ? CLAUDE_ACCOUNTS.map((a) => path.join(a.dir, 'settings.json')) : null });
 permHook.start();
 // Terminal: a shell on this Mac from a paired device (providers/terminal.mjs). config.json's `terminal` is the
-// "Allow Terminal from paired devices" switch in Omni Connect › Settings › Phone; it's on unless set to false.
-const terminalAllowed = () => config.terminal !== false;
+// "Allow Terminal from paired devices" switch in Omni Connect › Settings › Phone; it's off unless set to true.
+const terminalAllowed = () => config.terminal === true;
 const terminals = new Terminals({ allowed: terminalAllowed, idleMs: Number(process.env.OMNI_TERMINAL_IDLE_MS) || undefined });
 
 // Child processes must use this Mac's own Claude Code login, not the desktop app's private proxy.

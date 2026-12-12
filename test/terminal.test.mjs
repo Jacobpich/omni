@@ -21,7 +21,7 @@ for (const d of [home, data, work]) fs.mkdirSync(d, { recursive: true });
 // An empty .zshrc keeps zsh from asking a new user to set it up.
 for (const f of ['.zshrc', '.zprofile', '.bash_profile']) fs.writeFileSync(path.join(home, f), '');
 const KEY = 'terminal-test-key-' + Math.random().toString(36).slice(2);
-fs.writeFileSync(path.join(data, 'config.json'), JSON.stringify({ token: KEY, codex: false, forge: false }));
+fs.writeFileSync(path.join(data, 'config.json'), JSON.stringify({ token: KEY, codex: false, forge: false, terminal: true }));
 
 const port = await new Promise((resolve) => {
   const s = net.createServer().listen(0, '127.0.0.1', () => { const p = s.address().port; s.close(() => resolve(p)); });
