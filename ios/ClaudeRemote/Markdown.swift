@@ -1,6 +1,6 @@
 import SwiftUI
 
-/// Lightweight Markdown: code blocks, headings, lists, quotes, tables (as monospaced), inline styles.
+/// Lightweight Markdown: code blocks, headings, lists, quotes, tables (monospaced, in a box), inline styles.
 /// Set in the chat's own typeface (`chatTypography`, from the chat's app).
 struct MarkdownView: View {
     let text: String
@@ -25,14 +25,15 @@ struct MarkdownView: View {
                     }
                     .font(type.body)
                     .padding(.leading, CGFloat(indent) * 14)
+                    // Its dot, the gap and the text are each rounded up to whole pixels, which can make the row a
+                    // third of a point wider than offered; held to the offer, it can't widen the chat.
+                    .exactWidth()
                 case .quote(let t):
                     Text(inline(t)).font(type.body).lineSpacing(type.leading * textScale).foregroundStyle(.secondary)
                         .padding(.leading, 10)
                         .overlay(alignment: .leading) { Rectangle().fill(.quaternary).frame(width: 3) }
                 case .table(let t):
-                    ScrollView(.horizontal, showsIndicators: false) {
-                        Text(t).font(.system(.caption, design: .monospaced))
-                    }
+                    TableBox(table: t)
                 case .rule:
                     Divider()
                 case .paragraph(let t):
@@ -90,14 +91,16 @@ struct CodeBox: View {
 
     var body: some View {
         HStack(alignment: .top, spacing: 8) {
+            // Long lines scroll sideways inside the box (only when there's more to see); the chat stays put.
             ScrollView(.horizontal, showsIndicators: false) {
                 Text(Self.highlight(code))
                     .font(type.code)
                     .lineSpacing(2)
                     .textSelection(.enabled)
                     .fixedSize(horizontal: true, vertical: false)
-                    .padding(.vertical, 12).padding(.leading, 14)
+                    .padding(.vertical, 12).padding(.leading, 14).padding(.trailing, 4)
             }
+            .scrollBounceBehavior(.basedOnSize, axes: .horizontal)
             Button {
                 UIPasteboard.general.string = code
                 withAnimation { copied = true }
@@ -114,7 +117,7 @@ struct CodeBox: View {
             .help("Copy")
             .accessibilityLabel(copied ? "Copied" : "Copy")
         }
-        .frame(maxWidth: .infinity, alignment: .leading)
+        .exactWidth()
         .background(Color(.secondarySystemBackground), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
         .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(Color.primary.opacity(0.08)))
     }
@@ -149,6 +152,35 @@ struct CodeBox: View {
             }
         }
         return out
+    }
+}
+
+/// A Markdown table, the way Claude shows one: in its own box like a code block, the columns lined up and the
+/// header row in bold. One wider than the reply scrolls sideways inside the box; the chat around it never moves.
+struct TableBox: View {
+    let table: String
+
+    var body: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            Text(Self.styled(table))
+                .font(.system(.caption, design: .monospaced))
+                .lineSpacing(3)
+                .fixedSize(horizontal: true, vertical: false)
+                .padding(.vertical, 10).padding(.horizontal, 12)
+        }
+        .scrollBounceBehavior(.basedOnSize, axes: .horizontal)
+        .exactWidth()
+        .background(Color(.secondarySystemBackground), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(Color.primary.opacity(0.08)))
+    }
+
+    /// The first row (the header) in bold; monospaced bold is as wide as regular, so the columns stay lined up.
+    static func styled(_ table: String) -> AttributedString {
+        let lines = table.components(separatedBy: "\n")
+        var header = AttributedString(lines.first ?? "")
+        header.inlinePresentationIntent = .stronglyEmphasized
+        guard lines.count > 1 else { return header }
+        return header + AttributedString("\n" + lines.dropFirst().joined(separator: "\n"))
     }
 }
 

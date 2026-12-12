@@ -617,8 +617,8 @@ struct ToolRow: View {
                         }
                     }
                     .textSelection(.enabled)
-                    .frame(maxWidth: .infinity, alignment: .leading)
                     .padding(10)
+                    .exactWidth()
                 }
                 .frame(maxHeight: 300)
             }
@@ -631,12 +631,22 @@ struct ToolRow: View {
 extension View {
     /// On a Mac the chat reads like Claude's: a centered column about two-thirds of the window wide
     /// (never narrower than 560 points or wider than 880). On iPhone it fills the screen as before.
+    /// Either way it's exactly as wide as it's offered (`exactWidth`), so a chat never pans sideways.
     @ViewBuilder func readingColumn() -> some View {
         #if targetEnvironment(macCatalyst)
         self.containerRelativeFrame(.horizontal) { w, _ in min(w - 24, min(880, max(560, w * 0.68))) }
-            .frame(maxWidth: .infinity)
+            .exactWidth(alignment: .center)
         #else
-        self
+        self.exactWidth()
         #endif
+    }
+
+    /// Exactly the width offered: never narrower, and never wider whatever's inside. Text and stacks round their
+    /// sizes up to whole pixels, so a row can come back a third of a point wider than it was offered (a list item:
+    /// its dot, the gap and the text, each rounded up). A vertical ScrollView takes its content's width, so that
+    /// third of a point made the chat wider than the screen, and a scroll view whose content is wider than it
+    /// pans sideways, the whole chat with it. Put this on what a ScrollView scrolls.
+    func exactWidth(alignment: Alignment = .leading) -> some View {
+        frame(minWidth: 0, maxWidth: .infinity, alignment: alignment)
     }
 }
