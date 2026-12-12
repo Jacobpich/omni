@@ -136,6 +136,11 @@ struct AssistantTopBar<Logo: View, Items: View>: View {
         .background {
             if let background { background.ignoresSafeArea(edges: .top) } else { Rectangle().fill(.bar).ignoresSafeArea(edges: .top) }
         }
+        #if targetEnvironment(macCatalyst)
+        // This bar is the window's title bar here: double-click it to zoom.
+        .contentShape(Rectangle())
+        .onTapGesture(count: 2) { TitleBarDoubleClick.act() }
+        #endif
         .environment(\.colorScheme, background.map { $0.isDark ? .dark : .light } ?? colorScheme)
     }
 
