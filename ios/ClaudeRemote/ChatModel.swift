@@ -20,13 +20,7 @@ final class ChatModel {
     let app: AppModel
 
     var summary: ChatSummary?
-    private var items: [Item] = []        // loaded part of the transcript, from `offset` on
-    var rows: [Item] = []                 // what's shown (tool results are folded into their tool row)
-    var echoes: [Item] = []               // messages we sent that the Mac hasn't recorded yet, shown after the rows
-    var toolResults: [String: Item] = [:]
-    var toolItems: [String: Item] = [:]   // every tool step by its id, for the "Ran 3 commands ›" rows
-    var offset = 0                        // index of the first loaded item in the full transcript
-    var count: Int { items.count }
+    private(set) var transcript = ChatTranscript()
     var partial = ""
     var runnerState: String?
     var shared = false                    // runs in a shared service (none of the current apps do)
@@ -52,7 +46,6 @@ final class ChatModel {
     var notice: String?
     var noticeCanFork = false
     var bump = 0                          // changes whenever content grows; drives auto-scroll
-    var activity: String?                 // what it's doing right now, in plain words ("Reading files")
     var sentImages: [String: [UIImage]] = [:]   // photos sent from here, by message text, to show in the bubble
     /// What you'll probably say next, guessed when a reply finishes; gray in the empty message box, swipe right to use it.
     var suggestion: String?
@@ -102,6 +95,8 @@ final class ChatModel {
 
     func stop() {
         streamTask?.cancel(); streamTask = nil
+        reloadTask?.cancel(); reloadTask = nil
+        suggestTask?.cancel(); suggestTask = nil
     }
 
     func load(limit: Int = 300) async {
@@ -112,8 +107,7 @@ final class ChatModel {
             // Picked on another device or the web page: the Mac's copy is the latest.
             if let m = r.session?.chosenModel, !m.isEmpty, m != chosenModel { chosenModel = m }
             if let s = r.session { chosenEffort = s.chosenEffort; ultracode = s.ultracode == true }
-            offset = r.offset ?? 0
-            setItems(r.items)
+            transcript.load(r.items, offset: r.offset ?? 0, showTools: app.showTools)
             waiting = r.waiting ?? []
             agents = Dictionary((r.agents ?? []).map { ($0.id, $0) }, uniquingKeysWith: { $1 })
             if let run = r.runner {
@@ -141,77 +135,23 @@ final class ChatModel {
     }
 
     func loadEarlier() async {
-        await load(limit: offset + count + 300)
+        await load(limit: transcript.offset + transcript.count + 300)
     }
 
-    private func setItems(_ new: [Item]) {
-        items = new
-        rebuild()
-    }
-
-    /// Rows and tool results come from `items`; unchanged items keep their identity, so only changed rows redraw.
-    /// Tool steps are left out unless Settings says to show them.
-    /// The Mac's copy of a message we sent: the same text (a video adds where it was put), or pictures alone.
-    static func isCopy(_ real: Item, of echo: Item) -> Bool {
-        guard real.kind == "user" else { return false }
-        let mine = (echo.text ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-        if mine.isEmpty { return (real.images ?? 0) > 0 }
-        return (real.text ?? "").trimmingCharacters(in: .whitespacesAndNewlines).hasPrefix(mine)
-    }
-
-    func rebuild() {
-        var r: [Item] = [], res: [String: Item] = [:], byId: [String: Item] = [:]
-        r.reserveCapacity(items.count)
-        let tools = app.showTools
-        // Like Claude: each run of tool steps between messages becomes one quiet "Ran 3 commands ›" row.
-        var run: [Item] = []
-        func closeRun() {
-            guard let first = run.first else { return }
-            var g = Item(kind: "toolgroup")
-            g.localId = first.localId                       // stable identity, so the row doesn't redraw
-            g.text = toolGroupLabel(run.map { $0.name })
-            g.summary = run.compactMap(\.toolId).joined(separator: "\n")
-            r.append(g)
-            run = []
-        }
-        for it in items {
-            if it.kind == "tool_result" {
-                if let t = it.toolUseId { res[t] = it }
-            } else if it.kind == "tool" {
-                if let t = it.toolId { byId[t] = it }
-                if tools { r.append(it) } else { run.append(it) }
-            } else {
-                closeRun()
-                r.append(it)
-            }
-        }
-        closeRun()
-        // Our messages the Mac hasn't recorded yet show after the reply being written, where they'll land.
-        var tail: [Item] = []
-        while let last = r.last, last.echo { tail.insert(r.removeLast(), at: 0) }
-        rows = r
-        echoes = tail
-        toolResults = res
-        toolItems = byId
-        // The last step, if it's a tool still going, says what it's up to.
-        if let last = items.last(where: { $0.kind != "tool_result" && !$0.echo }), last.kind == "tool",
-           let tid = last.toolId, res[tid] == nil {
-            activity = activityText(last.name)
-        } else {
-            activity = nil
-        }
+    func updateToolVisibility() {
+        transcript.rebuild(showTools: app.showTools)
     }
 
     /// Asks the Mac for Claude Code's guess at your next message once a reply has finished (the Mac keeps the latest one).
     func scheduleSuggestion(after delay: Double = 0.4) {
         suggestTask?.cancel()
         // Only Claude Code hands these over (Codex and Forge don't), for chats Omni has run.
-        guard app.api != nil, isClaudeApp(appId), !working, !macWorking, items.last?.kind == "assistant" else { return }
+        guard app.api != nil, isClaudeApp(appId), !working, !macWorking, transcript.endsWithReply else { return }
         suggestTask = Task { [weak self] in
             try? await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
             guard let self, !Task.isCancelled, let api = self.app.api else { return }
             let r: SuggestionResponse? = try? await api.get("/api/sessions/\(self.id)/suggestion")
-            guard !Task.isCancelled, !self.working, self.items.last?.kind == "assistant" else { return }
+            guard !Task.isCancelled, !self.working, self.transcript.endsWithReply else { return }
             // Nothing back leaves one that came as an event: it's cleared as soon as you (or the Mac) send again.
             let t = r?.text?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
             if !t.isEmpty { self.suggestion = t }
@@ -221,8 +161,8 @@ final class ChatModel {
     private func scheduleReload() {
         reloadTask?.cancel()
         reloadTask = Task { [weak self] in
-            try? await Task.sleep(nanoseconds: 250_000_000)
-            await self?.load(limit: max(300, (self?.count ?? 0) + 20))
+            do { try await Task.sleep(nanoseconds: 250_000_000) } catch { return }
+            await self?.load(limit: max(300, (self?.transcript.count ?? 0) + 20))
         }
     }
 
@@ -236,14 +176,15 @@ final class ChatModel {
             while !Task.isCancelled {
                 do {
                     for try await (event, data) in api.events(session: self?.id) {
+                        guard !Task.isCancelled, self?.app.api === api else { return }
                         delay = 1
                         self?.handle(event, data)
                     }
                 } catch {}
                 if Task.isCancelled { return }
-                try? await Task.sleep(nanoseconds: delay * 1_000_000_000)
+                do { try await Task.sleep(nanoseconds: delay * 1_000_000_000) } catch { return }
                 delay = min(delay * 2, 10)
-                await self?.load(limit: max(300, (self?.count ?? 0) + 20))
+                await self?.load(limit: max(300, (self?.transcript.count ?? 0) + 20))
             }
         }
     }
@@ -253,14 +194,7 @@ final class ChatModel {
         switch event {
         case "transcript":
             guard let d = try? dec.decode(TranscriptEvent.self, from: data), d.id == id else { return }
-            // `from` is the first item that changed; everything from there on is replaced,
-            // so tool rows update in place (running -> done) and our own echo of a sent message is swapped for the real one.
-            let rel = d.from - offset
-            if rel >= 0 && rel <= items.count {
-                // A message sent mid-turn reaches the transcript only once Claude takes it in; until then it stays at the end.
-                let kept = items[rel...].filter { e in e.echo && !d.items.contains { Self.isCopy($0, of: e) } }
-                items.replaceSubrange(rel..., with: d.items + kept)
-                rebuild()
+            if transcript.apply(d) {
                 if d.items.contains(where: { $0.kind == "assistant" }) { partial = "" }
                 if d.items.contains(where: { $0.kind == "user" }) { suggestion = nil }
                 bump += 1
@@ -279,7 +213,7 @@ final class ChatModel {
             runnerState = d.state == "closed" ? nil : d.state
             if working { suggestTask?.cancel(); suggestion = nil } else { scheduleSuggestion() }
             // The turn is over, so the Mac has every message we sent: settle any we still show on what it has.
-            if !working && items.contains(where: \.echo) { scheduleReload() }
+            if !working && !transcript.echoes.isEmpty { scheduleReload() }
             if d.state == "closed" { shared = false }
             if let m = d.model { model = m }
             if let e = d.effort { effort = e }
@@ -309,7 +243,7 @@ final class ChatModel {
         case "approval":
             if let a = try? dec.decode(Approval.self, from: data) { app.addApproval(a) }
         case "approval_done":
-            if let d = try? dec.decode(ApprovalDone.self, from: data) { app.approvals[d.id] = nil }
+            if let d = try? dec.decode(ApprovalDone.self, from: data) { app.approvalInbox.finish(d) }
         default: break
         }
     }
@@ -330,14 +264,12 @@ final class ChatModel {
         if !fork {
             var it = Item(kind: "user", text: text, images: images.isEmpty ? nil : images.count)
             it.pending = true
-            it.echo = true
             echo = it.localId
-            items.append(it)
-            rebuild()
+            transcript.addEcho(it)
             bump += 1
         }
         func dropEcho() {
-            if let e = echo, let i = items.firstIndex(where: { $0.localId == e }) { items.remove(at: i); rebuild() }
+            if let echo { transcript.dropEcho(echo) }
         }
         // Videos go to the Mac as files first; the message says where, and carries a few stills as pictures.
         let payload: (text: String, images: [[String: String]])
@@ -371,7 +303,7 @@ final class ChatModel {
                 bump += 1
                 return id
             }
-            if let e = echo, let i = items.firstIndex(where: { $0.localId == e }) { items[i].pending = false; rebuild() }
+            if let echo { transcript.sent(echo) }
             if runnerState == nil || runnerState == "idle" { runnerState = "running" }
             bump += 1
             return id
@@ -396,7 +328,10 @@ final class ChatModel {
         do {
             let _: OKResponse = try await api.post("/api/sessions/\(id)/waiting", body)
         } catch {
+            // Why it's still waiting (Codex still has the chat open on the Mac): the message stays queued, so
+            // no "send as a separate copy" here.
             notice = error.localizedDescription
+            noticeCanFork = false
         }
     }
 

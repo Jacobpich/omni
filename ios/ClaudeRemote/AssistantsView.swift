@@ -289,7 +289,7 @@ struct AssistantEditor: View {
 }
 
 /// A conversation with a chat assistant, streamed through the Mac. Built from the same parts as a chat (ChatPage,
-/// MessageRow, MessageBox), so it looks like one.
+/// MessageRow, MessageBox), so it looks like one. Aster's messages are drawn as Forge shows them, on the same page.
 struct AssistantChatView: View {
     @Environment(AppModel.self) private var app
     let id: String
@@ -311,6 +311,8 @@ struct AssistantChatView: View {
     @State private var window = 80
 
     private var a: AssistantInfo? { app.assistant(id) }
+    /// Aster keeps the look of Forge's own apps (AsterMessageRow); every other assistant is drawn as a chat.
+    private var isAster: Bool { a?.isAster == true }
     private var name: String { a?.name ?? "Assistant" }
     private var draftKey: String { "assistant:" + id }
     private var busy: Bool { streaming || answering != nil }
@@ -340,15 +342,29 @@ struct AssistantChatView: View {
             if loading && messages.isEmpty {
                 ProgressView().frame(maxWidth: .infinity).padding(.top, 40)
             }
-            ForEach(rows) { row in
-                if row.stamp, let date = row.message.date {
-                    Text(AssistantFormat.stamp(date)).font(.caption).foregroundStyle(.secondary).frame(maxWidth: .infinity)
+            if isAster {
+                // As Forge's own apps show her: bubbles, the time after a quiet while, calls as cards that open.
+                // Her rows space themselves, as in Forge; her typing dots stand in for the working line.
+                VStack(alignment: .leading, spacing: 0) {
+                    ForEach(rows) { row in
+                        if row.stamp, let date = row.message.date { AsterStamp(date: date) }
+                        AsterMessageRow(message: row.message, step: step)
+                    }
+                    if let answering, !streaming {
+                        if answering.isEmpty { AsterTyping(step: step) } else { AsterBubble(text: answering) }
+                    }
                 }
-                AssistantMessageRow(message: row.message)
-            }
-            if let answering, !answering.isEmpty { MarkdownView(text: answering) }
-            if busy {
-                WorkingRow(text: step.map { "\($0)…" } ?? "\(name) is thinking…")
+            } else {
+                ForEach(rows) { row in
+                    if row.stamp, let date = row.message.date {
+                        Text(AssistantFormat.stamp(date)).font(.caption).foregroundStyle(.secondary).frame(maxWidth: .infinity)
+                    }
+                    AssistantMessageRow(message: row.message)
+                }
+                if let answering, !answering.isEmpty { MarkdownView(text: answering) }
+                if busy {
+                    WorkingRow(text: step.map { "\($0)…" } ?? "\(name) is thinking…")
+                }
             }
         } bottom: {
             if let error {
@@ -409,7 +425,7 @@ struct AssistantChatView: View {
             }
         }
         .onDisappear { task?.cancel() }
-        // Every assistant's replies are set as Claude's are in the chats.
+        // Every assistant's replies are set as Claude's are in the chats; Aster's bubbles set hers as Forge does.
         .environment(\.chatTypography, .claude)
     }
 

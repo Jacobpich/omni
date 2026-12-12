@@ -20,6 +20,22 @@ export function kindOf(tool) {
   return tool === 'AskUserQuestion' ? 'question' : tool === 'ExitPlanMode' ? 'plan' : tool === 'MCP' ? 'form' : 'permission';
 }
 
+/** Check the action before handing it to a provider. Several provider adapters treat
+ * anything other than an explicit refusal as permission to proceed. */
+export function acceptsDecision(prompt, decision) {
+  if (decision === 'allow' || decision === 'deny') return true;
+  const claude = prompt.provider === 'claude' || prompt.provider?.startsWith('claude-');
+  switch (prompt.kind) {
+    case 'form': return decision === 'cancel';
+    case 'plan': return claude && decision === 'acceptEdits';
+    case 'permission':
+      if (decision === 'auto') return !!claude;
+      if (decision === 'always') return prompt.canAlways === true;
+      return typeof decision === 'string' && !!prompt.choices?.some(choice => choice.id === decision);
+    default: return false;
+  }
+}
+
 /** "/bin/zsh -lc 'ls -la'" -> "ls -la" (what the agent actually asked to run). */
 export function shellText(command) {
   let c = String(command || '').replace(/^\/bin\/(ba|z)?sh -lc /, '');

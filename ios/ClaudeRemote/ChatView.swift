@@ -48,49 +48,41 @@ private struct ChatContent: View {
     /// exact and it opens on the real bottom instead of blank space; earlier rows are one tap away.
     @State private var window = 80
 
-    private var approvals: [Approval] { app.approvals.values.filter { $0.sessionId == chat.id }.sorted { $0.id < $1.id } }
+    private var approvals: [Approval] { app.approvalInbox.prompts(for: chat.id) }
     private var title: String { chat.summary?.displayTitle ?? app.session(chat.id)?.displayTitle ?? "Chat" }
 
     var body: some View {
         ChatPage(scroller: scroller) {
-            if chat.rows.count > window || chat.offset > 0 {
+            if chat.transcript.rows.count > window || chat.transcript.offset > 0 {
                 Button("Show earlier messages") {
-                    if chat.rows.count > window { window += 80 } else { Task { await chat.loadEarlier(); window += 80 } }
+                    if chat.transcript.rows.count > window { window += 80 } else { Task { await chat.loadEarlier(); window += 80 } }
                 }
                 .font(.footnote).frame(maxWidth: .infinity)
             }
-            if chat.loading && chat.rows.isEmpty {
+            if chat.loading && chat.transcript.rows.isEmpty {
                 ProgressView().frame(maxWidth: .infinity).padding(.top, 40)
             }
-            ForEach(chat.rows.suffix(window)) { item in
-                if item.kind == "toolgroup" {
-                    ToolGroupRow(label: item.text ?? "",
-                                 steps: (item.summary ?? "").split(separator: "\n").compactMap { chat.toolItems[String($0)] },
-                                 results: chat.toolResults)
-                } else if item.kind == "agent" {
-                    SubagentRow(item: item, agent: item.toolId.flatMap { chat.agents[$0] }, chatId: chat.id)
-                } else {
-                    MessageRow(item: item, result: item.toolId.flatMap { chat.toolResults[$0] },
-                               photos: item.kind == "user" ? chat.sentImages[(item.text ?? "").trimmingCharacters(in: .whitespacesAndNewlines)] ?? [] : [])
-                }
+            ForEach(chat.transcript.rows.suffix(window)) { row in
+                TranscriptRow(row: row, results: chat.transcript.toolResults, agents: chat.agents,
+                              chatId: chat.id, sentImages: chat.sentImages)
             }
             if !chat.partial.isEmpty {
                 MarkdownView(text: chat.partial)
             }
-            ForEach(chat.echoes) { item in
+            ForEach(chat.transcript.echoes) { item in
                 MessageRow(item: item, result: nil,
                            photos: chat.sentImages[(item.text ?? "").trimmingCharacters(in: .whitespacesAndNewlines)] ?? [])
             }
             if chat.compacting {
                 CompactingStatusRow()
             } else if chat.working || chat.macWorking {
-                WorkingRow(text: chat.runnerState == "needs_you" ? "Waiting for you" : (chat.activity.map { "\($0)…" } ?? (chat.macWorking ? macWorkingText : "\(chat.appTitle) is thinking…")),
+                WorkingRow(text: chat.runnerState == "needs_you" ? "Waiting for you" : (chat.transcript.activity.map { "\($0)…" } ?? (chat.macWorking ? macWorkingText : "\(chat.appTitle) is thinking…")),
                            needsYou: chat.runnerState == "needs_you")
             } else if let w = chat.waitingOn {
                 BackgroundStatusRow(text: w, agents: chat.runningAgents) { agentSheet = $0 }
             }
             ForEach(chat.waiting) { w in
-                WaitingRow(message: w, appTitle: chat.appTitle) {
+                WaitingRow(message: w, appTitle: chat.appTitle, heldByApp: chat.appId == "codex" || chat.appId == "forge") {
                     Task { await chat.waitingAction("now") }
                 } retry: {
                     Task { await chat.waitingAction("retry", qid: w.qid) }
@@ -106,7 +98,7 @@ private struct ChatContent: View {
                     Task { await send(fork: true) }
                 }
             }
-            ForEach(approvals) { a in ApprovalCard(approval: a) }
+            if !approvals.isEmpty { ApprovalStack(approvals: approvals) }
             if approvals.isEmpty, chat.runnerState == nil, let live = chat.live, live.status == "needs_you" {
                 MacWaitingBanner(text: waitingText(live.detail, app: chat.appId), where: whereText(live.owner),
                                  // Claude's prompts on the Mac can come here too, once that's switched on.
@@ -214,7 +206,7 @@ private struct ChatContent: View {
             // Testing: `-call` calls Aster from a Forge chat, as its phone button does.
             if args.contains("-call"), chat.appId == "forge" { calling = true }
         }
-        .onChange(of: app.showTools) { _, _ in chat.rebuild() }
+        .onChange(of: app.showTools) { _, _ in chat.updateToolVisibility() }
         .modifier(AttachmentSources(attachments: attachments, library: $showLibrary, camera: $showCamera))
         .fullScreenCover(isPresented: $calling) { VoiceCallView { calling = false }.environment(app) }
         // The call screen covered the chat, which stops its live updates: pick them up again.
@@ -444,10 +436,14 @@ extension ScrollGeometry {
 }
 
 /// Your message waiting on the Mac for the chat's turn there to end. Send now stops that turn and sends it.
+/// A Codex or Forge chat waits instead for the program that has it open on the Mac (the Codex app) to let go:
+/// nothing here can stop that, so it offers Try now, which sends if the chat is free and otherwise says why.
 /// One that couldn't be sent is no longer waiting: it says why, with Retry and Dismiss, and keeps its text.
 private struct WaitingRow: View {
     let message: WaitingMessage
     let appTitle: String
+    /// Waiting for another program to let go of the chat (Codex, Forge), not for a Claude turn to end.
+    var heldByApp = false
     var sendNow: () -> Void
     var retry: () -> Void
     var cancel: () -> Void
@@ -467,12 +463,16 @@ private struct WaitingRow: View {
                         .background(Color(.secondarySystemFill), in: RoundedRectangle(cornerRadius: 20, style: .continuous))
                         .opacity(0.6)
                 }
-                Text(message.didFail ? "Couldn't send: \(message.error ?? "unknown error")" : "Sends when \(appTitle) finishes on the Mac")
+                Text(message.didFail ? "Couldn't send: \(message.error ?? "unknown error")" : caption)
                     .font(.caption2).foregroundStyle(message.didFail ? Color.red : Color.secondary)
+                    .multilineTextAlignment(.trailing)
                 HStack(spacing: 14) {
                     if message.didFail {
                         Button("Dismiss", role: .destructive, action: cancel)
                         Button("Retry", action: retry).bold()
+                    } else if heldByApp {
+                        Button("Cancel", role: .destructive, action: cancel)
+                        Button("Try now", action: sendNow).bold()
                     } else {
                         Button("Cancel", role: .destructive, action: cancel)
                         Button("Send now") { confirming = true }.bold()
@@ -489,6 +489,10 @@ private struct WaitingRow: View {
         } message: {
             Text("\(appTitle) is still working on this chat on the Mac. Sending now stops that and sends your message.")
         }
+    }
+
+    private var caption: String {
+        heldByApp ? "Sends by itself when \(appTitle) on the Mac lets go of this chat" : "Sends when \(appTitle) finishes on the Mac"
     }
 }
 
@@ -539,6 +543,27 @@ struct NoticeView: View {
 }
 
 // MARK: - Messages
+
+/// A main chat and its agents share the same rows. Only the sender has local photos.
+struct TranscriptRow: View {
+    let row: ChatTranscript.Row
+    let results: [String: Item]
+    let agents: [String: SubAgent]
+    let chatId: String
+    var sentImages: [String: [UIImage]] = [:]
+
+    var body: some View {
+        let item = row.item
+        if let group = row.group {
+            ToolGroupRow(label: group.label, steps: group.steps, results: results)
+        } else if item.kind == "agent" {
+            SubagentRow(item: item, agent: item.toolId.flatMap { agents[$0] }, chatId: chatId)
+        } else {
+            MessageRow(item: item, result: item.toolId.flatMap { results[$0] },
+                       photos: item.kind == "user" ? sentImages[(item.text ?? "").trimmingCharacters(in: .whitespacesAndNewlines)] ?? [] : [])
+        }
+    }
+}
 
 struct MessageRow: View {
     let item: Item
@@ -675,8 +700,8 @@ struct ToolRow: View {
                         }
                     }
                     .textSelection(.enabled)
-                    .frame(maxWidth: .infinity, alignment: .leading)
                     .padding(10)
+                    .exactWidth()
                 }
                 .frame(maxHeight: 300)
             }
@@ -689,12 +714,22 @@ struct ToolRow: View {
 extension View {
     /// On a Mac the chat reads like Claude's: a centered column about two-thirds of the window wide
     /// (never narrower than 560 points or wider than 880). On iPhone it fills the screen as before.
+    /// Either way it's exactly as wide as it's offered (`exactWidth`), so a chat never pans sideways.
     @ViewBuilder func readingColumn() -> some View {
         #if targetEnvironment(macCatalyst)
         self.containerRelativeFrame(.horizontal) { w, _ in min(w - 24, min(880, max(560, w * 0.68))) }
-            .frame(maxWidth: .infinity)
+            .exactWidth(alignment: .center)
         #else
-        self
+        self.exactWidth()
         #endif
+    }
+
+    /// Exactly the width offered: never narrower, and never wider whatever's inside. Text and stacks round their
+    /// sizes up to whole pixels, so a row can come back a third of a point wider than it was offered (a list item:
+    /// its dot, the gap and the text, each rounded up). A vertical ScrollView takes its content's width, so that
+    /// third of a point made the chat wider than the screen, and a scroll view whose content is wider than it
+    /// pans sideways, the whole chat with it. Put this on what a ScrollView scrolls.
+    func exactWidth(alignment: Alignment = .leading) -> some View {
+        frame(minWidth: 0, maxWidth: .infinity, alignment: alignment)
     }
 }

@@ -136,7 +136,6 @@ struct Item: Codable, Hashable, Identifiable {
     /// Where the chat compacted (a "system" item): drawn as a divider, with the summary it kept.
     var compact: CompactInfo?
     var pending = false       // our own message, still on its way to the Mac
-    var echo = false          // our own message, shown until the Mac's copy of it arrives
 
     var id: UUID { localId }
 
@@ -213,6 +212,7 @@ struct ErrorEvent: Codable { var id: String?; var message: String }
 /// Something a chat is waiting on you for: a permission, a question, a plan, or a tool's form.
 struct Approval: Codable, Identifiable, Hashable {
     var id: String
+    var at: Double?
     var sessionId: String
     var tool: String
     var input: JSONValue?
@@ -240,7 +240,7 @@ extension Approval {
 
 struct ApprovalsResponse: Codable { var approvals: [Approval] }
 
-struct ApprovalDone: Codable { var id: String; var sessionId: String? }
+struct ApprovalDone: Codable { var id: String; var sessionId: String?; var at: Double? }
 
 struct SendResponse: Codable { var id: String; var forked: Bool?; var duplicate: Bool?; var waiting: Bool? }
 struct NewChatResponse: Codable { var id: String }

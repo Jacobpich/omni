@@ -8,11 +8,13 @@ import fs from 'node:fs';
 import path from 'node:path';
 import readline from 'node:readline';
 import { spawn, execFile } from 'node:child_process';
-import { Feed, clip, oneLine, genericToolSummary, saveUpload, HttpError, HOME, sleep, projectOf, isScratchFolder, readHead } from './common.mjs';
-import { codexRequest, shellText } from './decisions.mjs';
-import { codexAgents } from './subagents.mjs';
+import { Feed, transcriptPage, oneLine, saveUpload, HttpError, HOME, sleep, isScratchFolder, readHead } from './common.mjs';
+import { codexRequest } from './decisions.mjs';
+import { ProjectIndex, projectFields } from './codex-projects.mjs';
+import { CodexHistory } from './codex-history.mjs';
 import { effortChoice, fitEffort } from './effort.mjs';
-import { codexImages, imageRefs } from './images.mjs';
+import { TurnWatch } from './turns.mjs';
+export { normalizeTurn } from './codex-history.mjs';
 
 const CODEX_HOME = process.env.CODEX_HOME || path.join(HOME, '.codex');
 const FORGE_HOME = process.env.FORGE_HOME || path.join(HOME, '.forge');
@@ -146,61 +148,12 @@ export function modelChoices(base, listed = [], profs = []) {
     ...(base.model_reasoning_effort ? { effort: base.model_reasoning_effort } : {}) };
 }
 
-// ---------- projects (the Codex app's sidebar) ----------
-// The Codex app's projects are the folders in config.toml's [projects."<path>"] tables. Their names live in
-// the app's account data; the app hands them to its agent through the `list_projects` tool, so the latest
-// such result in the chat logs gives the names. A folder with no known name shows as its own folder name.
-const projectCaches = new Map(); // home -> { at, list }
-function codexProjects(home = CODEX_HOME) {
-  const cached = projectCaches.get(home);
-  if (cached && Date.now() - cached.at < 60e3) return cached.list;
-  let roots = [];
-  try { roots = Object.keys(parseToml(fs.readFileSync(path.join(home, 'config.toml'), 'utf8')).projects || {}); } catch {}
-  const labels = new Map();
-  const files = [];
-  const walk = (dir, depth) => {
-    let ents = [];
-    try { ents = fs.readdirSync(dir, { withFileTypes: true }); } catch { return; }
-    for (const e of ents) {
-      const p = path.join(dir, e.name);
-      if (e.isDirectory() && depth < 4) walk(p, depth + 1);
-      else if (e.name.endsWith('.jsonl')) { try { files.push([fs.statSync(p).mtimeMs, p]); } catch {} }
-    }
-  };
-  walk(path.join(home, 'sessions'), 0);
-  walk(path.join(home, 'archived_sessions'), 0);
-  files.sort((a, b) => a[0] - b[0]); // oldest first, so newer names win
-  for (const [, f] of files) {
-    let text = '';
-    try { text = fs.readFileSync(f, 'utf8'); } catch { continue; }
-    if (!text.includes('list_projects')) continue;
-    const re = /\\"label\\":\\"([^"\\]*)\\",\\"path\\":\\"([^"\\]*)\\"/g;
-    let m;
-    while ((m = re.exec(text))) labels.set(m[2], m[1]);
-  }
-  const all = new Set([...roots, ...labels.keys()]);
-  const entry = {
-    at: Date.now(),
-    list: [...all].map((p) => ({ path: p, label: labels.get(p) || path.basename(p) || p })).sort((a, b) => b.path.length - a.path.length),
-  };
-  projectCaches.set(home, entry);
-  return entry.list;
+// All requests for one provider share the same in-flight scan and project snapshot.
+const projectIndexes = new Map();
+export function codexProjects(home = CODEX_HOME) {
+  if (!projectIndexes.has(home)) projectIndexes.set(home, new ProjectIndex(home, parseToml));
+  return projectIndexes.get(home).list();
 }
-/** The Codex app's sidebar project a folder is in, if any. */
-function sidebarProject(cwd, home = CODEX_HOME) {
-  if (!cwd) return null;
-  return codexProjects(home).find((x) => cwd === x.path || cwd.startsWith(x.path.replace(/\/$/, '') + '/')) || null;
-}
-/**
- * For grouping chats by project: the sidebar project a folder is in, else its git repo or folder: { name, path }.
- * The home folder and the app's dated chat folders are on the trusted list but aren't projects.
- */
-function projectFor(cwd, home = CODEX_HOME) {
-  const p = sidebarProject(cwd, home);
-  const root = p && p.path.replace(/\/$/, '');
-  return root && root !== HOME && !isScratchFolder(root) ? { name: p.label, path: root } : projectOf(cwd);
-}
-export { codexProjects };
 
 // ---------- JSON-RPC over a codex app-server process ----------
 class Rpc {
@@ -287,12 +240,13 @@ export class CodexProvider {
     this.listAt = 0;
     this.listing = null;
     this.locks = { at: 0, map: new Map(), running: null };
+    this.turns = new TurnWatch();   // whether a chat open in another program is mid-turn, from its file
     this.cmdCache = new Map();
     this.parents = new Map();   // threadId -> the thread it was forked or spawned from (or null)
     this.extra = new Map();     // threads read on their own (sub-agents' threads), which the chat list leaves out
     this.runners = new Map();   // threadId -> CodexRunner
     this.starting = new Map();
-    this.cache = new Map();     // threadId -> { turns: Map, order: [], items, loaded, stamp }
+    this.cache = new Map();     // threadId -> CodexHistory
     this.feeds = new Map();     // threadId -> { feed, count, timer, stamp }
     this.base = tomlTop(path.join(this.home, 'config.toml'));
   }
@@ -348,29 +302,36 @@ export class CodexProvider {
     try { return await this.listing; } finally { this.listing = null; }
   }
 
-  summaries(locks) {
-    return [...this.threads.values()].map((t) => this.summary(t, locks));
+  async summaries(locks) {
+    const threads = [...this.threads.values()];
+    const projects = threads.length ? await codexProjects(this.home) : [];
+    const list = threads.map(t => this.summary(t, locks, projects));
+    this.turns.keep(new Set(threads.filter(t => locks.has(t.id)).map(t => t.path)));
+    return list;
   }
 
-  summary(t, locks = this.locks.map) {
+  summary(t, locks, projects) {
     const r = this.runners.get(t.id);
     let live = null;
     if (r && !r.closed) live = { owner: 'remote', status: r.pending.size ? 'needs_you' : r.state, ...(r.compacting ? { compacting: true } : {}) };
     else if (locks.has(t.id)) {
       const h = locks.get(t.id);
-      let recent = false;
-      try { recent = t.path && Date.now() - fs.statSync(t.path).mtimeMs < 8000; } catch {}
-      live = { owner: h.app ? `${this.id}-app` : 'cli', status: recent ? 'running' : 'idle', pid: h.pid };
+      // Open in the Codex app or a terminal: running while its file says a turn is going. Only a file that
+      // never says falls back to a write in the last 8 s (quiet thinking or a long command isn't "finished").
+      let running = this.turns.open(t.path);
+      if (running === null) {
+        running = false;
+        try { running = !!t.path && Date.now() - fs.statSync(t.path).mtimeMs < 8000; } catch {}
+      }
+      live = { owner: h.app ? `${this.id}-app` : 'cli', status: running ? 'running' : 'idle', pid: h.pid };
     }
     const src = typeof t.source === 'string' ? t.source : Object.keys(t.source || {})[0] || '';
     const source = /^claude[-_]remote$/.test(t.originator || '') ? 'remote' : src === 'vscode' || /desktop/i.test(t.originator || '') ? 'app' : src === 'exec' ? 'exec' : src === 'cli' ? 'cli' : src || this.id;
-    const proj = projectFor(t.cwd, this.home);
     return {
       id: this.prefix + t.id, provider: this.id, title: t.name || oneLine(t.preview, 120) || 'New chat', cwd: t.cwd,
       lastActivity: (t.updatedAt || t.createdAt || 0) * 1000, createdAt: (t.createdAt || 0) * 1000,
       archived: this.archived.has(t.id), source, model: t.model || null, effort: r?.effort || t.reasoningEffort || undefined, modelProvider: t.modelProvider,
-      // `project` as it has always been (the sidebar project's name); `repo` and `projectPath` for By project.
-      permissionMode: r?.mode || 'default', live, project: sidebarProject(t.cwd, this.home)?.label || null, repo: proj?.name || null, projectPath: proj?.path || null,
+      permissionMode: r?.mode || 'default', live, ...projectFields(t.cwd, projects),
       parentId: this.parentOf(t),
     };
   }
@@ -448,58 +409,50 @@ export class CodexProvider {
     let c = this.cache.get(tid);
     if (c?.loaded) return c;
     if (c?.loading) return c.loading;
-    c = { turns: new Map(), order: [], items: [], loaded: false, chatId: this.prefix + tid };
+    c = new CodexHistory(this.prefix + tid);
     this.cache.set(tid, c);
     if (this.cache.size > 30) this.cache.delete(this.cache.keys().next().value);
     c.loading = (async () => {
       const t = await this.thread(tid);
       c.stamp = t ? this.stamp(t) : '';
       const rpc = this.rpcFor(tid) || await this.readerRpc();
-      let cursor = null;
-      const turns = [];
-      for (let page = 0; page < 60; page++) {
-        const r = await rpc.call('thread/turns/list', { threadId: tid, limit: 40, sortDirection: 'desc', itemsView: 'full', ...(cursor ? { cursor } : {}) });
-        turns.push(...(r.data || []));
-        if (!r.nextCursor || !(r.data || []).length) break;
-        cursor = r.nextCursor;
-      }
-      turns.reverse();
-      for (const turn of turns) { c.turns.set(turn.id, turn); c.order.push(turn.id); }
-      this.rebuild(c);
+      await c.refresh(rpc, tid);
       c.loaded = true;
       return c;
     })();
-    try { return await c.loading; } catch (e) { this.cache.delete(tid); throw e; } finally { c.loading = null; }
-  }
-  rebuild(c) {
-    c.items = c.order.flatMap((id) => normalizeTurn(c.turns.get(id), c.chatId));
-    c.agents = codexAgents(c.order.map((id) => c.turns.get(id)));
+    try { return await c.loading; }
+    catch (e) {
+      if (this.cache.get(tid) === c) this.cache.delete(tid);
+      throw e;
+    } finally { c.loading = null; }
   }
 
-  /** Picture `n` of a thread item (see providers/images.mjs), from the chat's loaded history. */
   async image(tid, itemId, n) {
-    const c = await this.load(tid);
-    for (let i = c.order.length - 1; i >= 0; i--) {
-      const it = (c.turns.get(c.order[i])?.items || []).find((x) => x.id === itemId);
-      if (it) return codexImages(it)[n] || null;
-    }
-    return null;
+    return (await this.load(tid)).image(itemId, n);
   }
 
-  /** Re-reads the newest turns (cheap) and merges them in. */
   async refreshRecent(tid) {
     const c = this.cache.get(tid);
-    if (!c?.loaded) return (await this.load(tid)).items;
-    const rpc = this.rpcFor(tid) || await this.readerRpc();
-    const r = await rpc.call('thread/turns/list', { threadId: tid, limit: 4, sortDirection: 'desc', itemsView: 'full' });
-    for (const turn of (r.data || []).slice().reverse()) {
-      if (!c.turns.has(turn.id)) c.order.push(turn.id);
-      c.turns.set(turn.id, turn);
+    if (!c) return (await this.load(tid)).items;
+    // One read in flight and at most one follow-up, even if many events arrive
+    // before the app-server responds. The follow-up includes the newest event.
+    const active = c.loading || c.refreshing;
+    if (active) {
+      c.queued ??= active.catch(() => {}).then(() => {
+        c.queued = null;
+        return this.refreshRecent(tid);
+      });
+      return c.queued;
     }
-    this.rebuild(c);
     const t = this.threads.get(tid) || this.runners.get(tid)?.thread || this.extra.get(tid);
-    if (t) c.stamp = this.stamp(t);
-    return c.items;
+    const stamp = t && this.stamp(t);
+    c.refreshing = (async () => {
+      const rpc = this.rpcFor(tid) || await this.readerRpc();
+      await c.refresh(rpc, tid);
+      if (t) c.stamp = stamp;
+    })();
+    try { await c.refreshing; return c.items; }
+    finally { c.refreshing = null; }
   }
 
   scheduleRefresh(tid, ms = 150) {
@@ -508,7 +461,12 @@ export class CodexProvider {
     if (f.refreshT) return;
     f.refreshT = setTimeout(async () => {
       f.refreshT = null;
-      try { f.feed.update(await this.refreshRecent(tid)); this.emitAgents(tid, f); } catch (e) { console.error(`${this.id} refresh`, tid, e.message); }
+      try {
+        const items = await this.refreshRecent(tid);
+        if (this.feeds.get(tid) !== f) return;
+        f.feed.update(items);
+        this.emitAgents(tid, f);
+      } catch (e) { console.error(`${this.id} refresh`, tid, e.message); }
     }, ms);
   }
 
@@ -525,7 +483,7 @@ export class CodexProvider {
       const c = this.cache.get(tid);
       if (!t || !c?.loaded) return;
       const s = this.stamp(t);
-      if (s && s !== c.stamp) { c.stamp = s; this.scheduleRefresh(tid, 0); }
+      if (s && s !== c.stamp && !c.refreshing) this.scheduleRefresh(tid, 0);
     }, 1000);
   }
   unwatch(tid) {
@@ -541,16 +499,15 @@ export class CodexProvider {
     return out;
   }
 
-  async read(tid, limit) {
+  async read(tid, limit, before) {
     const t = await this.thread(tid);
     if (!t) throw new HttpError(404, { error: 'Unknown chat' });
     const c = await this.load(tid);
     if (!this.feeds.has(tid) && this.stamp(t) !== c.stamp) await this.refreshRecent(tid).catch(() => {});
-    const all = c.items;
-    const offset = limit && all.length > limit ? all.length - limit : 0;
+    const [locks, projects] = await Promise.all([this.lockMap(), codexProjects(this.home)]);
     const r = this.runners.get(tid);
     return {
-      session: this.summary(t, await this.lockMap()), items: offset ? all.slice(offset) : all, total: all.length, offset,
+      session: this.summary(t, locks, projects), ...transcriptPage(c.items, limit, before),
       runner: r && !r.closed ? { state: r.pending.size ? 'needs_you' : r.state, model: r.model, effort: r.effort || undefined, permissionMode: r.mode, partial: r.partial, ...(r.compacting ? { compacting: true } : {}) } : null,
       agents: c.agents || [], activity: null,
     };
@@ -568,8 +525,8 @@ export class CodexProvider {
   /** The parent chat's agent rows follow its sub-agents as they start and finish. */
   emitAgents(tid, f) {
     const agents = this.cache.get(tid)?.agents || [];
-    const key = JSON.stringify(agents.map((a) => [a.state, a.summary]));
-    if (!agents.length || key === f.agentsKey) return;
+    const key = JSON.stringify(agents);
+    if ((!agents.length && !f.agentsKey) || key === f.agentsKey) return;
     f.agentsKey = key;
     this.ctx.emit('agents', { id: this.prefix + tid, agents, activity: null }, this.prefix + tid);
   }
@@ -690,7 +647,7 @@ export class CodexProvider {
       if (this.flavor.id === 'codex') try { models = ((await (await this.readerRpc()).call('model/list', {}))?.data || []).filter((m) => !m.hidden); } catch {}
       this.infoCache = { at: Date.now(), value: { id: this.id, name: this.name, available: true, ...modelChoices(this.base, models, profiles(this.home)), modes: this.flavor.id === 'codex' ? MODES : MODES.map((m) => m.id === 'default' ? { ...m, label: `${this.name} default (your config)` } : m), defaultMode: 'default' } };
     }
-    const projects = codexProjects(this.home).filter((p) => p.path.replace(/\/$/, '') !== HOME && !isScratchFolder(p.path));
+    const projects = (await codexProjects(this.home)).filter((p) => p.path.replace(/\/$/, '') !== HOME && !isScratchFolder(p.path));
     return { ...this.infoCache.value, projects: projects.map((p) => ({ label: p.label, path: p.path })) };
   }
 }
@@ -920,118 +877,4 @@ class CodexRunner {
     this.pv.locks.at = 0;
     this.ctx.invalidate();
   }
-}
-
-// ---------- Codex turns -> Claude Remote transcript items ----------
-function textOf(content) {
-  if (!content) return '';
-  if (typeof content === 'string') return content;
-  return (Array.isArray(content) ? content : [content]).map((c) => {
-    if (typeof c === 'string') return c;
-    if (c?.type === 'text' || c?.type === 'inputText') return c.text || '';
-    if (c?.type === 'image' || c?.type === 'inputImage') return '[image]';
-    return '';
-  }).filter(Boolean).join('\n');
-}
-
-/**
- * A Codex or Forge turn as chat items. `chatId` lets items point at their pictures: a tool's result carries
- * `imageRefs` for what it looked at, your message for what you attached, and a picture a model made is its
- * own `image` item, shown full width as part of the reply.
- */
-export function normalizeTurn(turn, chatId = null) {
-  if (!turn) return [];
-  const items = [];
-  // Pictures in this item: what it looked at (on its tool result) or what it made (an `image` item after it).
-  const seen = (it) => (chatId ? imageRefs(codexImages(it), chatId, it.id, (s) => !s.made) : []);
-  const made = (it) => {
-    const refs = chatId ? imageRefs(codexImages(it), chatId, it.id, (s) => s.made) : [];
-    if (refs.length) items.push({ kind: 'image', uuid: `${it.id}:image`, imageRefs: refs });
-  };
-  const withRefs = (item, refs) => (refs.length ? { ...item, imageRefs: refs } : item);
-  for (const it of turn.items || []) {
-    const uuid = it.id;
-    switch (it.type) {
-      case 'userMessage': {
-        let text = '', images = 0;
-        for (const c of it.content || []) {
-          if (c.type === 'text') text += (text ? '\n' : '') + c.text;
-          else if (c.type === 'image' || c.type === 'localImage') images++;
-          else if (c.type === 'mention' || c.type === 'skill') text += (text ? ' ' : '') + `@${c.name}`;
-        }
-        if (text || images) items.push(withRefs({ kind: 'user', uuid, text, images }, seen(it)));
-        break;
-      }
-      case 'agentMessage':
-        if (it.text?.trim()) items.push({ kind: 'assistant', uuid, text: it.text });
-        break;
-      case 'plan':
-        if (it.text?.trim()) items.push({ kind: 'assistant', uuid, text: it.text });
-        break;
-      case 'commandExecution': {
-        const cmd = shellText(it.command);
-        items.push({ kind: 'tool', uuid, id: it.id, name: 'Shell', summary: clip(`$ ${cmd}`, 1500) });
-        if (it.status && it.status !== 'inProgress') {
-          const out = it.aggregatedOutput || (it.status === 'declined' ? 'Declined' : it.exitCode != null ? `exit ${it.exitCode}` : '');
-          items.push({ kind: 'tool_result', uuid, toolUseId: it.id, isError: it.status !== 'completed' || (it.exitCode != null && it.exitCode !== 0), text: clip(out, 3000) });
-        }
-        break;
-      }
-      case 'fileChange': {
-        const sum = (it.changes || []).map((c) => `${c.kind?.type || 'update'} ${c.path}\n${c.diff || ''}`).join('\n\n');
-        items.push({ kind: 'tool', uuid, id: it.id, name: 'Edit', summary: clip(sum, 1500) });
-        if (it.status && it.status !== 'inProgress') items.push({ kind: 'tool_result', uuid, toolUseId: it.id, isError: it.status !== 'completed', text: it.status === 'completed' ? '' : it.status });
-        break;
-      }
-      case 'mcpToolCall': {
-        items.push({ kind: 'tool', uuid, id: it.id, name: `${it.server}.${it.tool}`, summary: clip(genericToolSummary(it.tool, it.arguments), 1500) });
-        if (it.status && it.status !== 'inProgress') {
-          items.push(withRefs({ kind: 'tool_result', uuid, toolUseId: it.id, isError: it.status === 'failed', text: clip(it.error?.message || textOf(it.result?.content), 3000) }, seen(it)));
-          made(it);
-        }
-        break;
-      }
-      case 'dynamicToolCall': {
-        items.push({ kind: 'tool', uuid, id: it.id, name: it.tool, summary: clip(genericToolSummary(it.tool, it.arguments), 1500) });
-        if (it.status && it.status !== 'inProgress') items.push(withRefs({ kind: 'tool_result', uuid, toolUseId: it.id, isError: it.success === false, text: clip(textOf(it.contentItems), 3000) }, seen(it)));
-        break;
-      }
-      case 'webSearch':
-        items.push({ kind: 'tool', uuid, id: it.id, name: 'WebSearch', summary: it.query || it.action?.query || '' });
-        items.push({ kind: 'tool_result', uuid, toolUseId: it.id, isError: false, text: '' });
-        break;
-      case 'imageView':
-        items.push({ kind: 'tool', uuid, id: it.id, name: 'ViewImage', summary: it.path || '' });
-        items.push(withRefs({ kind: 'tool_result', uuid, toolUseId: it.id, isError: false, text: '' }, seen(it)));
-        break;
-      case 'imageGeneration':
-        // A picture Codex made: part of the reply, full width.
-        if (it.status !== 'failed') made(it);
-        break;
-      case 'collabAgentToolCall':
-        // A spawned agent gets a row of its own (keyed by its thread); other calls to agents are tool steps.
-        if (it.tool === 'spawnAgent' && it.receiverThreadIds?.length) { for (const tid of it.receiverThreadIds) items.push({ kind: 'agent', uuid: `${uuid}:${tid}`, id: tid, name: 'Agent', summary: oneLine(it.prompt || 'Agent', 100) }); break; }
-        items.push({ kind: 'tool', uuid, id: it.id, name: 'Agent', summary: clip(it.prompt || String(it.tool || ''), 1500) });
-        if (it.status && it.status !== 'inProgress') items.push({ kind: 'tool_result', uuid, toolUseId: it.id, isError: it.status === 'failed', text: '' });
-        break;
-      case 'subAgentActivity':
-        if (it.kind === 'started' && it.agentThreadId) items.push({ kind: 'agent', uuid, id: it.agentThreadId, name: 'Agent', summary: it.agentPath || 'Agent' });
-        break;
-      case 'contextCompaction': {
-        // A divider; Codex keeps no summary in the thread. Its time: when it finished (the item says, in
-        // Codex 0.177), else the turn's start if it opened the turn, else the turn's end.
-        const sec = turn.items[0] === it ? turn.startedAt : turn.completedAt;
-        const at = it.completedAtMs || it.startedAtMs || (sec ? sec * 1000 : null);
-        items.push({ kind: 'system', uuid, text: 'Conversation compacted', compact: { at, trigger: null, tokens: null, summary: null } });
-        break;
-      }
-      case 'enteredReviewMode':
-        items.push({ kind: 'system', uuid, text: 'Review started' });
-        break;
-      default: break;
-    }
-  }
-  if (turn.status === 'failed' && turn.error?.message) items.push({ kind: 'system', uuid: turn.id + ':err', text: `Error: ${clip(turn.error.message, 600)}` });
-  else if (turn.status === 'interrupted') items.push({ kind: 'system', uuid: turn.id + ':int', text: 'Interrupted' });
-  return items;
 }

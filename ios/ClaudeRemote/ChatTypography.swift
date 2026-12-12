@@ -4,8 +4,8 @@ import SwiftUI
 /// Only Apple's own fonts (nothing licensed is bundled), and text styles throughout, so Dynamic Type keeps working.
 /// - Claude (every account): the system serif (New York) with roomier lines, as the Claude app sets Claude's replies.
 /// - Codex: the plain system sans with open lines, as in the ChatGPT and Codex apps.
-/// - Every assistant: as Claude.
-/// - Forge: as ForgeUI's MarkdownText sets them: the system sans at 16 pt on iPhone with a
+/// - Every assistant but Aster: as Claude.
+/// - Forge, and Aster in Assistants: as ForgeUI's MarkdownText sets them: the system sans at 16 pt on iPhone with a
 ///   quarter of its size between lines, semibold headings, code three points smaller.
 /// It covers the reply's paragraphs, headings, lists and quotes; code stays monospaced. Your own messages, tool rows,
 /// the composer and the rest of the screen stay in the system font.

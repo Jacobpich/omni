@@ -64,7 +64,7 @@ The app bundles Node and the server, but **not** Claude Code: it uses the Claude
 - See all chats from Claude Code, Codex and OpenCode, newest first, with sub-chats folded under the chat that started them, plus search and filters.
 - Read any chat live, including ones running on the Mac right now.
 - Send messages and photos, start new chats in any folder, and pick the model and permission mode.
-- Approve or deny tool use, answer questions, approve plans and fill in what an MCP tool asks for, from the phone. Waiting chats show in the list's Needs you group.
+- Approve or deny tool use, answer questions, approve plans and fill in what an MCP tool asks for, from the phone. Waiting chats show in the list's Needs you group. If Omni can’t confirm your answer, the prompt stays open so you can try again. Omni checks whether the Mac received it and never automatically resends an approval.
 - With Settings › Notifications › Also prompts from the Mac's Claude app on, prompts from Claude chats in the Mac app or a terminal show in Omni too (Omni adds a hook to Claude Code's settings).
 - Stop a running turn. Chat with local models and web assistants.
 - Keep a panel of tabs beside each chat (on the iPhone, from •••): a terminal in the chat's folder, a browser where `localhost` is your Mac, its files, its uncommitted changes and latest commits, and a live iOS simulator you can touch and type into. Also a side chat, and the chat's background tasks.

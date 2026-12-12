@@ -9,7 +9,11 @@ export const UPLOAD_DIR = path.join(HOME, '.claude-remote', 'uploads');
 
 export function clip(s, n) {
   s = String(s ?? '');
-  return s.length > n ? s.slice(0, n) + `\n… (${s.length - n} more chars)` : s;
+  if (s.length <= n) return s;
+  // V8 slices can pin a whole tool log for the lifetime of its cached preview.
+  // Copy the prefix as UTF-16 to preserve the exact code units, even at a split surrogate.
+  const prefix = Buffer.from(s.slice(0, n), 'utf16le').toString('utf16le');
+  return prefix + `\n… (${s.length - n} more chars)`;
 }
 
 export function oneLine(s, n = 140) {
@@ -38,21 +42,37 @@ export function genericToolSummary(name, input) {
   return s === '{}' ? '' : s;
 }
 
+// API pages and live events use the same absolute item offsets. "before" is
+// exclusive so appending a reply never shifts the previous page.
+export function transcriptPage(items, limit, before) {
+  const total = items.length;
+  const end = before != null && Number.isSafeInteger(+before) && +before >= 0 ? Math.min(+before, total) : total;
+  const offset = Number.isSafeInteger(limit) && limit > 0 ? Math.max(0, end - limit) : 0;
+  return { items: offset || end !== total ? items.slice(offset, end) : items, total, offset };
+}
+
 /**
  * Keeps what each open chat last sent to the phones and emits only the change:
  * `from` is the first item that differs, `items` everything after it. Clients replace
  * their list from that index on, so tool rows can update in place (running -> done).
  */
 export class Feed {
-  constructor(id, emit) { this.id = id; this.emit = emit; this.keys = null; }
+  constructor(id, emit) { this.id = id; this.emit = emit; this.previous = null; }
+
   update(items) {
-    const keys = items.map((x) => JSON.stringify(x));
-    if (!this.keys) { this.keys = keys; return; }
-    let i = 0;
-    while (i < keys.length && i < this.keys.length && keys[i] === this.keys[i]) i++;
-    if (i === keys.length && keys.length === this.keys.length) return;
-    this.keys = keys;
-    this.emit('transcript', { id: this.id, from: i, items: items.slice(i), total: items.length }, this.id);
+    const previous = this.previous;
+    this.previous = items;
+    if (!previous || previous === items) return;
+    // Histories share immutable items across refreshes. Only compare the
+    // serialized content for rows that were rebuilt from fresh turn data.
+    let from = 0;
+    while (from < previous.length && from < items.length) {
+      const a = previous[from], b = items[from];
+      if (a !== b && JSON.stringify(a) !== JSON.stringify(b)) break;
+      from++;
+    }
+    if (from === previous.length && from === items.length) return;
+    this.emit('transcript', { id: this.id, from, items: items.slice(from), total: items.length }, this.id);
   }
 }
 

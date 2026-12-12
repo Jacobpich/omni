@@ -9,14 +9,15 @@ import fsp from 'node:fs/promises';
 import path from 'node:path';
 import os from 'node:os';
 import crypto from 'node:crypto';
-import { spawn, execFileSync } from 'node:child_process';
+import { spawn, execFile, execFileSync } from 'node:child_process';
+import { promisify } from 'node:util';
 import { fileURLToPath } from 'node:url';
 import { Worker } from 'node:worker_threads';
 import { query, listSessions } from '@anthropic-ai/claude-agent-sdk';
 import QRCode from 'qrcode';
 import { CLAUDE_EFFORTS, ClaudeDefaults, cleanEffort } from './providers/effort.mjs';
 import { CodexProvider, FLAVORS } from './providers/codex.mjs';
-import { HttpError, withTimeout, pruneUploads, UPLOAD_DIR, projectOf, nameProjects, readHead } from './providers/common.mjs';
+import { HttpError, transcriptPage, clip, withTimeout, pruneUploads, UPLOAD_DIR, projectOf, nameProjects, readHead } from './providers/common.mjs';
 import { Assistants } from './providers/assistants.mjs';
 import { AppHub } from './providers/apps.mjs';
 import { Push, ChatWatcher } from './providers/push.mjs';
@@ -24,13 +25,15 @@ import { PermissionHook } from './providers/permhook.mjs';
 import { Usage } from './providers/usage.mjs';
 import { Accounts } from './providers/accounts.mjs';
 import { setClaudeProjectDirs } from './providers/links.mjs';
+import { DesktopSessions } from './providers/claude-desktop.mjs';
 import { findClaudeFolders } from './providers/claude-folders.mjs';
 import { Suggestions, textKey } from './providers/suggest.mjs';
-import { kindOf, claudeDecision, claudeForm, formResult, macPromptGate, MAC_AWAY_AFTER } from './providers/decisions.mjs';
+import { kindOf, acceptsDecision, claudeDecision, claudeForm, formResult, macPromptGate, MAC_AWAY_AFTER } from './providers/decisions.mjs';
 import { ForgeVoice, ForgeVoiceLine, refuseUpgrade } from './providers/voice.mjs';
-import { claudeImages, imageRefs, readImage } from './providers/images.mjs';
-import { AgentTracker, AGENT_TOOLS, honestStatus } from './providers/subagents.mjs';
-import { sdkCompacting, compactInfo, cleanSummary, CompactTrail } from './providers/compact.mjs';
+import { readImage } from './providers/images.mjs';
+import { AgentTracker, honestStatus } from './providers/subagents.mjs';
+import { ClaudeTranscript, toolSummary, AgentProgress } from './providers/claude-transcript.mjs';
+import { sdkCompacting, CompactTrail } from './providers/compact.mjs';
 import { Terminals } from './providers/terminal.mjs';
 import { Workspace } from './providers/workspace.mjs';
 import { Simulators } from './providers/simulator.mjs';
@@ -343,43 +346,7 @@ function liveProcesses() {
   return out;
 }
 
-/// Every Claude desktop app chat record file, with the account it belongs to.
-function* desktopFiles() {
-  for (const acct of CLAUDE_ACCOUNTS) {
-    if (!acct.desktopDir) continue;
-    let users = [];
-    try { users = fs.readdirSync(acct.desktopDir); } catch { continue; }
-    for (const u of users) {
-      let orgs = [];
-      try { orgs = fs.readdirSync(path.join(acct.desktopDir, u)); } catch { continue; }
-      for (const o of orgs) {
-        const dir = path.join(acct.desktopDir, u, o);
-        let files = [];
-        try { files = fs.readdirSync(dir).filter(f => f.startsWith('local_') && f.endsWith('.json')); } catch { continue; }
-        for (const f of files) yield { acct, file: path.join(dir, f) };
-      }
-    }
-  }
-}
-
-/// The desktop app's chats, by chat id (with its account prefix).
-function desktopRecords() {
-  const out = new Map();
-  for (const { acct, file } of desktopFiles()) {
-    const r = loadJSON(file, null);
-    if (!r?.cliSessionId) continue;
-    out.set(acct.prefix + r.cliSessionId, {
-      title: r.title, cwd: r.cwd, archived: !!r.isArchived, model: r.model, effort: r.effort,
-      permissionMode: r.permissionMode, lastActivity: r.lastActivityAt || r.createdAt, createdAt: r.createdAt,
-      desktopId: acct.prefix + r.sessionId, spawnedFrom: r.spawnedFrom?.sessionId ? acct.prefix + r.spawnedFrom.sessionId : null,
-      forkedFrom: r.forkedFromSessionId ? acct.prefix + r.forkedFromSessionId : null, originCwd: r.originCwd || null,
-      // What the desktop app's sidebar shows: a one-line summary of the last turn, and when the chat was last looked at.
-      preview: r.postTurnSummary?.status_detail || null, outcome: r.postTurnSummary?.status_category || null,
-      needsAction: r.postTurnSummary?.needs_action || null, seenAt: r.lastFocusedAt || null, turnEndAt: r.lastTurnEdgeAt || null,
-    });
-  }
-  return out;
-}
+const desktop = new DesktopSessions(CLAUDE_ACCOUNTS);
 
 let indexCache = { at: 0, list: [] };
 let indexBuilding = null;
@@ -405,15 +372,22 @@ async function sessionIndex(force = false) {
   try { return await indexBuilding; } finally { indexBuilding = null; }
 }
 async function claudeIndex() {
-  const lists = await Promise.all(CLAUDE_ACCOUNTS.map((a) => listClaudeSessions(a, { includeProgrammatic: true })
-    .then((l) => (Array.isArray(l) ? l : []).map((s) => ({ ...s, id: a.prefix + s.sessionId })))));
-  const [desk, live] = [desktopRecords(), liveProcesses()];
+  const [desk, ...lists] = await Promise.all([
+    desktop.list(),
+    ...CLAUDE_ACCOUNTS.map(account => listClaudeSessions(account, { includeProgrammatic: true })),
+  ]);
+  const live = liveProcesses();
   const byId = new Map();
-  for (const s of lists.flat()) {
-    byId.set(s.id, {
-      id: s.id, title: s.customTitle || s.summary || s.firstPrompt || 'Untitled', cwd: s.cwd,
-      lastActivity: s.lastModified, createdAt: s.createdAt, archived: !!s.archived, source: 'cli', branch: s.gitBranch,
-    });
+  for (const [index, sessions] of lists.entries()) {
+    if (!Array.isArray(sessions)) continue;
+    const { prefix } = CLAUDE_ACCOUNTS[index];
+    for (const s of sessions) {
+      const id = prefix + s.sessionId;
+      byId.set(id, {
+        id, title: s.customTitle || s.summary || s.firstPrompt || 'Untitled', cwd: s.cwd,
+        lastActivity: s.lastModified, createdAt: s.createdAt, archived: !!s.archived, source: 'cli', branch: s.gitBranch,
+      });
+    }
   }
   for (const [id, d] of desk) {
     const base = byId.get(id) || { id };
@@ -425,7 +399,8 @@ async function claudeIndex() {
   // The desktop app nests a chat under the chat that started (or forked) it; record ids are local_…, ours are
   // CLI ids. A chat another chat launched also says so in the first line of its transcript, which covers an
   // account without the desktop app.
-  const cliOf = new Map([...desk].map(([cli, d]) => [d.desktopId, cli]));
+  const cliOf = new Map();
+  for (const [id, record] of desk) cliOf.set(record.desktopId, id);
   for (const [id, d] of desk) {
     const parent = cliOf.get(d.spawnedFrom) || cliOf.get(d.forkedFrom);
     if (parent && parent !== id && byId.has(id)) byId.get(id).parentId = parent;
@@ -450,7 +425,7 @@ async function claudeIndex() {
       status: lp.status === 'busy' ? 'running' : lp.status === 'waiting' ? 'needs_you' : 'idle', detail: lp.status === 'waiting' ? lp.waitingFor : null };
     else s.live = null;
     if (lp && (s.live?.status === 'running' || s.live?.status === 'idle') && s.live.owner !== 'remote') honestLive(s.live, s.id, lp, s.cwd);
-    if ((runner?.pending.size || pendingApprovals(s.id)) && s.live) s.live.status = 'needs_you';
+    if (s.live && (runner?.pending.size || pendingApprovals(s.id))) s.live.status = 'needs_you';
     s.permissionMode = (runner && !runner.closed && runner.permissionMode) || chatModes()[s.id] || s.permissionMode || null;
     if (s.title) s.title = String(s.title).replace(/\s+/g, ' ').slice(0, 140);
     const acct = accountOf(s.id) || CLAUDE_ACCOUNTS[0];
@@ -477,8 +452,13 @@ function launchedBy(id, cwd) {
   if (!acct) return null;
   // Claude Code keeps a chat's transcript in a folder named after its working folder.
   const file = path.join(acct.projectsDir, cwd.replace(/[^a-zA-Z0-9]/g, '-'), rawId(id) + '.jsonl');
+  // Desktop records can outlive their transcripts. Avoid opening every missing file.
+  if (!fs.existsSync(file)) {
+    launchedFrom.set(id, null);
+    return null;
+  }
   const head = readHead(file);
-  if (!head) { if (!fs.existsSync(file)) launchedFrom.set(id, null); return null; }
+  if (!head) return null;
   let parent = null;
   try {
     const first = JSON.parse(head.slice(0, head.indexOf('\n')));
@@ -489,34 +469,6 @@ function launchedBy(id, cwd) {
   return parent;
 }
 
-// ---------- transcript normalization ----------
-const REMINDER_RE = /<system-reminder>[\s\S]*?<\/system-reminder>/g;
-function cleanUserText(t) {
-  return String(t)
-    .replace(REMINDER_RE, '')
-    .replace(/<task-notification>[\s\S]*?<\/task-notification>/g, '')
-    .replace(/<(ide_selection|ide_opened_file|user-prompt-submit-hook)>[\s\S]*?<\/\1>/g, '')
-    .replace(/<command-(name|message|args)>[\s\S]*?<\/command-\1>/g, (m) => m.replace(/<\/?command-\w+>/g, ''))
-    .replace(/<local-command-stdout>[\s\S]*?<\/local-command-stdout>/g, '')
-    .trim();
-}
-function clip(s, n) { s = String(s ?? ''); return s.length > n ? s.slice(0, n) + `\n… (${s.length - n} more chars)` : s; }
-function toolSummary(name, input = {}) {
-  const i = input || {};
-  switch (name) {
-    case 'Bash': return i.description ? `${i.description}\n$ ${i.command}` : `$ ${i.command}`;
-    case 'Read': case 'Write': case 'Edit': case 'NotebookEdit': return i.file_path || i.notebook_path || '';
-    case 'Glob': case 'Grep': return `${i.pattern || ''}${i.path ? '  in ' + i.path : ''}`;
-    case 'WebFetch': return i.url || '';
-    case 'WebSearch': return i.query || '';
-    case 'Agent': case 'Task': return i.description || i.prompt?.slice(0, 200) || '';
-    case 'TodoWrite': return (i.todos || []).map(t => `${t.status === 'completed' ? '✓' : t.status === 'in_progress' ? '▸' : '○'} ${t.content}`).join('\n');
-    default: {
-      const s = JSON.stringify(i);
-      return s.length > 300 ? s.slice(0, 300) + '…' : s;
-    }
-  }
-}
 // Approval cards show what will actually change, not just the file name.
 function approvalSummary(name, i = {}) {
   if (name === 'Write') return `${i.file_path}\n\n${i.content ?? ''}`;
@@ -524,165 +476,59 @@ function approvalSummary(name, i = {}) {
   if (name === 'MultiEdit') return `${i.file_path}\n\n` + (i.edits || []).map(e => `- ${e.old_string}\n+ ${e.new_string}`).join('\n\n');
   return toolSummary(name, i);
 }
-function resultText(content) {
-  if (typeof content === 'string') return content;
-  if (Array.isArray(content)) return content.map(c => c.type === 'text' ? c.text : c.type === 'image' ? '[image]' : '').join('\n');
-  return '';
-}
-/// Transcript messages as chat items. Pictures become references (providers/images.mjs): a tool's result
-/// carries `imageRefs` for the images it returned, and your message for the ones you attached.
-function normalize(messages, chatId) {
-  const items = [];
-  for (const m of messages) {
-    const msg = m.message || {};
-    if (m.type === 'system') {
-      const t = msg.content || msg.subtype || '';
-      // A compaction stays a "system" note for apps that don't know `compact`; newer ones draw it as a divider.
-      if (m.compact) items.push({ kind: 'system', uuid: m.uuid, text: 'Conversation compacted', compact: m.compact });
-      else if (typeof t === 'string' && t && !/^\s*$/.test(t)) items.push({ kind: 'system', uuid: m.uuid, text: clip(cleanUserText(t), 600) });
-      continue;
-    }
-    if (m.parent_tool_use_id) continue; // subagent internals
-    const content = typeof msg.content === 'string' ? [{ type: 'text', text: msg.content }] : (msg.content || []);
-    if (m.type === 'user') {
-      const texts = [];
-      let images = 0;
-      const pics = chatId && m.uuid ? claudeImages(m) : [];
-      const refs = (owner) => (pics.length ? imageRefs(pics, chatId, m.uuid, (p) => p.owner === owner) : []);
-      for (const c of content) {
-        if (c.type === 'text') { const t = cleanUserText(c.text); if (t) texts.push(t); }
-        else if (c.type === 'image') images++;
-        else if (c.type === 'tool_result') {
-          const r = refs(c.tool_use_id);
-          items.push({ kind: 'tool_result', uuid: m.uuid, toolUseId: c.tool_use_id, isError: !!c.is_error, text: clip(resultText(c.content), 3000), ...(r.length ? { imageRefs: r } : {}) });
-        }
-      }
-      const mine = images ? refs('user') : [];
-      if (texts.length || images) items.push({ kind: 'user', uuid: m.uuid, text: texts.join('\n\n'), images, ...(mine.length ? { imageRefs: mine } : {}) });
-    } else if (m.type === 'assistant') {
-      for (const c of content) {
-        if (c.type === 'text' && c.text?.trim()) items.push({ kind: 'assistant', uuid: m.uuid, text: c.text });
-        else if (c.type === 'tool_use') items.push({ kind: AGENT_TOOLS.has(c.name) ? 'agent' : 'tool', uuid: m.uuid, id: c.id, name: c.name, summary: clip(toolSummary(c.name, c.input), 1500) });
-      }
-    }
+
+// ---------- Claude transcripts ----------
+// Main chats and sub-agents have separate cache budgets. A missing file may appear on the next poll.
+const transcripts = new Map();
+const agentTranscripts = new Map();
+
+function readChat(id) {
+  let chat = transcripts.get(id);
+  if (!chat) {
+    const file = transcriptFile(id);
+    if (!file) return null;
+    chat = new ClaudeTranscript(file, { chatId: id });
+    transcripts.set(id, chat);
+    if (transcripts.size > 40) transcripts.delete(transcripts.keys().next().value);
   }
-  return items;
+  chat.refresh();
+  return chat;
 }
 
-// Incremental JSONL reader: only new bytes are parsed after the first read. Lines are picked out of the raw
-// bytes, so lines no chat item comes from are never decoded; lines holding pictures are remembered by where they
-// sit in the file, so a picture is read back from there instead of being kept in memory.
-const tcache = new Map(); // id -> { file, offset, rest: Buffer, items, pictures: Map(message uuid -> [position, length]), agents: AgentTracker }
-const LINE_KEYS = ['"type":"user"', '"type":"assistant"', 'compact_boundary', '"queued_command"'].map((k) => Buffer.from(k));
-const IMAGE_KEY = Buffer.from('"type":"image"');
-const QUEUE_KEY = Buffer.from('{"type":"queue-operation"');   // notifications and hand-backs, for the sub-agent rows
-function entryToMessage(d, sidechain = false) {
-  if (!d || (d.isSidechain && !sidechain) || d.isMeta || d.isCompactSummary) return null;
-  // Slash commands run on the chat (e.g. a model switch from the phone) show as a small note, not as your message.
-  if (d.type === 'user' && typeof d.message?.content === 'string') {
-    const c = d.message.content.trim();
-    if (c.startsWith('<command-name>') || c.startsWith('<local-command-caveat>')) return null;
-    // A command's output, or its error (a /compact that failed says why), is a note too.
-    const m = c.match(/^<local-command-(?:stdout|stderr)>([\s\S]*)<\/local-command-(?:stdout|stderr)>$/);
-    if (m) return m[1].trim() ? { type: 'system', uuid: d.uuid, message: { content: m[1].replace(/`/g, '').trim() }, parent_tool_use_id: null } : null;
+function readAgent(id, agentId) {
+  const key = `${id}/agents/${agentId}`;
+  let agent = agentTranscripts.get(key);
+  if (!agent) {
+    const main = transcripts.get(id)?.file || transcriptFile(id);
+    const file = main && subagentFile(main, agentId);
+    if (!file || !fs.existsSync(file)) return null;
+    agent = new ClaudeTranscript(file, { sidechain: true });
+    agentTranscripts.set(key, agent);
+    if (agentTranscripts.size > 20) agentTranscripts.delete(agentTranscripts.keys().next().value);
   }
-  if (d.type === 'user' || d.type === 'assistant') return { type: d.type, uuid: d.uuid, message: d.message, parent_tool_use_id: null };
-  // A message you sent while Claude was working, taken in mid-turn: Claude Code keeps it as a queued command,
-  // not as a user message, so without this it vanished from the chat once you left and came back.
-  if (d.type === 'attachment' && d.attachment?.type === 'queued_command' && d.attachment.commandMode === 'prompt') {
-    const p = d.attachment.prompt;
-    if (typeof p !== 'string' && !Array.isArray(p)) return null;
-    if (!sidechain && typeof p === 'string' && p.trimStart().startsWith('<agent-message')) return null;   // a sub-agent's report, shown on its row
-    return { type: 'user', uuid: d.uuid, message: { role: 'user', content: p }, parent_tool_use_id: null };
-  }
-  if (d.type === 'system' && d.subtype === 'compact_boundary') return { type: 'system', uuid: d.uuid, message: { content: 'Conversation compacted' }, compact: compactInfo(d), parent_tool_use_id: null };
-  return null;
+  agent.refresh();
+  return agent;
 }
-/**
- * A transcript line as a chat message, minding compaction (providers/compact.mjs): the summary after a
- * boundary goes on its divider, and what compaction leaves behind ("No response requested.", /compact's own
- * "Compacted" note) is left out. `c` is the transcript's cache entry (its trail and items); `msgs` this read's.
- */
-function transcriptMessage(c, d, msgs, sidechain = false) {
-  const role = c.trail.add(d);
-  if (role === 'filler' || role === 'leftover') return null;
-  if (role === 'summary') { attachSummary(c, msgs, cleanSummary(d.message?.content)); return null; }
-  return entryToMessage(d, sidechain);
-}
-function attachSummary(c, msgs, summary) {
-  if (!summary) return;
-  for (let i = msgs.length - 1; i >= Math.max(0, msgs.length - 30); i--) {
-    if (msgs[i].compact) { msgs[i].compact.summary ||= summary; return; }
-  }
-  // The boundary came in an earlier read: change its divider and have the watcher send it again.
-  for (let i = c.items.length - 1; i >= Math.max(0, c.items.length - 30); i--) {
-    const it = c.items[i];
-    if (!it.compact) continue;
-    if (!it.compact.summary) { c.items[i] = { ...it, compact: { ...it.compact, summary } }; c.changedFrom = Math.min(c.changedFrom ?? i, i); }
+
+// A GET may refresh the cache before the next poll. Consume edits only when the stream sees them.
+function emitTranscript(id, watcher, chat) {
+  const total = chat.items.length;
+  const previous = watcher.len;
+  const changed = chat.changedFrom;
+  watcher.len = total;
+  chat.changedFrom = null;
+  if (previous === -1) {
+    // Only the main chat sends an initial count. The client loads its history over HTTP.
+    if (!chat.sidechain) emit('transcript', { id, from: total, items: [], total }, id);
     return;
   }
+  if (previous === total && changed == null) return;
+  const from = Math.min(previous, total, changed ?? Infinity);
+  emit('transcript', { id, from, items: chat.items.slice(from), total }, id);
 }
-function readTranscriptSync(id) {
-  let c = tcache.get(id);
-  if (!c || !c.file) {
-    const file = transcriptFile(id);
-    if (!file) return [];
-    c = { file, offset: 0, rest: Buffer.alloc(0), items: [], pictures: new Map(), agents: new AgentTracker(), trail: new CompactTrail() };
-    tcache.set(id, c);
-    if (tcache.size > 40) tcache.delete(tcache.keys().next().value);
-  }
-  let st; try { st = fs.statSync(c.file); } catch { return c.items; }
-  if (st.size < c.offset) { c.offset = 0; c.rest = Buffer.alloc(0); c.items = []; c.pictures = new Map(); c.agents = new AgentTracker(); c.trail = new CompactTrail(); c.changedFrom = 0; }
-  if (st.size > c.offset) {
-    const buf = Buffer.alloc(st.size - c.offset);
-    const fd = fs.openSync(c.file, 'r');
-    try { fs.readSync(fd, buf, 0, buf.length, c.offset); } finally { fs.closeSync(fd); }
-    const base = c.offset - c.rest.length;   // where `all` starts in the file
-    c.offset = st.size;
-    const all = c.rest.length ? Buffer.concat([c.rest, buf]) : buf;
-    const lastNL = all.lastIndexOf(10);
-    if (lastNL === -1) { c.rest = all; return c.items; }
-    c.rest = all.subarray(lastNL + 1);
-    const msgs = [];
-    for (let start = 0; start < lastNL;) {
-      let nl = all.indexOf(10, start);
-      if (nl === -1 || nl > lastNL) nl = lastNL;
-      const line = all.subarray(start, nl);
-      const queued = line.subarray(0, QUEUE_KEY.length).equals(QUEUE_KEY);
-      if (line.length && (queued || LINE_KEYS.some((k) => line.includes(k)))) {
-        try {
-          const d = JSON.parse(line.toString('utf8'));
-          c.agents.add(d);
-          const m = queued ? (c.trail.add(d), null) : transcriptMessage(c, d, msgs);
-          if (m) {
-            msgs.push(m);
-            if (m.uuid && line.includes(IMAGE_KEY)) c.pictures.set(m.uuid, [base + start, nl - start]);
-          }
-        } catch {}
-      }
-      start = nl + 1;
-    }
-    if (msgs.length) c.items.push(...normalize(msgs, id));
-  }
-  return c.items;
-}
-/// Picture `n` of a transcript message (its place in claudeImages), read back from the transcript.
-async function claudeImage(id, uuid, n) {
-  readTranscriptSync(id);
-  const c = tcache.get(id);
-  const at = c?.pictures?.get(uuid);
-  if (!at) return null;
-  const buf = Buffer.alloc(at[1]);
-  const fh = await fsp.open(c.file, 'r');
-  try { await fh.read(buf, 0, at[1], at[0]); } finally { await fh.close(); }
-  let m = null;
-  try { m = entryToMessage(JSON.parse(buf.toString('utf8'))); } catch { return null; }
-  return m?.uuid === uuid ? claudeImages(m)[n] || null : null;
-}
-async function readTranscript(id) { return readTranscriptSync(id); }
 
 // Watch a session's JSONL for changes while someone is viewing it.
-const watchers = new Map(); // id -> {count, timer, mtime, len}
+const watchers = new Map();
 function transcriptFile(id) {
   const acct = accountOf(id);
   if (!acct) return null;
@@ -698,28 +544,17 @@ function transcriptFile(id) {
 function watchSession(id) {
   let w = watchers.get(id);
   if (w) { w.count++; return; }
-  w = { count: 1, size: -1, len: -1 };
+  w = { count: 1, len: -1 };
   watchers.set(id, w);
   const tick = () => {
-    const c = tcache.get(id);
-    const file = c?.file || transcriptFile(id);
-    if (!file) return;
-    let st; try { st = fs.statSync(file); } catch { return; }
-    if (st.size === w.size) return;
-    w.size = st.size;
-    const items = readTranscriptSync(id);
-    const c2 = tcache.get(id);
-    // A /compact started or finished in the Claude app: the chat's row says so.
-    if (c2 && c2.trail.compacting !== !!w.compacting) { w.compacting = c2.trail.compacting; indexCache.at = 0; scheduleSessionsEvent(); }
-    if (w.len === -1) { w.len = items.length; if (c2) c2.changedFrom = null; emit('transcript', { id, from: items.length, items: [], total: items.length }, id); return; }
-    // An earlier item changed (a divider got its summary): send from there.
-    const changed = c2?.changedFrom ?? null;
-    if (c2) c2.changedFrom = null;
-    if (items.length !== w.len || changed != null) {
-      const from = Math.min(w.len, items.length, changed ?? Infinity);
-      emit('transcript', { id, from, items: items.slice(from), total: items.length }, id);
-      w.len = items.length;
+    const chat = readChat(id);
+    if (!chat) return;
+    if (chat.trail.compacting !== !!w.compacting) {
+      w.compacting = chat.trail.compacting;
+      indexCache.at = 0;
+      scheduleSessionsEvent();
     }
+    emitTranscript(id, w, chat);
   };
   w.timer = setInterval(tick, 400);
   w.agentTimer = setInterval(() => pulseAgents(id, w), 1000);
@@ -760,42 +595,20 @@ function chatProc(id) {
 
 const subagentFile = (mainFile, agentId) => path.join(mainFile.replace(/\.jsonl$/, ''), 'subagents', `agent-${agentId}.jsonl`);
 
-/** Reads the new part of a JSONL file: the complete lines since the last read. `c` = { file, offset, rest }. */
-function newLines(c) {
-  let st; try { st = fs.statSync(c.file); } catch { return []; }
-  if (st.size < c.offset) { c.offset = 0; c.rest = Buffer.alloc(0); c.reset = true; }
-  if (st.size <= c.offset) return [];
-  const buf = Buffer.alloc(st.size - c.offset);
-  const fd = fs.openSync(c.file, 'r');
-  try { fs.readSync(fd, buf, 0, buf.length, c.offset); } finally { fs.closeSync(fd); }
-  c.offset = st.size;
-  const all = c.rest.length ? Buffer.concat([c.rest, buf]) : buf;
-  const nl = all.lastIndexOf(10);
-  if (nl === -1) { c.rest = all; return []; }
-  c.rest = all.subarray(nl + 1);
-  return all.subarray(0, nl).toString('utf8').split('\n');
-}
-
-/** How far a running agent has got: how many tools it has used and the latest one. */
-const progress = new Map(); // agent file -> { file, offset, rest, toolUses, last }
+// Polling a running agent's row needs only the tool count and latest name.
+const progress = new Map();
 function agentProgress(mainFile, agentId) {
   const file = subagentFile(mainFile, agentId);
-  let p = progress.get(file);
-  if (!p) {
-    p = { file, offset: 0, rest: Buffer.alloc(0), toolUses: 0, last: null };
-    progress.set(file, p);
+  if (!progress.has(file)) {
+    progress.set(file, new AgentProgress(file));
     if (progress.size > 100) progress.delete(progress.keys().next().value);
   }
-  for (const line of newLines(p)) {
-    if (!line.includes('"tool_use"') || !line.includes('"type":"assistant"')) continue;
-    try { for (const c of JSON.parse(line).message?.content || []) if (c?.type === 'tool_use') { p.toolUses++; p.last = c.name; } } catch {}
-  }
-  return { toolUses: p.toolUses, last: p.last };
+  return progress.get(file).read();
 }
 
 /** A chat's sub-agents as the phone shows them, and what still runs in the background. */
 function chatAgents(id) {
-  const c = tcache.get(id);
+  const c = transcripts.get(id);
   if (!c?.agents) return { agents: [], activity: null };
   const proc = chatProc(id);
   const agents = c.agents.list(proc);
@@ -805,7 +618,7 @@ function chatAgents(id) {
 
 /** While a chat is open: its agents' rows follow along (started, working, done), and so does its state in the list. */
 function pulseAgents(id, w) {
-  const c = tcache.get(id);
+  const c = transcripts.get(id);
   if (!c?.agents?.agents.size && !c?.agents?.tasks.size) return;
   const { agents, activity } = chatAgents(id);
   const key = JSON.stringify([agents.map((a) => [a.state, a.agentId, a.summary, a.toolUses, a.last]), activity]);
@@ -820,33 +633,9 @@ function pulseAgents(id, w) {
   if (!first) { indexCache.at = 0; scheduleSessionsEvent(); }
 }
 
-/** A sub-agent's own transcript as chat items, read the same way as a chat's (only new lines after the first read). */
-const acache = new Map(); // "<chat>/agents/<agent>" -> { file, offset, rest, items, agents }
-function readAgentTranscriptSync(id, agentId) {
-  const key = `${id}/agents/${agentId}`;
-  let c = acache.get(key);
-  if (!c) {
-    const main = tcache.get(id)?.file || transcriptFile(id);
-    const file = main && subagentFile(main, agentId);
-    if (!file || !fs.existsSync(file)) return null;
-    c = { file, offset: 0, rest: Buffer.alloc(0), items: [], agents: new AgentTracker({ sidechain: true }), trail: new CompactTrail({ sidechain: true }) };
-    acache.set(key, c);
-    if (acache.size > 20) acache.delete(acache.keys().next().value);
-  }
-  const lines = newLines(c);
-  if (c.reset) { c.reset = false; c.items = []; c.agents = new AgentTracker({ sidechain: true }); c.trail = new CompactTrail({ sidechain: true }); }
-  const msgs = [];
-  for (const line of lines) {
-    if (!line) continue;
-    try { const d = JSON.parse(line); c.agents.add(d); const m = transcriptMessage(c, d, msgs, true); if (m) msgs.push(m); } catch {}
-  }
-  if (msgs.length) c.items.push(...normalize(msgs));
-  return c;
-}
-
 /** What the phone shows about one agent: from the chat's list, or (an agent's own agent) from its meta file. */
 function agentInfo(id, agentId, file) {
-  const tr = tcache.get(id)?.agents;
+  const tr = transcripts.get(id)?.agents;
   const proc = chatProc(id);
   const a = tr?.list(proc).find((x) => x.agentId === agentId);
   if (a) return { ...a, report: tr.agent(agentId)?.report || null };
@@ -857,7 +646,7 @@ function agentInfo(id, agentId, file) {
 }
 
 /** Follows a sub-agent's transcript while its page is open; events go out under its own id. */
-const agentWatchers = new Map(); // key -> { count, timer, size, len, ver }
+const agentWatchers = new Map();
 function watchAgent(id, agentId) {
   const key = `${id}/agents/${agentId}`;
   let w = agentWatchers.get(key);
@@ -865,13 +654,9 @@ function watchAgent(id, agentId) {
   w = { count: 1, len: -1, ver: -1 };
   agentWatchers.set(key, w);
   const tick = () => {
-    const c = readAgentTranscriptSync(id, agentId);
+    const c = readAgent(id, agentId);
     if (!c) return;
-    if (w.len !== -1 && c.items.length !== w.len) {
-      const from = Math.min(w.len, c.items.length);
-      emit('transcript', { id: key, from, items: c.items.slice(from), total: c.items.length }, key);
-    }
-    w.len = c.items.length;
+    emitTranscript(key, w, c);
     if (c.agents.version !== w.ver) {
       w.ver = c.agents.version;
       if (c.agents.agents.size) emit('agents', { id: key, agents: c.agents.list(chatProc(id)), activity: null }, key);
@@ -908,7 +693,10 @@ function tailLines(file, bytes) {
 const macBgCache = new Map(); // chat id -> { key, act }
 function macActivity(id, lp, cwd) {
   const proc = { alive: true, since: lp.startedAt || 0 };
-  if (tcache.get(id)?.agents) { readTranscriptSync(id); const c = tcache.get(id); return { ...c.agents.activity(proc), compacting: c.trail.compacting }; }
+  if (transcripts.has(id)) {
+    const chat = readChat(id);
+    return { ...chat.agents.activity(proc), compacting: chat.trail.compacting };
+  }
   const acct = accountOf(id);
   const guess = acct && cwd ? path.join(acct.projectsDir, cwd.replace(/[^a-zA-Z0-9]/g, '-'), rawId(id) + '.jsonl') : null;
   const file = guess && fs.existsSync(guess) ? guess : transcriptFile(id);
@@ -955,14 +743,14 @@ function honestLive(live, id, lp, cwd) {
 const runners = new Map();
 const starting = new Map(); // chat id -> promise while a resume is being set up
 const seenClientIds = new Map();
-let approvalSeq = 0;
 const approvals = new Map(); // id -> { payload, answer(body) }
 
 // Every app's approvals (Claude tool use, Codex and Forge commands, questions, plans, a tool's forms) share
 // one list, so the phone shows them the same way (providers/decisions.mjs). `answer` gets the phone's reply.
 // `push: false` leaves the push to the caller (prompts from the Mac are pushed once nobody's at the Mac).
 function addApproval(payload, answer, { push: pushNow = true } = {}) {
-  const id = String(++approvalSeq);
+  // A notification can outlive this process, even when the same chat resumes.
+  const id = crypto.randomUUID();
   payload.id = id;
   payload.provider = payload.provider || 'claude';
   payload.kind = payload.kind || kindOf(payload.tool);
@@ -985,14 +773,14 @@ async function pushApproval(a) {
     subtitle: question ? `${app} has a question` : plan ? `${app} has a plan for your OK` : form ? a.title || `${app} needs your answer` : a.title || `${app} wants to use ${a.tool}`,
     body: question ? String(a.input?.questions?.[0]?.question || 'Tap to answer.') : plan ? 'Tap to read it.'
       : form ? clip(String(a.input?.message || ''), 300) || 'Tap to answer.' : clip(String(a.summary || ''), 300) || 'Long-press to approve or deny.',
-    chatId: a.sessionId, kind: 'needs', approval: { id: a.id, buttons: !question && !plan && !form },
+    chatId: a.sessionId, kind: 'needs', approval: { id: a.id, buttons: !question && !plan && !form, auto: isClaudeApp(a.provider) },
   });
 }
 function finishApproval(id) {
   const a = approvals.get(id);
   if (!a) return false;
   approvals.delete(id);
-  emit('approval_done', { id, sessionId: a.payload.sessionId });
+  emit('approval_done', { id, sessionId: a.payload.sessionId, at: a.payload.at });
   return true;
 }
 function pendingApprovals(sessionId) {
@@ -1330,6 +1118,12 @@ async function deliverWaiting() {
     const live = liveProcesses();
     for (const [id, list] of [...waitingMsgs]) {
       if (!list.length) { waitingMsgs.delete(id); continue; }
+      // A Codex or Forge chat: it goes once the program that has it open lets go of it.
+      const rt = route(id);
+      if (rt) {
+        if (!(await heldElsewhere(rt))) await sendProviderWaiting(id, rt);
+        continue;
+      }
       // Claude Code's own status: 'busy' while it works, 'waiting' on a prompt in the Mac app.
       const st = live.get(id)?.status;
       if (st === 'busy' || st === 'waiting') continue;
@@ -1367,6 +1161,63 @@ async function sendWaiting(id, stopMac) {
     console.log(`chat ${id}: ${list.length} waiting message${list.length > 1 ? 's' : ''} couldn't be sent: ${message}`);
     failedMsgs.set(id, [...(failedMsgs.get(id) || []), ...list.map((q) => ({ ...q, error: message }))]);
     return message;
+  } finally {
+    starting.delete(id); release();
+    emitWaiting(id);
+    indexCache.at = 0; scheduleSessionsEvent();
+  }
+}
+
+// Codex and Forge let only one program write a chat. One open in the Codex app (or a terminal Codex) refuses
+// Omni until that program lets go of it, which Codex does about a minute after the app stops showing the chat.
+// A message sent meanwhile waits in the same queue as Claude's and goes by itself then.
+const isHeld = (e) => e?.status === 409 && e.body?.locked === true;
+
+/// Whether another program on the Mac has the chat open (not Omni's own runner).
+async function heldElsewhere(rt) {
+  const r = rt.p.runners?.get(rt.raw);
+  if (r && !r.closed) return false;
+  const locks = await rt.p.lockMap?.().catch(() => null);
+  return !!locks?.has(rt.raw);
+}
+
+/// Lines a Codex or Forge message up to go once the chat is free; the reply the phone gets for it.
+function queueForProvider(id, b) {
+  const q = { qid: crypto.randomUUID(), text: b.text || '', images: b.images || [], at: Date.now(), model: b.model, effort: b.effort, permissionMode: b.permissionMode };
+  waitingMsgs.set(id, [...(waitingMsgs.get(id) || []), q]);
+  emitWaiting(id);
+  watchWaiting();
+  return { id, waiting: true, qid: q.qid };
+}
+
+/**
+ * Sends a Codex or Forge chat's waiting messages, in order. Still held by another program: they stay waiting
+ * and `{ held }` says why. Another failure moves them to the failed list. null when they all went.
+ */
+async function sendProviderWaiting(id, rt) {
+  while (starting.has(id)) await starting.get(id);
+  const list = waitingMsgs.get(id) || [];
+  if (!list.length) return null;
+  let release; starting.set(id, new Promise((r) => { release = r; }));
+  waitingMsgs.delete(id);
+  let sent = 0;
+  try {
+    for (const q of list) {
+      await rt.p.send(rt.raw, { text: q.text, images: q.images, model: q.model, effort: q.effort, permissionMode: q.permissionMode });
+      sent++;
+    }
+    return null;
+  } catch (e) {
+    const rest = list.slice(sent);
+    if (isHeld(e)) {
+      waitingMsgs.set(id, [...rest, ...(waitingMsgs.get(id) || [])]);
+      watchWaiting();
+      return { held: e.body.message };
+    }
+    const message = e?.body?.message || e?.body?.error || e?.message || String(e);
+    console.log(`chat ${id}: ${rest.length} waiting message${rest.length > 1 ? 's' : ''} couldn't be sent: ${message}`);
+    failedMsgs.set(id, [...(failedMsgs.get(id) || []), ...rest.map((q) => ({ ...q, error: message }))]);
+    return { error: message };
   } finally {
     starting.delete(id); release();
     emitWaiting(id);
@@ -1435,10 +1286,12 @@ async function waitForExit(pid, ms) {
 const macSync = { running: false, at: 0, behindAt: 0, error: null };
 if (remoteState.autoMacSync === undefined) remoteState.autoMacSync = true;
 // Names changed in Omni before renames reached the Mac: send them over at the next sync.
-setTimeout(() => {
-  const recs = desktopRecords();
-  for (const [id, v] of Object.entries(remoteState.sessions || {})) {
-    if (v.title && !v.renamedAt && recs.has(id) && recs.get(id).title !== v.title) v.renamedAt = Date.now();
+setTimeout(async () => {
+  const pending = Object.entries(remoteState.sessions).filter(([, chat]) => chat.title && !chat.renamedAt);
+  if (!pending.length) return;
+  const records = await desktop.list();
+  for (const [id, chat] of pending) {
+    if (records.has(id) && records.get(id).title !== chat.title) chat.renamedAt = Date.now();
   }
 }, 0);
 
@@ -1514,8 +1367,12 @@ async function holdPermission(req, res, b) {
 function desktopBusy() {
   return [...liveProcesses().values()].filter(p => p.entrypoint === 'claude-desktop' && p.status !== 'idle');
 }
-function noteMacBehind(id) {
-  if (desktopRecords().has(id)) { macSync.behindAt = Date.now(); macSync.behind = true; }
+async function noteMacBehind(id) {
+  const at = Date.now();
+  if (await desktop.has(id) && at >= macSync.at) {
+    macSync.behindAt = Math.max(at, macSync.behindAt);
+    macSync.behind = true;
+  }
 }
 
 /// Write names changed in Omni into the Claude app's chat records (only while the app is closed).
@@ -1524,7 +1381,7 @@ function applyTitlesToDesktop() {
   const want = Object.entries(remoteState.sessions || {}).filter(([, v]) => v.renamedAt && v.title && !(v.macTitleAt >= v.renamedAt));
   if (!want.length) return 0;
   const byId = new Map(want);
-  for (const { acct, file } of desktopFiles()) {
+  for (const { acct, file } of desktop.files()) {
     const r = loadJSON(file, null);
     const v = r?.cliSessionId && byId.get(acct.prefix + r.cliSessionId);
     if (!v) continue;
@@ -1585,16 +1442,36 @@ function macSyncStatus() {
 // ---------- auth (Claude Code login for this Mac) ----------
 let loginProc = null;
 let loginState = { running: false, url: null, output: '' };
-function authStatus(acct = CLAUDE_ACCOUNTS[0]) {
+const runFile = promisify(execFile);
+const authChecks = new Map();
+
+// Only share a check while it runs. A completed answer can immediately go stale on login or logout.
+function authStatus(account = CLAUDE_ACCOUNTS[0]) {
+  if (!authChecks.has(account)) {
+    const check = readAuthStatus(account).finally(() => {
+      if (authChecks.get(account) === check) authChecks.delete(account);
+    });
+    authChecks.set(account, check);
+  }
+  return authChecks.get(account);
+}
+
+async function readAuthStatus(account) {
   try {
-    const out = execFileSync(cliBin(), ['auth', 'status'], { env: claudeEnv(acct), timeout: 15000 }).toString();
-    const j = JSON.parse(out);
-    return { loggedIn: !!j.loggedIn, method: j.authMethod, expiresAt: j.loginExpiresAt };
-  } catch (e) {
-    try { const j = JSON.parse(e.stdout?.toString() || ''); return { loggedIn: !!j.loggedIn, method: j.authMethod }; } catch {}
-    return { loggedIn: false, error: String(e.message || e).slice(0, 300) };
+    const { stdout } = await runFile(cliBin(), ['auth', 'status'], { env: claudeEnv(account), timeout: 15000 });
+    const status = JSON.parse(stdout);
+    return { loggedIn: !!status.loggedIn, method: status.authMethod, expiresAt: status.loginExpiresAt };
+  } catch (error) {
+    // Claude also returns structured status on a nonzero exit when signed out.
+    try {
+      const status = JSON.parse(error.stdout);
+      return { loggedIn: !!status.loggedIn, method: status.authMethod };
+    } catch {
+      return { loggedIn: false, error: String(error.message || error).slice(0, 300) };
+    }
   }
 }
+
 function startLogin() {
   if (loginProc) return loginState;
   const urlFile = path.join(DATA_DIR, 'login-url.txt');
@@ -1612,7 +1489,13 @@ function startLogin() {
   loginProc.stdout.on('data', onData);
   loginProc.stderr.on('data', onData);
   const poll = setInterval(() => { try { const u = fs.readFileSync(urlFile, 'utf8').trim(); if (u && !loginState.url) loginState.url = u; } catch {} }, 500);
-  loginProc.on('exit', (code) => { clearInterval(poll); loginState.running = false; loginState.exitCode = code; loginProc = null; });
+  loginProc.on('exit', (code) => {
+    clearInterval(poll);
+    authChecks.delete(CLAUDE_ACCOUNTS[0]);
+    loginState.running = false;
+    loginState.exitCode = code;
+    loginProc = null;
+  });
   return loginState;
 }
 
@@ -1669,7 +1552,7 @@ function authed(req, url) {
   return t ? tokenOk(t) : tokenOk(cookieToken(req));
 }
 const AUTH_COOKIE = () => `cr_token=${config.token}; Path=/; Max-Age=31536000; HttpOnly; SameSite=Lax`;
-const STATIC = { '/': 'index.html', '/index.html': 'index.html', '/app.js': 'app.js', '/style.css': 'style.css', '/manifest.json': 'manifest.json', '/icon.svg': 'icon.svg', '/icon-192.png': 'icon-192.png', '/icon-512.png': 'icon-512.png', '/sw.js': 'sw.js',
+const STATIC = { '/': 'index.html', '/index.html': 'index.html', '/app.js': 'app.js', '/chat-rows.js': 'chat-rows.js', '/style.css': 'style.css', '/manifest.json': 'manifest.json', '/icon.svg': 'icon.svg', '/icon-192.png': 'icon-192.png', '/icon-512.png': 'icon-512.png', '/sw.js': 'sw.js',
   // xterm.js for the page's terminal (MIT, see public/vendor/xterm/LICENSE), loaded only when a terminal opens.
   '/vendor/xterm/xterm.mjs': 'vendor/xterm/xterm.mjs', '/vendor/xterm/addon-fit.mjs': 'vendor/xterm/addon-fit.mjs', '/vendor/xterm/xterm.css': 'vendor/xterm/xterm.css' };
 const TYPES = { html: 'text/html; charset=utf-8', js: 'text/javascript', mjs: 'text/javascript', css: 'text/css', json: 'application/json', svg: 'image/svg+xml', png: 'image/png' };
@@ -1756,7 +1639,9 @@ code{word-break:break-all;font-size:12px;color:#a29f94;display:block;max-width:3
       let bin = null;
       try { bin = cliBin(); } catch {}
       const found = !!bin?.startsWith('/');
-      const claudes = CLAUDE_ACCOUNTS.map((a) => ({ a, st: found ? authStatus(a) : { loggedIn: false } }));
+      const claudes = await Promise.all(CLAUDE_ACCOUNTS.map(async a => ({
+        a, st: found ? await authStatus(a) : { loggedIn: false },
+      })));
       const claude = found ? { path: bin, found: true, ...claudes[0].st } : { path: null, found: false, loggedIn: false };
       // What the window shows under "AI tools": exactly what the server will run.
       const tools = [
@@ -1955,7 +1840,7 @@ code{word-break:break-all;font-size:12px;color:#a29f94;display:block;max-width:3
     if (!/^(?:(?:claude-[\w-]+:)?[0-9a-f-]{36}|(?:codex|forge):[\w.-]+)$/i.test(id) || !/^[\w.:-]{1,200}$/.test(item)) return send(res, 404, { error: 'not found' });
     const rt = route(id);
     if (rt === undefined || (rt === null && !accountOf(id))) return send(res, 404, { error: 'not found' });
-    const src = rt ? await rt.p.image(rt.raw, item, Number(pm[3])) : await claudeImage(id, item, Number(pm[3]));
+    const src = rt ? await rt.p.image(rt.raw, item, Number(pm[3])) : await readChat(id)?.image(item, Number(pm[3]));
     const img = await readImage(src);
     if (!img) return send(res, 404, { error: 'No such picture' });
     return sendImage(req, res, img);
@@ -2058,7 +1943,7 @@ code{word-break:break-all;font-size:12px;color:#a29f94;display:block;max-width:3
     } catch (e) { return send(res, 400, { error: String(e.message) }); }
   }
 
-  if (p === '/api/auth' && req.method === 'GET') return send(res, 200, { ...authStatus(), login: loginState });
+  if (p === '/api/auth' && req.method === 'GET') return send(res, 200, { ...await authStatus(), login: loginState });
   // Signing in to Claude from the phone relays the Claude sign-in, so only the owner's own copy offers it.
   if ((p === '/api/auth/login' || p === '/api/auth/code') && !OWNER) return send(res, 403, { error: 'Sign in to Claude Code on the Mac itself: open Terminal, run claude, then type /login.' });
   if (p === '/api/auth/login' && req.method === 'POST') { startLogin(); await new Promise(r => setTimeout(r, 2500)); return send(res, 200, loginState); }
@@ -2067,7 +1952,8 @@ code{word-break:break-all;font-size:12px;color:#a29f94;display:block;max-width:3
     if (!loginProc) return send(res, 400, { error: 'No sign-in in progress' });
     loginProc.stdin.write(String(code).trim() + '\n');
     await new Promise(r => setTimeout(r, 4000));
-    return send(res, 200, { ...authStatus(), login: loginState });
+    authChecks.delete(CLAUDE_ACCOUNTS[0]);
+    return send(res, 200, { ...await authStatus(), login: loginState });
   }
 
   if (p === '/api/sessions/new' && req.method === 'POST') {
@@ -2106,11 +1992,10 @@ code{word-break:break-all;font-size:12px;color:#a29f94;display:block;max-width:3
     const rt = route(id);
     if (rt) return send(res, 200, await rt.p.readAgent(rt.raw, agentId, limit));
     if (rt === undefined || !accountOf(id) || !/^(claude-[\w-]+:)?[0-9a-f-]{36}$/.test(id)) return send(res, 404, { error: 'Unknown chat' });
-    readTranscriptSync(id);
-    const c = readAgentTranscriptSync(id, agentId);
+    readChat(id);
+    const c = readAgent(id, agentId);
     if (!c) return send(res, 404, { error: 'No such agent' });
-    const offset = limit && c.items.length > limit ? c.items.length - limit : 0;
-    return send(res, 200, { agent: agentInfo(id, agentId, c.file), items: c.items.slice(offset), total: c.items.length, offset,
+    return send(res, 200, { agent: agentInfo(id, agentId, c.file), ...transcriptPage(c.items, limit),
       stream: `${id}/agents/${agentId}`, agents: c.agents.list(chatProc(id)) });
   }
 
@@ -2122,8 +2007,26 @@ code{word-break:break-all;font-size:12px;color:#a29f94;display:block;max-width:3
     if (!rt) return send(res, 404, { error: 'That app isn\'t connected' });
     const { p: pv, raw } = rt;
     if (!action && req.method === 'GET') {
-      const out = await pv.read(raw, Number(url.searchParams.get('limit')) || 0);
-      return send(res, 200, { ...out, session: out.session && { ...out.session, ...picks(id) } });
+      const out = await pv.read(raw, Number(url.searchParams.get('limit')), url.searchParams.get('before'));
+      return send(res, 200, { ...out, session: out.session && { ...out.session, ...picks(id) }, waiting: waitingList(id) });
+    }
+    if (action === 'waiting' && req.method === 'POST') {
+      // { qid, do: 'cancel' } (or 'dismiss') drops one. 'now' and 'retry' try to send at once; while the Codex
+      // app still has the chat open they keep waiting (409 says why), as nothing here can take it from the app.
+      const b = await body(req);
+      if (b.do === 'cancel' || b.do === 'dismiss') {
+        dropWaiting(id, b.qid);
+        emitWaiting(id);
+        return send(res, 200, { ok: true });
+      }
+      if (b.do === 'now' || b.do === 'retry') {
+        if (b.do === 'retry' && !requeueFailed(id, b.qid)) return send(res, 404, { error: 'That message is gone.' });
+        if (b.do === 'now') requeueFailed(id);
+        const out = await sendProviderWaiting(id, rt);
+        if (out?.held) return send(res, 409, { error: 'busy', locked: true, message: `${out.held.split(' on your Mac has this chat open')[0]} still has this chat open on your Mac. Your message goes by itself about a minute after you close it there.` });
+        return out?.error ? send(res, 500, { error: out.error }) : send(res, 200, { ok: true });
+      }
+      return send(res, 400, { error: 'Unknown action' });
     }
     if (action === 'send' && req.method === 'POST') {
       const b = await body(req);
@@ -2133,9 +2036,19 @@ code{word-break:break-all;font-size:12px;color:#a29f94;display:block;max-width:3
       // The model picked for this chat goes with every message (Codex sets it on each turn).
       if (!b.fork) { rememberModel(id, b.model); rememberEffort(id, { effort: b.effort }); b.model ||= chatModels()[id]; }
       b.effort = cleanEffort(b.effort) || chatEfforts()[id];
+      const queue = !b.fork && b.wait !== false;
+      const remember = (sid) => { if (b.clientId) { seenClientIds.set(b.clientId, sid); if (seenClientIds.size > 500) seenClientIds.delete(seenClientIds.keys().next().value); } };
+      // Earlier messages still waiting for this chat: this one lines up behind them.
+      if (queue && waitingMsgs.get(id)?.length) { remember(id); return send(res, 200, queueForProvider(id, b)); }
       let release; starting.set(id, new Promise((r) => { release = r; }));
       try {
-        const r = await pv.send(raw, b);
+        let r;
+        try { r = await pv.send(raw, b); } catch (e) {
+          // Open in the Codex app or a terminal Codex: it waits here and goes once that lets go of the chat,
+          // instead of an error asking to close it there.
+          if (queue && isHeld(e)) { remember(id); return send(res, 200, queueForProvider(id, b)); }
+          throw e;
+        }
         if (b.fork) rememberEffort(r.id, { effort: b.effort });
         if (b.clientId) { seenClientIds.set(b.clientId, r.id); if (seenClientIds.size > 500) seenClientIds.delete(seenClientIds.keys().next().value); }
         indexCache.at = 0; emit('sessions', {});
@@ -2176,12 +2089,10 @@ code{word-break:break-all;font-size:12px;color:#a29f94;display:block;max-width:3
     const list = await sessionIndex();
     const s = list.find(x => x.id === id);
     if (!action && req.method === 'GET') {
-      const all = await readTranscript(id);
-      const limit = Number(url.searchParams.get('limit')) || 0;
-      const offset = limit && all.length > limit ? all.length - limit : 0;
-      const items = offset ? all.slice(offset) : all;
+      const all = readChat(id)?.items ?? [];
+      const page = transcriptPage(all, Number(url.searchParams.get('limit')), url.searchParams.get('before'));
       const r = runners.get(id);
-      return send(res, 200, { session: { ...(s || { id }), ...picks(id) }, items, total: all.length, offset, runner: r ? { state: r.state, permissionMode: r.permissionMode, model: r.model, effort: r.effort || undefined, partial: r.partial, ...r.bgInfo() } : null, waiting: waitingList(id), ...chatAgents(id) });
+      return send(res, 200, { session: { ...(s || { id }), ...picks(id) }, ...page, runner: r ? { state: r.state, permissionMode: r.permissionMode, model: r.model, effort: r.effort || undefined, partial: r.partial, ...r.bgInfo() } : null, waiting: waitingList(id), ...chatAgents(id) });
     }
     if (action === 'waiting' && req.method === 'POST') {
       // { qid, do: 'cancel' } (or 'dismiss') drops a waiting or failed message. { do: 'now' } stops the Mac's
@@ -2208,7 +2119,7 @@ code{word-break:break-all;font-size:12px;color:#a29f94;display:block;max-width:3
       const r = runners.get(id);
       if (r && r.state !== 'idle') return send(res, 200, { text: null });
       // Claude Code sends its guess about half a second after the reply; if it's later, the phone gets it as an event.
-      const text = await suggestions.get(id, await readTranscript(id), { waitMs: r ? 1500 : 0 });
+      const text = await suggestions.get(id, readChat(id)?.items ?? [], { waitMs: r ? 1500 : 0 });
       return send(res, 200, { text });
     }
     if (action === 'send' && req.method === 'POST') {
@@ -2302,22 +2213,28 @@ code{word-break:break-all;font-size:12px;color:#a29f94;display:block;max-width:3
     if (action === 'rename' && req.method === 'POST') {
       const b = await body(req);
       remoteState.sessions[id] = { ...(remoteState.sessions[id] || { cwd: s?.cwd, createdAt: Date.now() }), title: String(b.title || '').slice(0, 120), renamedAt: Date.now() };
-      if (desktopRecords().has(id)) { macSync.behind = true; macSync.behindAt = Date.now(); }
       saveState(); indexCache.at = 0; emit('sessions', {});
+      await noteMacBehind(id);
       return send(res, 200, { ok: true });
     }
   }
 
   // Everything waiting on an answer right now, so a phone coming back drops boxes answered elsewhere.
   if (p === '/api/approvals' && req.method === 'GET') return send(res, 200, { approvals: [...approvals.values()].map((a) => a.payload) });
-  m = p.match(/^\/api\/approvals\/(\d+)$/);
+  m = p.match(/^\/api\/approvals\/([0-9a-f-]+)$/);
   if (m && req.method === 'POST') {
-    const a = approvals.get(m[1]);
-    if (!a) return send(res, 404, { error: 'Already answered' });
+    // Read first. Another device may have answered while this request was uploading.
     const b = await body(req);
-    // Answers from a notification name their chat, so one from another Mac's Omni can't land on the wrong prompt.
-    if (b.sessionId && b.sessionId !== a.payload.sessionId) return send(res, 404, { error: 'Already answered' });
-    await a.answer(b);
+    const a = approvals.get(m[1]);
+    if (!a || (b?.sessionId !== undefined && b.sessionId !== a.payload.sessionId)) {
+      return send(res, 404, { error: 'Already answered' });
+    }
+    if (!acceptsDecision(a.payload, b?.decision)) {
+      return send(res, 400, { error: 'Choose an available answer for this request.' });
+    }
+    if (a.answering) return send(res, 409, { error: 'An answer is already being processed.' });
+    a.answering = true;
+    try { await a.answer(b); } finally { a.answering = false; }
     return send(res, 200, { ok: true });
   }
 

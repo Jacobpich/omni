@@ -30,7 +30,7 @@ async function api(path, opts = {}) {
 
 // ---------- state ----------
 const S = {
-  sessions: [], filter: 'all', app: localStorage.getItem('cr_app') || 'all', search: '', current: null, items: [], showFrom: 0,
+  sessions: [], filter: 'all', app: localStorage.getItem('cr_app') || 'all', search: '', current: null, items: [], offset: 0, showFrom: 0, loading: null,
   // Chats whose sub-chats are shown (they're folded away until you click "3 sub-chats").
   expanded: new Set(),
   runner: null, partial: '', approvals: new Map(), es: null, globalEs: null, attachments: [], auth: null,
@@ -151,7 +151,6 @@ function ago(t) {
   if (s < 86400 * 7) return Math.floor(s / 86400) + 'd';
   return new Date(t).toLocaleDateString(undefined, { month: 'short', day: 'numeric' });
 }
-const shortPath = (p) => (p || '').replace(/^\/Users\/[^/]+/, '~');
 const statusLabel = (live) => !live ? '' : live.compacting ? 'Compacting' : live.status === 'running' ? 'Working' : live.status === 'needs_you' ? 'Needs you' : live.status === 'starting' ? 'Starting' : live.status === 'background' ? bgLabel(live.background) : 'Open';
 /** "Waiting on 3 agents": the main agent is done and only background work runs. */
 function bgLabel(bg) {
@@ -180,6 +179,10 @@ $('#pairBtn').onclick = async () => {
   TOKEN = v; localStorage.setItem('cr_token', v);
   try { await api('/api/info'); boot(); } catch {}
 };
+
+const sessionRows = new RowList($('#sessionList'));
+const chatRows = new RowList($('#transcript'));
+const agentRows = new RowList($('#agentBody'));
 
 // ---------- session list ----------
 async function loadSessions(fresh) {
@@ -224,78 +227,6 @@ function renderTabs() {
     b.style.opacity = off ? '.5' : '';
   });
 }
-/**
- * Sections for the list, the same on every tab: Needs you, then Running, then every other chat under Chats, newest
- * first. A chat another chat started or forked sits under it, folded behind a "3 sub-chats" row, and a chat's place
- * counts its sub-chats' activity, so a busy sub-chat brings the chat that started it up. A sub-chat that needs you
- * or is running shows on its own at the top, saying which chat started it.
- */
-function listGroups(list) {
-  const byId = new Map(list.map((x) => [x.id, x]));
-  // The chat that started this one, when it's in the list too.
-  const parentOf = (x) => (x.parentId && x.parentId !== x.id && byId.get(x.parentId)) || null;
-  const kids = new Map();
-  for (const x of list) { const p = parentOf(x); if (p) { if (!kids.has(p.id)) kids.set(p.id, []); kids.get(p.id).push(x); } }
-  // Newest activity anywhere in a chat's family, the sub-chats up top included.
-  const cache = new Map(), visiting = new Set();
-  const latest = (x) => {
-    if (cache.has(x.id)) return cache.get(x.id);
-    if (visiting.has(x.id)) return x.lastActivity || 0;
-    visiting.add(x.id);
-    const v = Math.max(x.lastActivity || 0, ...(kids.get(x.id) || []).map(latest));
-    cache.set(x.id, v);
-    return v;
-  };
-  const newestFirst = (a) => a.slice().sort((p, q) => latest(q) - latest(p));
-
-  // Chats that need you or are running go to the top, each on its own line.
-  const asking = new Set([...S.approvals.values()].map((a) => a.sessionId));
-  const needs = [], running = [];
-  if (S.filter !== 'archived') {
-    for (const x of list) {
-      if (asking.has(x.id) || x.live?.status === 'needs_you') needs.push(x);
-      else if (['running', 'starting', 'background'].includes(x.live?.status)) running.push(x);
-    }
-  }
-  const pulled = new Set([...needs, ...running].map((x) => x.id));
-  // Every other chat sits under the chat that started it, wherever that one is listed.
-  const below = (x) => (kids.get(x.id) || []).filter((k) => !pulled.has(k.id));
-  const roots = list.filter((x) => !pulled.has(x.id) && !parentOf(x));
-  const reached = new Set();
-  const reach = (x) => { if (reached.has(x.id)) return; reached.add(x.id); below(x).forEach(reach); };
-  [...needs, ...running, ...roots].forEach(reach);
-  // Chats whose parents loop back to each other (never expected) would vanish; list them on their own.
-  for (const x of list) if (!reached.has(x.id)) { roots.push(x); reach(x); }
-  // The open chat's parents stay unfolded.
-  const openPath = new Set();
-  for (let c = S.current && byId.get(S.current.id); c && !pulled.has(c.id) && parentOf(c) && !openPath.has(parentOf(c).id); c = parentOf(c)) openPath.add(parentOf(c).id);
-
-  const rows = (top) => {
-    const out = [];
-    const add = (x, depth, seen, parentDir) => {
-      // On its own, a sub-chat says which chat started it; nested, it names its folder only if it differs.
-      out.push({ ...x, depth, from: depth ? null : parentTitle(x), showDir: !depth || shortPath(x.cwd) !== parentDir });
-      seen = new Set([...seen, x.id]);
-      const children = newestFirst(below(x).filter((c) => !seen.has(c.id)));
-      if (!children.length) return;
-      const open = !!S.search || S.expanded.has(x.id) || openPath.has(x.id);
-      out.push({ fold: true, id: x.id, depth, count: children.length, open });
-      if (open) for (const c of children) add(c, depth + 1, seen, shortPath(x.cwd));
-    };
-    for (const x of newestFirst(top)) add(x, 0, new Set(), null);
-    return out;
-  };
-  return [
-    needs.length && { name: 'Needs you', items: rows(needs) },
-    running.length && { name: 'Running', items: rows(running) },
-    roots.length && { name: S.filter === 'archived' ? 'Archived' : 'Chats', items: rows(roots) },
-  ].filter(Boolean);
-}
-/** The title of the chat that started this one, if it's known. */
-function parentTitle(s) {
-  const p = s.parentId && S.sessions.find((x) => x.id === s.parentId);
-  return p ? p.title || 'Untitled' : null;
-}
 function foldHTML(f) {
   const n = f.count === 1 ? '1 sub-chat' : `${f.count} sub-chats`;
   return `<li class="fold${f.open ? ' open' : ''}" data-fold="${esc(f.id)}" style="padding-left:${28 + 18 * f.depth}px"${S.search ? ' aria-disabled="true"' : ''}>
@@ -312,24 +243,26 @@ function rowHTML(s) {
   return `<li data-id="${esc(s.id)}" class="${S.current?.id === s.id ? 'sel' : ''}"${s.depth ? ` style="padding-left:${10 + 18 * s.depth}px"` : ''}>
       <div class="s-title">${s.depth ? '<span class="nest">↳</span>' : ''}<span class="dot ${st}"></span><span>${esc(s.title)}</span></div>
       <div class="s-time">${ago(s.lastActivity)}</div>
-      <div class="s-sub">${S.app === 'all' ? `<span class="ptag ${appClass(a)}">${appName(a)}</span>` : ''}${src ? `<span class="tag">${src}</span>` : ''}
+      <div class="s-sub">${S.app === 'all' ? `<span class="ptag ${appClass(a)}">${esc(appName(a))}</span>` : ''}${src ? `<span class="tag">${src}</span>` : ''}
         ${s.live ? `<span>${statusLabel(s.live)}${own ? ' · ' + own : ''}</span>${where || (!isClaude(a) && s.model) ? ' ·' : ''}` : ''}${where ? `<span>${where}</span>` : ''}${!isClaude(a) && s.model ? `${where ? ' · ' : ''}<span>${esc(s.model)}</span>` : ''}</div>
     </li>`;
 }
 function renderList() {
-  const ul = $('#sessionList');
   renderTabs();
   const list = filtered();
-  let html = '';
-  for (const g of listGroups(list)) {
-    html += `<li class="group-h">${esc(g.name)}</li>`;
-    for (const s of g.items) html += rowHTML(s);
+  const rows = new Map();
+  for (const group of listGroups(list, S)) {
+    rows.set('group:' + group.name, `<li class="group-h">${esc(group.name)}</li>`);
+    for (const row of group.items) rows.set((row.fold ? 'fold:' : 'chat:') + row.id, rowHTML(row));
   }
   if (!list.length) {
-    const p = S.app !== 'all' ? providerInfo(S.app) : null;
-    html = `<li class="group-h">${p && p.available === false ? `${APP_NAMES[S.app]} isn't reachable: ${esc(p.error || 'not running')}` : `No ${S.app !== 'all' ? APP_NAMES[S.app] + ' ' : ''}chats${S.search ? ' match' : ''}`}</li>`;
+    const provider = S.app !== 'all' ? providerInfo(S.app) : null;
+    const message = provider?.available === false
+      ? `${APP_NAMES[S.app]} isn't reachable: ${provider.error || 'not running'}`
+      : `No ${S.app !== 'all' ? APP_NAMES[S.app] + ' ' : ''}chats${S.search ? ' match' : ''}`;
+    rows.set('empty', `<li class="group-h">${esc(message)}</li>`);
   }
-  ul.innerHTML = html;
+  sessionRows.update(rows);
 }
 $('#sessionList').onclick = (e) => {
   const fold = e.target.closest('li[data-fold]');
@@ -360,7 +293,10 @@ $('#appTabs').onclick = (e) => {
 async function openSession(id, { push = true } = {}) {
   const s = S.sessions.find((x) => x.id === id) || { id, title: 'Chat' };
   hideTerminal();
-  S.current = s; S.items = []; S.partial = ''; S.runner = null; S.showFrom = 0; S.pendingMode = null;
+  Object.assign(S, {
+    current: s, items: [], offset: 0, showFrom: 0, loading: null,
+    partial: '', runner: null, agents: new Map(), pendingMode: null,
+  });
   $('#emptyChat').classList.add('hidden');
   $('#chat').classList.remove('hidden');
   setFace($('#chat'), appOf(s));
@@ -372,27 +308,102 @@ async function openSession(id, { push = true } = {}) {
   renderModeOptions();
   renderChatHeader();
   renderList();
-  $('#transcript').innerHTML = '<div class="msg system">Loading…</div>';
+  chatRows.reset('<div class="msg system">Loading…</div>');
+  renderApprovals();
   connectSession(id);
   await refreshTranscript(true);
-  localStorage.setItem('cr_last', id);
+  if (S.current?.id === id) localStorage.setItem('cr_last', id);
 }
+const PAGE_SIZE = 250;
 async function refreshTranscript(scrollBottom) {
   if (!S.current) return;
   const id = S.current.id;
-  const d = await api(`/api/sessions/${enc(id)}`);
+  const limit = Math.max(PAGE_SIZE, S.items.length - S.showFrom);
+  const request = { pending: [] };
+  S.loading = request;
+  let d;
+  try {
+    d = await api(`/api/sessions/${enc(id)}?limit=${limit}`);
+  } catch (error) {
+    if (S.loading !== request) return;
+    S.loading = null;
+    if (S.current?.id === id) {
+      for (const delta of request.pending) if (!applyTranscriptChange(delta)) break;
+      renderTranscript(false);
+      showNotice(esc(error.message), true);
+    }
+    return;
+  }
+  if (S.loading !== request) return;
+  S.loading = null;
   if (S.current?.id !== id) return;
   S.items = d.items;
+  S.offset = d.offset || 0;
+  // Older hosts can return the whole chat. Page through that copy locally.
+  S.showFrom = Math.max(0, S.items.length - limit);
   if (d.session) S.current = { ...S.current, ...d.session };
   S.runner = d.runner;
   S.agents = new Map((d.agents || []).map((a) => [a.id, a]));
   S.waiting = d.waiting || [];
   renderWaiting();
   if (d.runner?.partial) S.partial = d.runner.partial;
-  S.showFrom = Math.max(0, S.items.length - 250);
+  // The server may announce the initial count before the HTTP page arrives.
+  // Apply intervening streamed replacements in order, without a second full load.
+  for (const delta of request.pending) {
+    if (!delta.items.length && delta.from === S.offset + S.items.length) continue;
+    if (!applyTranscriptChange(delta)) return refreshTranscript(scrollBottom);
+  }
   renderChatHeader();
   renderTranscript(scrollBottom);
   fetchSuggestion();
+}
+
+function applyTranscriptChange(delta) {
+  if (!replaceTranscriptSuffix(S, delta, PAGE_SIZE)) return false;
+  const { items } = delta;
+  if (S.showFrom > S.items.length) S.showFrom = Math.max(0, S.items.length - PAGE_SIZE);
+  if (items.some(x => x.kind === 'assistant')) S.partial = '';
+  if (items.some(x => x.kind === 'user')) setSuggestion(null);
+  return true;
+}
+
+async function loadEarlier(button) {
+  if (button.disabled) return;
+  const id = S.current.id;
+  const before = S.offset;
+  button.disabled = true;
+  try {
+    if (!S.showFrom) {
+      const page = await api(`/api/sessions/${enc(id)}?limit=${PAGE_SIZE}&before=${before}`);
+      if (!button.isConnected || S.current?.id !== id || S.offset !== before) return;
+      if (page.offset + page.items.length !== before) return refreshTranscript(false);
+      // Keep the live suffix, including replies received during this request.
+      S.items = page.items.concat(S.items);
+      S.offset = page.offset;
+    } else {
+      S.showFrom = Math.max(0, S.showFrom - PAGE_SIZE);
+    }
+    const el = chatRows.root;
+    const top = el.scrollTop, height = el.scrollHeight;
+    // The first run may join a run from the previous page and acquire a new key.
+    const firstGroup = el.querySelector('.toolgroup');
+    renderTranscript(false);
+    if (firstGroup && !firstGroup.isConnected) restoreToolRun(el, firstGroup);
+    el.scrollTop = top + el.scrollHeight - height;
+  } catch (error) {
+    if (button.isConnected) showNotice(esc(error.message), true);
+  } finally {
+    button.disabled = false;
+  }
+}
+
+function restoreToolRun(root, previous) {
+  const steps = new Map([...previous.querySelectorAll('details')].map(step => [step.dataset.tool, step.open]));
+  for (const step of root.querySelectorAll('details.tool')) {
+    if (!steps.has(step.dataset.tool)) continue;
+    step.open = steps.get(step.dataset.tool);
+    step.closest('.toolgroup').open = previous.open;
+  }
 }
 
 // ---------- Claude Code's guess at your next message ----------
@@ -418,6 +429,7 @@ function acceptSuggestion() {
 }
 function closeChat() {
   S.current = null;
+  renderApprovals();
   S.es?.close(); S.es = null;
   $('#app').classList.remove('in-chat');
   $('#chat').classList.add('hidden');
@@ -446,7 +458,7 @@ function renderChatHeader() {
   const st = currentState();
   const bits = [];
   const a = appOf(s);
-  if (!isClaude(a) || severalClaudes()) bits.push(`<span class="ptag ${appClass(a)}">${appName(a)}</span>`);
+  if (!isClaude(a) || severalClaudes()) bits.push(`<span class="ptag ${appClass(a)}">${esc(appName(a))}</span>`);
   if (st) bits.push(`<span class="dot ${st.compacting ? 'compacting' : st.status}"></span>${statusLabel(st)}${st.owner !== 'remote' && ownerLabel(st.owner) ? ' in ' + ownerLabel(st.owner) : ''}`);
   bits.push(esc(shortPath(s.cwd)));
   if (S.runner?.model || s.model) bits.push(esc(S.runner?.model || s.model));
@@ -515,6 +527,9 @@ function toolResultsMap(items) {
   for (const it of items) if (it.kind === 'tool_result') m.set(it.toolUseId, it);
   return m;
 }
+// Transcript items are replaced, never edited in place. Keep parsed Markdown
+// only as long as its source item is reachable.
+const formattedReplies = new WeakMap();
 function itemHTML(it, results) {
   switch (it.kind) {
     case 'user': {
@@ -527,17 +542,16 @@ function itemHTML(it, results) {
     case 'image':
       return it.imageRefs?.length ? madePicsHTML(it.imageRefs) : '';
     case 'assistant':
-      return `<div class="msg assistant"><div class="md">${md(it.text)}</div></div>`;
+      if (!formattedReplies.has(it)) formattedReplies.set(it, `<div class="msg assistant"><div class="md">${md(it.text)}</div></div>`);
+      return formattedReplies.get(it);
     case 'system':
       return it.compact ? compactHTML(it.compact) : `<div class="msg system">${esc(it.text)}</div>`;
-    case 'agent':
-      return agentHTML(it, S.agents);
     case 'tool': {
       const r = results.get(it.id);
       const first = (it.summary || '').split('\n')[0];
       const stat = r ? (r.isError ? '<span class="tstat err">failed</span>' : '<span class="tstat">✓</span>') : '<span class="tstat">…</span>';
       // What the step returned as pictures stays in view under it, open or not.
-      return `<details class="tool"><summary><span class="tname">${esc(it.name.replace(/^mcp__[^_]+(?:_[^_]+)*?__/, ''))}</span><span class="tsum">${esc(first)}</span>${stat}</summary>
+      return `<details class="tool" data-tool="${esc(it.id)}"><summary><span class="tname">${esc(it.name.replace(/^mcp__[^_]+(?:_[^_]+)*?__/, ''))}</span><span class="tsum">${esc(first)}</span>${stat}</summary>
         <pre>${esc(it.summary)}</pre>${r && r.text ? `<pre class="res">${esc(r.text)}</pre>` : ''}</details>${r?.imageRefs?.length ? picsHTML(r.imageRefs, 'step') : ''}`;
     }
     default: return '';
@@ -586,44 +600,74 @@ function toolGroupLabel(names) {
 function toolGroupHTML(tools, results) {
   const failed = tools.some((t) => results.get(t.id)?.isError);
   const label = toolGroupLabel(tools.map((t) => t.name));
-  // Folded, the latest pictures the steps returned show under it (open, each step shows its own).
-  const latest = tools.flatMap((t) => results.get(t.id)?.imageRefs || []).slice(-3);
   return `<details class="toolgroup"><summary>${esc(label)}${failed ? ' <span class="warn">⚠</span>' : ''} <span class="chev">›</span></summary>
-    <div class="steps">${tools.map((t) => itemHTML(t, results)).join('')}</div></details>${latest.length ? picsHTML(latest, 'latest') : ''}`;
+    <div class="steps">${tools.map((t) => itemHTML(t, results)).join('')}</div></details>`;
 }
-function renderTranscript(scrollBottom) {
-  const el = $('#transcript');
-  const nearBottom = el.scrollHeight - el.scrollTop - el.clientHeight < 120;
-  const results = toolResultsMap(S.items);
-  let html = '';
-  if (S.showFrom > 0) html += `<button class="load-more" id="loadMore">Show ${Math.min(250, S.showFrom)} earlier</button>`;
-  let run = [];
-  const flush = () => { if (run.length) html += toolGroupHTML(run, results); run = []; };
-  for (let i = S.showFrom; i < S.items.length; i++) {
-    const it = S.items[i];
-    if (it.kind === 'tool') { run.push(it); continue; }
-    if (it.kind === 'tool_result') continue;
-    flush(); html += itemHTML(it, results);
+// Main chats and agent panels use the same grouping rules. Results may arrive
+// after another message, so look them up by call id before building the rows.
+function transcriptRows(items, start, agents, earlier, offset) {
+  const rows = new Map();
+  if (earlier) rows.set('earlier', earlier);
+  const results = toolResultsMap(items);
+  let tools = [], firstTool;
+  const flush = () => {
+    if (!tools.length) return;
+    const key = `tools:${firstTool}:${tools[0].id}`;
+    rows.set(key, toolGroupHTML(tools, results));
+    const latest = tools.flatMap(t => results.get(t.id)?.imageRefs || []).slice(-3);
+    if (latest.length) rows.set('pictures:' + key, picsHTML(latest, 'latest'));
+    tools = [];
+  };
+  for (let i = start; i < items.length; i++) {
+    const item = items[i];
+    if (item.kind === 'tool_result') continue;
+    if (item.kind === 'tool') {
+      if (!tools.length) firstTool = offset + i;
+      tools.push(item);
+      continue;
+    }
+    flush();
+    const html = item.kind === 'agent' ? agentHTML(item, agents) : itemHTML(item, results);
+    // Several blocks can share a message UUID. The absolute index survives "Show earlier".
+    if (html) rows.set(`item:${offset + i}:${item.uuid || item.id || item.kind}`, html);
   }
   flush();
-  if (S.partial) html += `<div class="msg assistant"><div class="md">${md(S.partial)}</div></div>`;
-  const st = currentState();
-  if (st && st.compacting) html += `<div class="typing compacting"><span class="squeeze" aria-hidden="true"></span>Compacting conversation…</div>`;
-  else if (st && st.status === 'background') {
-    // With agents among the background work, the line lists them (click one to read its transcript).
-    const n = runningAgents().length;
-    html += n ? `<button type="button" class="typing bg-agents" aria-haspopup="menu">⧗ ${esc(bgLabel(st.background))} <span class="chev">⌄</span></button>`
-      : `<div class="typing">⧗ ${esc(bgLabel(st.background))}</div>`;
+  return rows;
+}
+
+function liveStatusHTML(st) {
+  if (st?.compacting) return '<div class="typing compacting"><span class="squeeze" aria-hidden="true"></span>Compacting conversation…</div>';
+  if (st?.status === 'background') {
+    const label = esc(bgLabel(st.background));
+    return runningAgents().length
+      ? `<button type="button" class="typing bg-agents" aria-haspopup="menu">⧗ ${label} <span class="chev">⌄</span></button>`
+      : `<div class="typing">⧗ ${label}</div>`;
   }
-  else if (st && (st.status === 'running' || st.status === 'starting')) html += `<div class="typing"><span class="dots"><span></span><span></span><span></span></span>${st.owner === 'remote' || st.owner === 'shared' ? `${appName(S.current)} is working` : 'Working on the Mac'}</div>`;
-  if (!S.items.length && !S.partial && !st) html = '<div class="msg system">No messages yet.</div>';
-  const open = new Set([...el.querySelectorAll('details[open]')].map((d) => d.dataset.k));
-  el.innerHTML = html;
-  el.querySelectorAll('details').forEach((d, n) => { d.dataset.k = n; if (open.has(String(n))) d.open = true; });
-  const lm = $('#loadMore');
-  if (lm) lm.onclick = () => { const h = el.scrollHeight; S.showFrom = Math.max(0, S.showFrom - 250); renderTranscript(false); el.scrollTop = el.scrollHeight - h; };
-  if (scrollBottom || nearBottom) el.scrollTop = el.scrollHeight;
-  renderApprovals();
+  if (st?.status === 'running' || st?.status === 'starting') {
+    const label = st.owner === 'remote' || st.owner === 'shared' ? `${appName(S.current)} is working` : 'Working on the Mac';
+    return `<div class="typing"><span class="dots"><span></span><span></span><span></span></span>${esc(label)}</div>`;
+  }
+  return !S.items.length && !S.partial && !st ? '<div class="msg system">No messages yet.</div>' : '';
+}
+
+function renderTranscript(scrollBottom, { liveOnly = false } = {}) {
+  const el = chatRows.root;
+  const follow = scrollBottom || el.scrollHeight - el.scrollTop - el.clientHeight < 120;
+  const partial = S.partial ? `<div class="msg assistant"><div class="md">${md(S.partial)}</div></div>` : '';
+  const status = liveStatusHTML(currentState());
+  if (liveOnly && chatRows.size) {
+    // A token or runner status cannot change an earlier message.
+    const last = chatRows.set('status', status);
+    chatRows.set('partial', partial, last);
+  } else {
+    const hidden = S.offset + S.showFrom;
+    const earlier = hidden ? `<button class="load-more" id="loadMore">Show ${Math.min(PAGE_SIZE, hidden)} earlier</button>` : '';
+    const rows = transcriptRows(S.items, S.showFrom, S.agents, earlier, S.offset);
+    if (partial) rows.set('partial', partial);
+    if (status) rows.set('status', status);
+    chatRows.update(rows);
+  }
+  if (follow) el.scrollTop = el.scrollHeight;
 }
 
 // A picture clicked in the chat opens large; arrows move through its row, Escape or a click outside closes it.
@@ -664,6 +708,8 @@ function closeLightbox() {
   lb.querySelector('img').removeAttribute('src');
 }
 $('#transcript').addEventListener('click', (e) => {
+  const earlier = e.target.closest('#loadMore');
+  if (earlier) return loadEarlier(earlier);
   const img = e.target.closest('img.pic');
   if (img) { e.preventDefault(); openLightbox(img); }
 });
@@ -675,13 +721,9 @@ function connectSession(id) {
   S.es = es;
   es.addEventListener('transcript', (e) => {
     const d = JSON.parse(e.data);
-    if (d.id !== S.current?.id) return;
-    // `from` = first changed item; everything after it is replaced (tool rows update in place).
-    if (d.from <= S.items.length) S.items.splice(d.from, Infinity, ...d.items);
-    else { refreshTranscript(false); return; }
-    if (S.showFrom > S.items.length) S.showFrom = Math.max(0, S.items.length - 250);
-    if (d.items.some((x) => x.kind === 'assistant')) S.partial = '';
-    if (d.items.some((x) => x.kind === 'user')) setSuggestion(null);
+    if (S.es !== es || d.id !== S.current?.id) return;
+    if (S.loading) { S.loading.pending.push(d); return; }
+    if (!applyTranscriptChange(d)) return refreshTranscript(false);
     renderTranscript(false);
   });
   es.addEventListener('agents', (e) => {
@@ -703,7 +745,7 @@ function connectSession(id) {
     const d = JSON.parse(e.data);
     // The same text again changes nothing (older servers send an empty one for each step a sub-agent takes).
     if (d.id !== S.current?.id || (d.text || '') === (S.partial || '')) return;
-    S.partial = d.text; renderTranscript(false);
+    S.partial = d.text; renderTranscript(false, { liveOnly: true });
   });
   es.addEventListener('state', (e) => {
     const d = JSON.parse(e.data);
@@ -711,13 +753,13 @@ function connectSession(id) {
     S.runner = { ...(S.runner || {}), state: d.state, background: d.background, compacting: !!d.compacting, ...(d.model ? { model: d.model } : {}), ...(d.permissionMode ? { permissionMode: d.permissionMode } : {}) };
     if (d.state === 'closed') { S.runner = null; loadSessions(true); }
     if (isWorking()) setSuggestion(null); else setTimeout(fetchSuggestion, 400);
-    renderChatHeader(); renderTranscript(false);
+    renderChatHeader(); renderTranscript(false, { liveOnly: true });
   });
   es.addEventListener('result', (e) => {
     const d = JSON.parse(e.data);
     if (d.id !== S.current?.id) return;
     if (d.isError && d.text) showNotice(`${appName(S.current)} stopped: ${esc(d.text)}`, true);
-    setTimeout(() => refreshTranscript(false), 600);
+    setTimeout(() => { if (S.es === es) refreshTranscript(false); }, 600);
   });
   es.addEventListener('error', (e) => {
     if (!e.data) return;
@@ -745,40 +787,93 @@ function connectGlobal() {
     syncApprovals();
   };
 }
-/// Drops boxes answered somewhere else (the Mac, a phone) while this page wasn't listening.
-async function syncApprovals() {
-  const before = new Set(S.approvals.keys());
-  let d; try { d = await api('/api/approvals', { quiet: true }); } catch { return; }   // an older Mac
-  const waiting = new Set((d.approvals || []).map((a) => a.id));
-  for (const id of before) if (!waiting.has(id)) S.approvals.delete(id);
-  renderApprovals();
+// Both event streams replay pending prompts. Keep one card per request, including its
+// unsent inputs, until the Mac confirms an answer. Never persist answers in storage.
+const approvalCards = new Map();
+const completedApprovals = new Map();
+let approvalSync = 0;
+
+function addApproval(a) {
+  const previous = S.approvals.get(a.id);
+  // Older Macs reused numeric IDs after restarting. Their timestamps distinguish prompts.
+  if (completedApprovals.has(a.id) && completedApprovals.get(a.id) === a.at) return false;
+  if (previous && (previous.at ?? 0) >= (a.at ?? 0)) return false;
+  approvalCards.get(a.id)?.remove();
+  approvalCards.delete(a.id);
+  S.approvals.set(a.id, a);
+  return true;
 }
+
+function finishApproval({ id, sessionId, at }) {
+  const current = S.approvals.get(id);
+  if (current && ((sessionId && current.sessionId !== sessionId) || (at != null && at !== current.at))) return;
+  completedApprovals.set(id, at ?? current?.at ?? completedApprovals.get(id));
+  if (completedApprovals.size > 256) completedApprovals.delete(completedApprovals.keys().next().value);
+  S.approvals.delete(id);
+  approvalCards.get(id)?.remove();
+  approvalCards.delete(id);
+}
+
+// A delayed snapshot must not undo a more recent live event or a completed answer.
+async function syncApprovals() {
+  const request = ++approvalSync;
+  const before = new Map(S.approvals);
+  let d;
+  try { d = await api('/api/approvals', { quiet: true }); } catch { return; }
+  if (request !== approvalSync || !Array.isArray(d.approvals)) return;
+  const waiting = new Set(d.approvals.map(a => a.id));
+  for (const [id, a] of before) {
+    if (S.approvals.get(id) === a && !waiting.has(id)) finishApproval(a);
+  }
+  for (const a of d.approvals) addApproval(a);
+  renderApprovals();
+  renderList();
+}
+
 function hookApprovalEvents(es) {
-  es.addEventListener('approval', (e) => {
+  es.addEventListener('approval', e => {
     const a = JSON.parse(e.data);
-    const isNew = !S.approvals.has(a.id);
-    S.approvals.set(a.id, a);
+    if (!addApproval(a)) return;
     renderApprovals();
-    if (isNew) notify(a);
+    renderList();
+    notify(a);
   });
-  es.addEventListener('approval_done', (e) => {
-    const d = JSON.parse(e.data);
-    S.approvals.delete(d.id); renderApprovals();
+  es.addEventListener('approval_done', e => {
+    finishApproval(JSON.parse(e.data));
+    renderApprovals();
+    renderList();
   });
 }
 
-// ---------- approvals ----------
-function renderApprovals() {
-  const here = [...S.approvals.values()].filter((a) => a.sessionId === S.current?.id);
-  const other = [...S.approvals.values()].filter((a) => a.sessionId !== S.current?.id);
-  const box = $('#approvals');
-  box.innerHTML = here.map(approvalHTML).join('');
-  box.querySelectorAll('[data-act]').forEach((b) => b.onclick = () => answerApproval(b.closest('.approval'), b.dataset.act));
-  box.querySelectorAll('.opts button').forEach((b) => b.onclick = () => {
+function approvalCard(a) {
+  if (approvalCards.has(a.id)) return approvalCards.get(a.id);
+  const template = document.createElement('template');
+  template.innerHTML = approvalHTML(a);
+  const card = template.content.firstElementChild;
+  card.querySelectorAll('[data-act]').forEach(b => b.onclick = () => answerApproval(card, b.dataset.act));
+  card.querySelectorAll('.opts button').forEach(b => b.onclick = () => {
     const q = b.closest('.q');
-    if (q.dataset.multi !== '1') q.querySelectorAll('.opts button').forEach((x) => x.classList.remove('on'));
+    if (q.dataset.multi !== '1') q.querySelectorAll('.opts button').forEach(x => x.classList.remove('on'));
     b.classList.toggle('on');
   });
+  const status = document.createElement('div');
+  status.setAttribute('role', 'status');
+  card.append(status);
+  approvalCards.set(a.id, card);
+  return card;
+}
+
+function renderApprovals() {
+  const here = [...S.approvals.values()].filter(a => a.sessionId === S.current?.id);
+  const other = [...S.approvals.values()].filter(a => a.sessionId !== S.current?.id);
+  const box = $('#approvals');
+  for (const card of [...box.children]) {
+    if (S.approvals.get(card.dataset.id)?.sessionId !== S.current?.id) card.remove();
+  }
+  for (const a of here) {
+    const card = approvalCard(a);
+    if (card.parentNode !== box) box.append(card);
+  }
   const ban = $('#approvalBanner');
   if (other.length) {
     const titles = other.map((a) => S.sessions.find((s) => s.id === a.sessionId)?.title || 'a chat');
@@ -793,7 +888,7 @@ const boxKind = (a) => a.kind || (a.tool === 'AskUserQuestion' ? 'question' : a.
 function approvalHTML(a) {
   const kind = boxKind(a), app = appOf({ id: a.sessionId });
   if (kind === 'question' && Array.isArray(a.input?.questions)) {
-    return `<div class="approval" data-id="${a.id}"><h4>${a.title && !isClaude(app) ? esc(a.title) : `${appName(app)} has a question`}</h4>
+    return `<div class="approval" data-id="${esc(a.id)}"><h4>${a.title && !isClaude(app) ? esc(a.title) : `${appName(app)} has a question`}</h4>
       ${a.input.questions.map((q, qi) => `<div class="q" data-q="${qi}" data-multi="${q.multiSelect ? 1 : 0}">
         <div class="qh">${esc(q.question)}${q.multiSelect ? ' <small class="muted">Pick any</small>' : ''}</div>
         <div class="opts">${(q.options || []).map((o) => `<button type="button" data-label="${esc(o.label)}">${esc(o.label)}<small>${esc(o.description || '')}</small></button>`).join('')}</div>
@@ -802,7 +897,7 @@ function approvalHTML(a) {
       <div class="btns"><button data-act="deny">Skip</button><button class="primary" data-act="answer">Send answer</button></div></div>`;
   }
   if (kind === 'plan') {
-    return `<div class="approval" data-id="${a.id}"><h4>Claude's plan is ready</h4>
+    return `<div class="approval" data-id="${esc(a.id)}"><h4>Claude's plan is ready</h4>
       <div class="md" style="max-height:300px;overflow:auto;margin-bottom:10px">${md(a.input?.plan || '')}</div>
       <div class="btns"><button data-act="replan">Keep planning</button><button class="primary" data-act="allow">Approve plan</button></div>
       ${isClaude(app) ? '<div class="more"><button data-act="acceptEdits">Approve, then auto-accept edits</button></div>' : ''}</div>`;
@@ -811,13 +906,13 @@ function approvalHTML(a) {
     const i = a.input || {};
     const page = i.mode === 'url';
     const link = webPage(i.url);
-    return `<div class="approval" data-id="${a.id}"><h4>${esc(a.title || `${i.server || 'A tool'} is asking`)}</h4>
+    return `<div class="approval" data-id="${esc(a.id)}"><h4>${esc(a.title || `${i.server || 'A tool'} is asking`)}</h4>
       ${i.message ? `<p>${esc(i.message)}</p>` : ''}
       ${page ? `${link ? `<p class="muted mono">${esc(link.host)}</p>` : `<p class="muted">The tool's link isn't a web page, so it can't be opened from here.</p>`}<div class="btns"><button data-act="cancel">Cancel</button>${link ? '<button class="primary" data-act="open">Open page</button>' : ''}</div>`
         : `<div class="form">${formFieldsHTML(i.schema)}</div><div class="btns"><button data-act="deny">Decline</button><button class="primary" data-act="form">Send</button></div>`}</div>`;
   }
   const title = a.title || `${appName(app)} wants to use ${a.tool}`;
-  return `<div class="approval" data-id="${a.id}"><h4>${esc(title)}</h4>
+  return `<div class="approval" data-id="${esc(a.id)}"><h4>${esc(title)}</h4>
     <pre>${esc(a.summary)}</pre>${a.blockedPath ? `<p class="muted mono">${esc(a.blockedPath)}</p>` : ''}
     <div class="btns"><button data-act="deny">Deny</button>${a.canAlways ? `<button data-act="always">${esc(a.alwaysLabel || 'Always allow')}</button>` : ''}<button class="primary" data-act="allow">Allow</button></div>
     ${(a.choices || []).length ? `<div class="more">${a.choices.map((c) => `<button data-act="${esc(c.id)}">${esc(c.label)}</button>`).join('')}</div>` : ''}</div>`;
@@ -868,7 +963,7 @@ function formContent(card) {
 async function answerApproval(card, act) {
   const id = card.dataset.id;
   const a = S.approvals.get(id);
-  if (!a) return;
+  if (!a || approvalCards.get(id) !== card || card.getAttribute('aria-busy') === 'true') return;
   const app = appName({ id: a.sessionId });
   const body = { decision: act === 'answer' || act === 'form' || act === 'open' ? 'allow' : act === 'replan' ? 'deny' : act };
   if (act === 'answer') {
@@ -904,9 +999,31 @@ async function answerApproval(card, act) {
     if (why === null) return;
     if (why) body.message = why;
   }
-  card.querySelectorAll('button').forEach((b) => b.disabled = true);
-  try { await api(`/api/approvals/${id}`, { body }); } catch (e) { alert(e.message); }
-  S.approvals.delete(id); renderApprovals();
+  body.sessionId = a.sessionId;
+  const status = card.querySelector('[role=status]');
+  const setSending = busy => {
+    card.setAttribute('aria-busy', String(busy));
+    card.querySelectorAll('button, input, select, textarea').forEach(el => el.disabled = busy);
+  };
+  setSending(true);
+  status.className = 'muted';
+  status.textContent = 'Sending answer…';
+  try {
+    const response = await api(`/api/approvals/${enc(id)}`, { body });
+    if (response.ok !== true) throw new Error('The Mac did not confirm the answer.');
+  } catch (error) {
+    if (S.approvals.get(id) !== a) return; // already settled by the stream
+    if (error.status !== 404) {
+      setSending(false);
+      status.className = 'err';
+      status.textContent = `Couldn’t confirm your answer. ${error.message} Try again.`;
+      syncApprovals();
+      return;
+    }
+  }
+  finishApproval(a);
+  renderApprovals();
+  renderList();
 }
 function notify(a) {
   if (navigator.vibrate) navigator.vibrate(120);
@@ -1263,22 +1380,28 @@ setInterval(() => {
 const P = { chatId: null, agentId: null, items: [], offset: 0, stream: null, agent: null, nested: new Map(), es: null };
 async function openAgent(chatId, agentId) {
   P.es?.close();
+  agentRows.reset();
   Object.assign(P, { chatId, agentId, items: [], offset: 0, stream: null, agent: [...(S.agents?.values() || [])].find((a) => a.agentId === agentId) || null, nested: new Map() });
   $('#agentPanel').classList.remove('hidden');
   setFace($('#agentPanel'), appOf((S.sessions || []).find((x) => x.id === chatId) || { id: chatId }));
   renderAgentPanel(true);
   let d;
-  try { d = await api(`/api/sessions/${enc(chatId)}/agents/${enc(agentId)}?limit=400`); } catch (e) { $('#agentBody').innerHTML = `<div class="msg system">${esc(e.message || "Couldn't load this agent.")}</div>`; return; }
-  if (P.agentId !== agentId) return;
+  try {
+    d = await api(`/api/sessions/${enc(chatId)}/agents/${enc(agentId)}?limit=400`);
+  } catch (e) {
+    if (P.agentId === agentId && P.chatId === chatId) agentRows.reset(`<div class="msg system">${esc(e.message || "Couldn't load this agent.")}</div>`);
+    return;
+  }
+  if (P.agentId !== agentId || P.chatId !== chatId) return;
   Object.assign(P, { items: d.items, offset: d.offset || 0, stream: d.stream, agent: d.agent || P.agent, nested: new Map((d.agents || []).map((a) => [a.id, a])) });
   renderAgentPanel(true);
   const es = new EventSource(`/api/events?session=${enc(chatId)}&agent=${enc(agentId)}${TOKEN ? '&token=' + encodeURIComponent(TOKEN) : ''}`);
   P.es = es;
   es.addEventListener('transcript', (e) => {
     const x = JSON.parse(e.data);
-    if (x.id !== P.stream) return;
-    const rel = x.from - P.offset;
-    if (rel >= 0 && rel <= P.items.length) { P.items.splice(rel, Infinity, ...x.items); renderAgentPanel(false); }
+    if (P.es !== es || x.id !== P.stream) return;
+    if (!replaceTranscriptSuffix(P, x, 400)) return openAgent(chatId, agentId);
+    renderAgentPanel(false);
   });
   es.addEventListener('agents', (e) => {
     const x = JSON.parse(e.data);
@@ -1293,26 +1416,15 @@ function renderAgentPanel(scrollBottom) {
   const a = P.agent || {};
   $('#agentTitle').textContent = a.description || 'Agent';
   $('#agentSub').textContent = [{ running: 'Working', done: 'Done', failed: 'Failed', stopped: 'Stopped' }[a.state] || '', agentType(a.type), a.background ? 'Background' : '', agentElapsed(a)].filter(Boolean).join(' · ');
-  const el = $('#agentBody');
-  const near = el.scrollHeight - el.scrollTop - el.clientHeight < 120;
-  const results = toolResultsMap(P.items);
-  let html = P.offset ? '<div class="msg system">Earlier steps aren\'t shown.</div>' : '';
-  let run = [];
-  const flush = () => { if (run.length) html += toolGroupHTML(run, results); run = []; };
-  for (const it of P.items) {
-    if (it.kind === 'tool') { run.push(it); continue; }
-    if (it.kind === 'tool_result') continue;
-    flush();
-    html += it.kind === 'agent' ? agentHTML(it, P.nested) : itemHTML(it, results);
-  }
-  flush();
-  if (a.state === 'running') html += `<div class="typing"><span class="amark spin"></span>${esc(a.last ? activityText(a.last) : 'Working')}…</div>`;
-  if (a.state && a.state !== 'running' && a.report) html += `<div class="agent-report"><div class="label">Report</div><div class="md">${md(a.report)}</div></div>`;
-  if (!html) html = '<div class="msg system">Loading…</div>';
-  const open = new Set([...el.querySelectorAll('details[open]')].map((d) => d.dataset.k));
-  el.innerHTML = html;
-  el.querySelectorAll('details').forEach((d, n) => { d.dataset.k = n; if (open.has(String(n))) d.open = true; });
-  if (scrollBottom || near) el.scrollTop = el.scrollHeight;
+  const el = agentRows.root;
+  const follow = scrollBottom || el.scrollHeight - el.scrollTop - el.clientHeight < 120;
+  const earlier = P.offset ? '<div class="msg system">Earlier steps aren\'t shown.</div>' : '';
+  const rows = transcriptRows(P.items, 0, P.nested, earlier, P.offset);
+  if (a.state === 'running') rows.set('status', `<div class="typing"><span class="amark spin"></span>${esc(a.last ? activityText(a.last) : 'Working')}…</div>`);
+  else if (a.state && a.report) rows.set('report', `<div class="agent-report"><div class="label">Report</div><div class="md">${md(a.report)}</div></div>`);
+  if (!rows.size) rows.set('loading', '<div class="msg system">Loading…</div>');
+  agentRows.update(rows);
+  if (follow) el.scrollTop = el.scrollHeight;
 }
 // "Waiting on 2 agents" lists the agents still working: what each is doing and for how long. Click one to open it.
 function runningAgents() {
@@ -1415,7 +1527,7 @@ function termSize() {
 
 async function showTerminal(id, { push = true } = {}) {
   // Leaves the chat that was open, if any.
-  if (S.current) { S.current = null; S.es?.close(); S.es = null; renderList(); }
+  if (S.current) { S.current = null; S.es?.close(); S.es = null; renderApprovals(); renderList(); }
   $('#emptyChat').classList.add('hidden');
   $('#chat').classList.add('hidden');
   $('#term').classList.remove('hidden');

@@ -97,3 +97,25 @@ test('Serve handlers that forward to the server are found, others ignored', () =
   assert.deepEqual(servedBases({}, 8798), []);
   assert.equal(serveCommand(8798), 'tailscale serve --bg --set-path /clauderemote/apps http://127.0.0.1:8798/apps');
 });
+
+test('the link scan resumes at the correct byte after a split UTF-8 character and a restart', async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'omni-link-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const file = path.join(dir, 'chat.jsonl');
+  const hub = new AppHub({ dataDir: dir });
+  const first = '{"text":"hello"}\n';
+  const second = Buffer.from('{"text":"🗺️ https://mac.example.ts.net/apps/demo"}\n');
+  const split = second.indexOf('🗺') + 2;
+  fs.writeFileSync(file, first);
+  fs.appendFileSync(file, second.subarray(0, split));
+  const found = [];
+  const onLine = entry => found.push(entry.text);
+  await hub.links.readNew(file, onLine);
+  assert.equal(hub.links.files[file], Buffer.byteLength(first));
+  fs.writeFileSync(hub.links.file, JSON.stringify({ files: hub.links.files, hits: {} }));
+  const restarted = new AppHub({ dataDir: dir });
+  fs.appendFileSync(file, second.subarray(split));
+  await restarted.links.readNew(file, onLine);
+  await restarted.links.readNew(file, onLine);
+  assert.deepEqual(found, ['🗺️ https://mac.example.ts.net/apps/demo']);
+});

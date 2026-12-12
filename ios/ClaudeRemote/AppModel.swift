@@ -12,7 +12,8 @@ final class AppModel {
     var api: API?
 
     var sessions: [ChatSummary] = []
-    var approvals: [String: Approval] = [:]
+    private(set) var approvalInbox = ApprovalInbox()
+    var approvals: [String: Approval] { approvalInbox.pending }
     var hostName = "Mac"
     /// False when the Mac runs Omni Connect for someone else's copy: no Claude sign-in or push-key steps on the phone.
     var macOwner = UserDefaults.standard.object(forKey: "macOwner") as? Bool ?? true
@@ -289,8 +290,16 @@ final class AppModel {
         var b = base.trimmingCharacters(in: .whitespacesAndNewlines)
         if !b.hasPrefix("http") { b = "http://" + b }
         while b.hasSuffix("/") { b.removeLast() }
+        let key = token.trimmingCharacters(in: .whitespacesAndNewlines)
+        if b != baseURL || key != self.token {
+            approvalInbox = ApprovalInbox()
+            sessions = []
+            path = []
+            hostName = "Mac"
+            lastError = nil
+        }
         baseURL = b
-        self.token = token.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.token = key
         UserDefaults.standard.set(b, forKey: "baseURL")
         Keychain.set("token", self.token)
         Keychain.set("baseURL", b)
@@ -307,7 +316,7 @@ final class AppModel {
         token = ""
         api = nil
         sessions = []
-        approvals = [:]
+        approvalInbox = ApprovalInbox()
         path = []
     }
 
@@ -342,26 +351,32 @@ final class AppModel {
             while !Task.isCancelled {
                 do {
                     for try await (event, data) in api.events(session: nil) {
-                        guard let self else { return }
+                        guard let self, !Task.isCancelled, self.api === api else { return }
                         if !self.connected {
-                            self.connected = true; delay = 1; await self.refresh(); await self.syncApprovals()
+                            self.connected = true
+                            delay = 1
+                            await self.refresh()
+                            guard !Task.isCancelled, self.api === api else { return }
+                            await self.syncApprovals()
                             // Back after a drop: the Mac's server may have restarted with other apps (say a Claude account turned on).
                             if reconnect { await self.loadProviders() }
                             reconnect = true
                         }
+                        guard !Task.isCancelled, self.api === api else { return }
                         self.handleGlobal(event, data)
                     }
                 } catch {}
+                guard !Task.isCancelled, self?.api === api else { return }
                 self?.connected = false
-                if Task.isCancelled { return }
                 try? await Task.sleep(nanoseconds: delay * 1_000_000_000)
                 delay = min(delay * 2, 15)
             }
         }
         pollTask = Task { [weak self] in
             while !Task.isCancelled {
-                try? await Task.sleep(nanoseconds: 15_000_000_000)
+                do { try await Task.sleep(nanoseconds: 15_000_000_000) } catch { return }
                 await self?.refresh()
+                guard !Task.isCancelled, self?.api === api else { return }
                 await self?.syncApprovals()
             }
         }
@@ -384,29 +399,25 @@ final class AppModel {
         case "approval":
             if let a = try? dec.decode(Approval.self, from: data) { addApproval(a) }
         case "approval_done":
-            if let d = try? dec.decode(ApprovalDone.self, from: data) { approvals[d.id] = nil }
+            if let d = try? dec.decode(ApprovalDone.self, from: data) { approvalInbox.finish(d) }
         default: break
         }
     }
 
-    func addApproval(_ a: Approval) {
-        if approvals[a.id] == nil { UINotificationFeedbackGenerator().notificationOccurred(.warning) }
-        approvals[a.id] = a
+    func addApproval(_ approval: Approval) {
+        if approvalInbox.receive(approval) { UINotificationFeedbackGenerator().notificationOccurred(.warning) }
     }
 
-    /// Drops boxes that were answered somewhere else (the Mac, another phone) while this one wasn't listening.
     func syncApprovals() async {
         guard let api else { return }
-        let before = Set(approvals.keys)
-        guard let r: ApprovalsResponse = try? await api.get("/api/approvals") else { return }   // an older Mac
-        let waiting = Set(r.approvals.map(\.id))
-        for id in before.subtracting(waiting) { approvals[id] = nil }
+        await approvalInbox.sync(using: api)
     }
 
     func refresh() async {
         guard let api else { return }
         do {
             let r: SessionsResponse = try await api.get("/api/sessions?fresh=1")
+            guard !Task.isCancelled, self.api === api else { return }
             let first = sessions.isEmpty
             let wasWaiting = Set(sessions.filter(\.isWaiting).map(\.id))
             let wasWorking = Set(sessions.filter(\.isWorking).map(\.id))
@@ -433,12 +444,13 @@ final class AppModel {
             if first { settleSeen() }
             lastError = nil
             await loadTerminals()
-            if hostName == "Mac", let info: InfoResponse = try? await api.get("/api/info") {
+            if hostName == "Mac", let info: InfoResponse = try? await api.get("/api/info"), self.api === api {
                 hostName = info.host.replacingOccurrences(of: ".local", with: "")
                 macOwner = info.owner ?? true
                 UserDefaults.standard.set(macOwner, forKey: "macOwner")
             }
         } catch {
+            guard !Task.isCancelled, self.api === api else { return }
             lastError = error.localizedDescription
         }
         // Own task: a refresh started by a view can be cancelled when that view changes.
@@ -512,14 +524,8 @@ final class AppModel {
     func answer(_ a: Approval, decision: String, message: String? = nil, answers: [String: String]? = nil,
                 answerLists: [String: [String]]? = nil, content: [String: JSONValue]? = nil) async {
         guard let api else { return }
-        var body: [String: Any] = ["decision": decision]
-        if let message, !message.isEmpty { body["message"] = message }
-        if let answers { body["answers"] = answers }
-        if let answerLists { body["answerLists"] = answerLists }
-        if let content, let d = try? JSONEncoder().encode(content), let o = try? JSONSerialization.jsonObject(with: d) { body["content"] = o }
-        approvals[a.id] = nil
-        do { let _: OKResponse = try await api.post("/api/approvals/\(a.id)", body) }
-        catch { lastError = error.localizedDescription }
+        await approvalInbox.submit(a, decision: decision, message: message, answers: answers,
+                                   answerLists: answerLists, content: content, using: api)
     }
 
     func session(_ id: String) -> ChatSummary? { sessions.first { $0.id == id } }

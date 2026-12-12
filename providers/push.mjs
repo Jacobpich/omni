@@ -133,7 +133,7 @@ export class Push {
     if (!this.ready || !this.state.devices.length) return;
     const payload = {
       aps: { alert: { title, subtitle, body }, sound: 'default', 'thread-id': chatId, 'interruption-level': kind === 'needs' ? 'time-sensitive' : 'active',
-        ...(approval?.buttons ? { category: 'OMNI_APPROVAL' } : {}) },
+        ...(approval?.buttons ? { category: approval.auto ? 'OMNI_APPROVAL' : 'OMNI_PERMISSION' } : {}) },
       chatId, kind, ...(approval ? { approvalId: approval.id } : {}),
     };
     for (const d of [...this.state.devices]) {

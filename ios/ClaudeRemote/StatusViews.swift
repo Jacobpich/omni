@@ -210,40 +210,6 @@ func activityText(_ name: String?) -> String {
     return "Working"
 }
 
-/// "Ran 3 commands, read 2 files": a short summary of a run of tool steps, as Claude shows it.
-func toolGroupLabel(_ names: [String?]) -> String {
-    var counts: [(String, String, Int)] = []   // (key, noun, count) in first-seen order
-    func add(_ key: String, _ noun: String) {
-        if let i = counts.firstIndex(where: { $0.0 == key }) { counts[i].2 += 1 } else { counts.append((key, noun, 1)) }
-    }
-    for raw in names {
-        let n = (raw ?? "").lowercased()
-        func has(_ w: String...) -> Bool { w.contains { n.contains($0) } }
-        if has("bash", "shell", "exec", "command", "terminal") { add("ran", "command") }
-        else if has("edit", "write", "patch", "notebook") { add("edited", "file") }
-        else if has("read", "view", "cat") { add("read", "file") }
-        else if has("grep", "glob", "search", "find", "list", "ls") && !has("web") { add("searched", "search") }
-        else if has("web", "fetch", "browser", "navigate") { add("web", "page") }
-        else if has("agent", "task") { add("agent", "helper") }
-        else { add("used", "tool") }
-    }
-    func phrase(_ c: (String, String, Int)) -> String {
-        let plural = c.2 == 1 ? c.1 : c.1 + "s"
-        switch c.0 {
-        case "ran": return "ran \(c.2) \(plural)"
-        case "edited": return "edited \(c.2) \(plural)"
-        case "read": return "read \(c.2) \(plural)"
-        case "searched": return c.2 == 1 ? "searched" : "searched \(c.2) times"
-        case "web": return "looked at \(c.2) web \(plural)"
-        case "agent": return "used \(c.2) \(plural)"
-        default: return "used \(c.2) \(plural)"
-        }
-    }
-    let text = counts.prefix(3).map(phrase).joined(separator: ", ")
-    return text.prefix(1).uppercased() + text.dropFirst()
-}
-
-
 /// How a permission mode looks under the message box: a shield whose color says how freely the chat acts, as in
 /// the Codex app. Orange asks first, red asks nothing. Codex and Forge use other ids ("auto" there asks first).
 func modeLook(_ id: String, app: String) -> (icon: String, color: Color) {
