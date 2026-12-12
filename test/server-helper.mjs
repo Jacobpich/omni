@@ -18,12 +18,12 @@ function freePort() {
   });
 }
 
-/** The environment a test server runs with: this one, minus anything that points at a Claude Code session or folder. */
+/** The environment a test server runs with: keep the test's Claude, Codex and Forge homes isolated. */
 function cleanEnv(extra) {
   const env = {};
   for (const [k, v] of Object.entries(process.env)) {
     if (k === 'CLAUDECODE' || k === 'CLAUDE_CONFIG_DIR' || k.startsWith('CLAUDE_CODE_') || k.startsWith('CLAUDE_AGENT_SDK') || k === 'CLAUDE_PID') continue;
-    if (k.startsWith('FORGE_') || k.startsWith('OMNI_') || k.startsWith('CR_')) continue;
+    if (k.startsWith('CODEX_') || k.startsWith('FORGE_') || k.startsWith('OMNI_') || k.startsWith('CR_')) continue;
     env[k] = v;
   }
   return { ...env, ...extra };
