@@ -209,26 +209,8 @@ private struct ChatContent: View {
                     Button { calling = true } label: { Image(systemName: "phone") }
                         .accessibilityLabel("Call Aster")
                 }
+                // The model and the permission shield are on the message box, not in here.
                 Menu {
-                    let modes = app.provider(chat.appId)?.modes ?? []
-                    if !modes.isEmpty {
-                        Picker("Permissions", selection: Binding(
-                            get: { chat.permissionMode ?? chat.summary?.permissionMode ?? app.provider(chat.appId)?.defaultMode ?? "default" },
-                            set: { m in Task { await chat.setMode(m) } })) {
-                            ForEach(modes) { Text($0.label).tag($0.id) }
-                        }
-                        .pickerStyle(.menu)
-                    }
-                    // Which model answers in this chat; applies from the next message.
-                    let models = switchableModels(app.provider(chat.appId))
-                    if !models.isEmpty {
-                        Picker("Model", systemImage: "cpu", selection: Binding(
-                            get: { chat.currentModel.flatMap { modelChoice($0, in: models)?.id } ?? chat.currentModel ?? "" },
-                            set: { chat.chooseModel($0) })) {
-                            ForEach(models) { Text($0.label).tag($0.id) }
-                        }
-                        .pickerStyle(.menu)
-                    }
                     Button("Rename", systemImage: "pencil") { newTitle = title; renaming = true }
                     Button("Copy chat ID", systemImage: "doc.on.doc") {
                         UIPasteboard.general.string = chat.id.replacingOccurrences(of: #"^(codex|forge|claude-[\w-]+):"#, with: "", options: .regularExpression)
