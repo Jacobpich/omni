@@ -8,7 +8,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import readline from 'node:readline';
 import { spawn, execFile } from 'node:child_process';
-import { Feed, oneLine, saveUpload, HttpError, HOME, sleep, isScratchFolder, readHead } from './common.mjs';
+import { Feed, transcriptPage, oneLine, saveUpload, HttpError, HOME, sleep, isScratchFolder, readHead } from './common.mjs';
 import { codexRequest } from './decisions.mjs';
 import { ProjectIndex, projectFields } from './codex-projects.mjs';
 import { CodexHistory } from './codex-history.mjs';
@@ -490,17 +490,15 @@ export class CodexProvider {
     return out;
   }
 
-  async read(tid, limit) {
+  async read(tid, limit, before) {
     const t = await this.thread(tid);
     if (!t) throw new HttpError(404, { error: 'Unknown chat' });
     const c = await this.load(tid);
     if (!this.feeds.has(tid) && this.stamp(t) !== c.stamp) await this.refreshRecent(tid).catch(() => {});
     const [locks, projects] = await Promise.all([this.lockMap(), codexProjects(this.home)]);
-    const all = c.items;
-    const offset = limit && all.length > limit ? all.length - limit : 0;
     const r = this.runners.get(tid);
     return {
-      session: this.summary(t, locks, projects), items: offset ? all.slice(offset) : all, total: all.length, offset,
+      session: this.summary(t, locks, projects), ...transcriptPage(c.items, limit, before),
       runner: r && !r.closed ? { state: r.pending.size ? 'needs_you' : r.state, model: r.model, effort: r.effort || undefined, permissionMode: r.mode, partial: r.partial, ...(r.compacting ? { compacting: true } : {}) } : null,
       agents: c.agents || [], activity: null,
     };

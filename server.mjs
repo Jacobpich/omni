@@ -17,7 +17,7 @@ import { query, listSessions } from '@anthropic-ai/claude-agent-sdk';
 import QRCode from 'qrcode';
 import { CLAUDE_EFFORTS, ClaudeDefaults, cleanEffort } from './providers/effort.mjs';
 import { CodexProvider, FLAVORS } from './providers/codex.mjs';
-import { HttpError, clip, withTimeout, pruneUploads, UPLOAD_DIR, projectOf, nameProjects, readHead } from './providers/common.mjs';
+import { HttpError, transcriptPage, clip, withTimeout, pruneUploads, UPLOAD_DIR, projectOf, nameProjects, readHead } from './providers/common.mjs';
 import { Assistants } from './providers/assistants.mjs';
 import { AppHub } from './providers/apps.mjs';
 import { Push, ChatWatcher } from './providers/push.mjs';
@@ -1482,7 +1482,7 @@ function authed(req, url) {
   return t ? tokenOk(t) : tokenOk(cookieToken(req));
 }
 const AUTH_COOKIE = () => `cr_token=${config.token}; Path=/; Max-Age=31536000; HttpOnly; SameSite=Lax`;
-const STATIC = { '/': 'index.html', '/index.html': 'index.html', '/app.js': 'app.js', '/style.css': 'style.css', '/manifest.json': 'manifest.json', '/icon.svg': 'icon.svg', '/icon-192.png': 'icon-192.png', '/icon-512.png': 'icon-512.png', '/sw.js': 'sw.js',
+const STATIC = { '/': 'index.html', '/index.html': 'index.html', '/app.js': 'app.js', '/chat-rows.js': 'chat-rows.js', '/style.css': 'style.css', '/manifest.json': 'manifest.json', '/icon.svg': 'icon.svg', '/icon-192.png': 'icon-192.png', '/icon-512.png': 'icon-512.png', '/sw.js': 'sw.js',
   // xterm.js for the page's terminal (MIT, see public/vendor/xterm/LICENSE), loaded only when a terminal opens.
   '/vendor/xterm/xterm.mjs': 'vendor/xterm/xterm.mjs', '/vendor/xterm/addon-fit.mjs': 'vendor/xterm/addon-fit.mjs', '/vendor/xterm/xterm.css': 'vendor/xterm/xterm.css' };
 const TYPES = { html: 'text/html; charset=utf-8', js: 'text/javascript', mjs: 'text/javascript', css: 'text/css', json: 'application/json', svg: 'image/svg+xml', png: 'image/png' };
@@ -1913,8 +1913,7 @@ code{word-break:break-all;font-size:12px;color:#a29f94;display:block;max-width:3
     readChat(id);
     const c = readAgent(id, agentId);
     if (!c) return send(res, 404, { error: 'No such agent' });
-    const offset = limit && c.items.length > limit ? c.items.length - limit : 0;
-    return send(res, 200, { agent: agentInfo(id, agentId, c.file), items: c.items.slice(offset), total: c.items.length, offset,
+    return send(res, 200, { agent: agentInfo(id, agentId, c.file), ...transcriptPage(c.items, limit),
       stream: `${id}/agents/${agentId}`, agents: c.agents.list(chatProc(id)) });
   }
 
@@ -1926,7 +1925,7 @@ code{word-break:break-all;font-size:12px;color:#a29f94;display:block;max-width:3
     if (!rt) return send(res, 404, { error: 'That app isn\'t connected' });
     const { p: pv, raw } = rt;
     if (!action && req.method === 'GET') {
-      const out = await pv.read(raw, Number(url.searchParams.get('limit')) || 0);
+      const out = await pv.read(raw, Number(url.searchParams.get('limit')), url.searchParams.get('before'));
       return send(res, 200, { ...out, session: out.session && { ...out.session, ...picks(id) } });
     }
     if (action === 'send' && req.method === 'POST') {
@@ -1981,11 +1980,9 @@ code{word-break:break-all;font-size:12px;color:#a29f94;display:block;max-width:3
     const s = list.find(x => x.id === id);
     if (!action && req.method === 'GET') {
       const all = readChat(id)?.items ?? [];
-      const limit = Number(url.searchParams.get('limit')) || 0;
-      const offset = limit && all.length > limit ? all.length - limit : 0;
-      const items = offset ? all.slice(offset) : all;
+      const page = transcriptPage(all, Number(url.searchParams.get('limit')), url.searchParams.get('before'));
       const r = runners.get(id);
-      return send(res, 200, { session: { ...(s || { id }), ...picks(id) }, items, total: all.length, offset, runner: r ? { state: r.state, permissionMode: r.permissionMode, model: r.model, effort: r.effort || undefined, partial: r.partial, ...r.bgInfo() } : null, waiting: waitingList(id), ...chatAgents(id) });
+      return send(res, 200, { session: { ...(s || { id }), ...picks(id) }, ...page, runner: r ? { state: r.state, permissionMode: r.permissionMode, model: r.model, effort: r.effort || undefined, partial: r.partial, ...r.bgInfo() } : null, waiting: waitingList(id), ...chatAgents(id) });
     }
     if (action === 'waiting' && req.method === 'POST') {
       // { qid, do: 'cancel' } (or 'dismiss') drops a waiting or failed message. { do: 'now' } stops the Mac's

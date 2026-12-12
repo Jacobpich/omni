@@ -40,6 +40,9 @@ test('refresh after a long disconnect fills every missing turn, then handles a r
   const page = await provider.read('chat', 3);
   assert.equal(page.offset, 46);
   assert.deepEqual(page.items.map(i => i.text), ['new44', 'new45', 'new46']);
+  const older = await provider.read('chat', 3, page.offset);
+  assert.deepEqual([older.offset, older.total], [43, 49]);
+  assert.deepEqual(older.items.map(i => i.text), ['new41', 'new42', 'new43']);
   source.turns.length = 1;
   assert.deepEqual((await provider.refreshRecent('chat')).map(i => i.text), ['start']);
 });

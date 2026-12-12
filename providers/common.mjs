@@ -42,6 +42,15 @@ export function genericToolSummary(name, input) {
   return s === '{}' ? '' : s;
 }
 
+// API pages and live events use the same absolute item offsets. "before" is
+// exclusive so appending a reply never shifts the previous page.
+export function transcriptPage(items, limit, before) {
+  const total = items.length;
+  const end = before != null && Number.isSafeInteger(+before) && +before >= 0 ? Math.min(+before, total) : total;
+  const offset = Number.isSafeInteger(limit) && limit > 0 ? Math.max(0, end - limit) : 0;
+  return { items: offset || end !== total ? items.slice(offset, end) : items, total, offset };
+}
+
 /**
  * Keeps what each open chat last sent to the phones and emits only the change:
  * `from` is the first item that differs, `items` everything after it. Clients replace

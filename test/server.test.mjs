@@ -374,3 +374,21 @@ echo '{"loggedIn":true,"authMethod":"test","loginExpiresAt":123}'
   assert.equal(body.loggedIn, false);
   assert.equal(body.method, 'none');
 });
+
+test('paging back uses an exclusive item offset even while a live transcript grows or shrinks', async t => {
+  const { srv, url, file } = await transcriptFixture(t);
+  const message = n => jsonLine({ type: 'user', uuid: String(n), message: { content: 'Message ' + n } });
+  fs.writeFileSync(file, [0, 1, 2, 3, 4].map(message).join(''));
+  const page = async query => (await srv.get(url + '?limit=2' + query)).body;
+  const recent = await page('');
+  assert.deepEqual(recent.items.map(i => i.uuid), ['3', '4']);
+  fs.appendFileSync(file, message(5));
+  const earlier = await page('&before=' + recent.offset);
+  assert.deepEqual([earlier.offset, earlier.total], [1, 6]);
+  assert.deepEqual(earlier.items.map(i => i.uuid), ['1', '2']);
+  assert.deepEqual((await page('&before=1')).items.map(i => i.uuid), ['0']);
+  assert.deepEqual((await page('&before=0')).items, []);
+  fs.writeFileSync(file, message(6));
+  const replaced = await page('&before=3');
+  assert.deepEqual([replaced.offset, replaced.total, replaced.items[0].uuid], [0, 1, '6']);
+});
