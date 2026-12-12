@@ -9,7 +9,11 @@ export const UPLOAD_DIR = path.join(HOME, '.claude-remote', 'uploads');
 
 export function clip(s, n) {
   s = String(s ?? '');
-  return s.length > n ? s.slice(0, n) + `\n… (${s.length - n} more chars)` : s;
+  if (s.length <= n) return s;
+  // V8 slices can pin a whole tool log for the lifetime of its cached preview.
+  // Copy the prefix as UTF-16 to preserve the exact code units, even at a split surrogate.
+  const prefix = Buffer.from(s.slice(0, n), 'utf16le').toString('utf16le');
+  return prefix + `\n… (${s.length - n} more chars)`;
 }
 
 export function oneLine(s, n = 140) {

@@ -196,3 +196,81 @@ test('two projects with the same name get their parent folder in repo, and proje
   nameProjects(list);
   assert.deepEqual(list.map((s) => [s.project, s.repo]), [['app', 'app (x)'], ['src', 'app (y)'], ['web', 'Website'], ['web', 'Website']]);
 });
+
+// ---------- Claude transcripts ----------
+
+async function transcriptFixture(t) {
+  const id = crypto.randomUUID(), cwd = '/Users/test/chat';
+  const srv = await startServer({ sessions: { [id]: { title: 'Chat', cwd, createdAt: Date.now() } } });
+  t.after(() => srv.stop());
+  const dir = path.join(srv.home, '.claude', 'projects', '-Users-test-chat');
+  fs.mkdirSync(dir, { recursive: true });
+  return { srv, id, url: '/api/sessions/' + id, file: path.join(dir, id + '.jsonl') };
+}
+
+const jsonLine = (entry) => JSON.stringify(entry) + '\n';
+
+test('partial UTF-8 and large image lines survive repeated reads, pagination and image lookup', async (t) => {
+  const { srv, url, file } = await transcriptFixture(t);
+  const prompt = Buffer.from(jsonLine({ type: 'user', uuid: 'q', message: { content: 'check 🖼️' } }));
+  const split = prompt.indexOf('🖼') + 1;
+  fs.writeFileSync(file, prompt.subarray(0, split));
+  assert.equal((await srv.get(url)).body.total, 0);
+  fs.appendFileSync(file, prompt.subarray(split));
+  fs.appendFileSync(file, '{"type":"user",broken}\n\n');
+  const data = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAAB' + 'A'.repeat(2 ** 21);
+  const picture = jsonLine({ type: 'attachment', uuid: 'pic', attachment: {
+    type: 'queued_command', commandMode: 'prompt',
+    prompt: [{ type: 'image', source: { type: 'base64', media_type: 'image/png', data } }],
+  } });
+  fs.appendFileSync(file, picture.slice(0, -1));
+  assert.deepEqual((await srv.get(url)).body.items.map(i => i.text), ['check 🖼️']);
+  fs.appendFileSync(file, '\n');
+  const { items, total, offset } = (await srv.get(url + '?limit=1')).body;
+  assert.deepEqual([items.length, total, offset], [1, 2, 1]);
+  const [ref] = items[0].imageRefs;
+  assert.equal(ref.url, url + '/image/pic/0');
+  const image = await fetch(srv.base + ref.url, { headers: { 'x-token': srv.token } });
+  assert.equal(image.status, 200);
+  assert.deepEqual(Buffer.from(await image.arrayBuffer()), Buffer.from(data, 'base64'));
+});
+
+test('replacing a transcript with one of equal size updates the open chat even if GET reads it first', async (t) => {
+  const { srv, url, file, id } = await transcriptFixture(t);
+  const line = (content) => jsonLine({ type: 'user', uuid: 'q', message: { content } });
+  fs.writeFileSync(file, line('first'));
+  const stream = await srv.listen(id);
+  t.after(() => stream.close());
+  assert.equal((await srv.get(url)).body.items[0].text, 'first');
+  fs.writeFileSync(file + '.new', line('other'));
+  fs.renameSync(file + '.new', file);
+  assert.equal((await srv.get(url)).body.items[0].text, 'other');
+  const change = await until(() => stream.events.find(e => e.event === 'transcript' && e.data.items.length), 3000);
+  assert.equal(change.data.from, 0);
+  assert.deepEqual(change.data.items.map(i => i.text), ['other']);
+});
+
+test('a running sub-agent starts its progress and history over after truncation', async (t) => {
+  const { srv, url, file, id } = await transcriptFixture(t);
+  srv.macChat(id, process.pid, 'busy');
+  fs.writeFileSync(file, jsonLine({ type: 'assistant', uuid: 'a', message: { content: [
+    { type: 'tool_use', id: 'call', name: 'Agent', input: { run_in_background: true } },
+  ] } }) + jsonLine({ type: 'user', uuid: 'b', toolUseResult: { agentId: 'agent1', isAsync: true },
+    message: { content: [{ type: 'tool_result', tool_use_id: 'call', content: 'Async agent launched' }] } }));
+  const dir = path.join(file.slice(0, -6), 'subagents');
+  fs.mkdirSync(dir, { recursive: true });
+  const agentFile = path.join(dir, 'agent-agent1.jsonl');
+  const tool = (name) => jsonLine({ type: 'assistant', uuid: name, isSidechain: true,
+    message: { content: [{ type: 'tool_use', name, id: name, input: {} }] } });
+  fs.writeFileSync(agentFile, tool('Read') + tool('Edit'));
+  const progress = async () => {
+    const [agent] = (await srv.get(url)).body.agents;
+    return [agent.toolUses, agent.last];
+  };
+  const tools = async () => (await srv.get(url + '/agents/agent1')).body.items.map(i => i.name);
+  assert.deepEqual(await progress(), [2, 'Edit']);
+  assert.deepEqual(await tools(), ['Read', 'Edit']);
+  fs.writeFileSync(agentFile, tool('Glob'));
+  assert.deepEqual(await progress(), [1, 'Glob']);
+  assert.deepEqual(await tools(), ['Glob']);
+});

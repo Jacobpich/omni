@@ -16,7 +16,7 @@ import { query, listSessions } from '@anthropic-ai/claude-agent-sdk';
 import QRCode from 'qrcode';
 import { CLAUDE_EFFORTS, ClaudeDefaults, cleanEffort } from './providers/effort.mjs';
 import { CodexProvider, FLAVORS } from './providers/codex.mjs';
-import { HttpError, withTimeout, pruneUploads, UPLOAD_DIR, projectOf, nameProjects, readHead } from './providers/common.mjs';
+import { HttpError, clip, withTimeout, pruneUploads, UPLOAD_DIR, projectOf, nameProjects, readHead } from './providers/common.mjs';
 import { Assistants } from './providers/assistants.mjs';
 import { AppHub } from './providers/apps.mjs';
 import { Push, ChatWatcher } from './providers/push.mjs';
@@ -28,9 +28,10 @@ import { findClaudeFolders } from './providers/claude-folders.mjs';
 import { Suggestions, textKey } from './providers/suggest.mjs';
 import { kindOf, claudeDecision, claudeForm, formResult, macPromptGate, MAC_AWAY_AFTER } from './providers/decisions.mjs';
 import { ForgeVoice, ForgeVoiceLine, refuseUpgrade } from './providers/voice.mjs';
-import { claudeImages, imageRefs, readImage } from './providers/images.mjs';
-import { AgentTracker, AGENT_TOOLS, honestStatus } from './providers/subagents.mjs';
-import { sdkCompacting, compactInfo, cleanSummary, CompactTrail } from './providers/compact.mjs';
+import { readImage } from './providers/images.mjs';
+import { AgentTracker, honestStatus } from './providers/subagents.mjs';
+import { ClaudeTranscript, toolSummary, AgentProgress } from './providers/claude-transcript.mjs';
+import { sdkCompacting, CompactTrail } from './providers/compact.mjs';
 import { Terminals } from './providers/terminal.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
@@ -482,34 +483,6 @@ function launchedBy(id, cwd) {
   return parent;
 }
 
-// ---------- transcript normalization ----------
-const REMINDER_RE = /<system-reminder>[\s\S]*?<\/system-reminder>/g;
-function cleanUserText(t) {
-  return String(t)
-    .replace(REMINDER_RE, '')
-    .replace(/<task-notification>[\s\S]*?<\/task-notification>/g, '')
-    .replace(/<(ide_selection|ide_opened_file|user-prompt-submit-hook)>[\s\S]*?<\/\1>/g, '')
-    .replace(/<command-(name|message|args)>[\s\S]*?<\/command-\1>/g, (m) => m.replace(/<\/?command-\w+>/g, ''))
-    .replace(/<local-command-stdout>[\s\S]*?<\/local-command-stdout>/g, '')
-    .trim();
-}
-function clip(s, n) { s = String(s ?? ''); return s.length > n ? s.slice(0, n) + `\n… (${s.length - n} more chars)` : s; }
-function toolSummary(name, input = {}) {
-  const i = input || {};
-  switch (name) {
-    case 'Bash': return i.description ? `${i.description}\n$ ${i.command}` : `$ ${i.command}`;
-    case 'Read': case 'Write': case 'Edit': case 'NotebookEdit': return i.file_path || i.notebook_path || '';
-    case 'Glob': case 'Grep': return `${i.pattern || ''}${i.path ? '  in ' + i.path : ''}`;
-    case 'WebFetch': return i.url || '';
-    case 'WebSearch': return i.query || '';
-    case 'Agent': case 'Task': return i.description || i.prompt?.slice(0, 200) || '';
-    case 'TodoWrite': return (i.todos || []).map(t => `${t.status === 'completed' ? '✓' : t.status === 'in_progress' ? '▸' : '○'} ${t.content}`).join('\n');
-    default: {
-      const s = JSON.stringify(i);
-      return s.length > 300 ? s.slice(0, 300) + '…' : s;
-    }
-  }
-}
 // Approval cards show what will actually change, not just the file name.
 function approvalSummary(name, i = {}) {
   if (name === 'Write') return `${i.file_path}\n\n${i.content ?? ''}`;
@@ -517,165 +490,59 @@ function approvalSummary(name, i = {}) {
   if (name === 'MultiEdit') return `${i.file_path}\n\n` + (i.edits || []).map(e => `- ${e.old_string}\n+ ${e.new_string}`).join('\n\n');
   return toolSummary(name, i);
 }
-function resultText(content) {
-  if (typeof content === 'string') return content;
-  if (Array.isArray(content)) return content.map(c => c.type === 'text' ? c.text : c.type === 'image' ? '[image]' : '').join('\n');
-  return '';
-}
-/// Transcript messages as chat items. Pictures become references (providers/images.mjs): a tool's result
-/// carries `imageRefs` for the images it returned, and your message for the ones you attached.
-function normalize(messages, chatId) {
-  const items = [];
-  for (const m of messages) {
-    const msg = m.message || {};
-    if (m.type === 'system') {
-      const t = msg.content || msg.subtype || '';
-      // A compaction stays a "system" note for apps that don't know `compact`; newer ones draw it as a divider.
-      if (m.compact) items.push({ kind: 'system', uuid: m.uuid, text: 'Conversation compacted', compact: m.compact });
-      else if (typeof t === 'string' && t && !/^\s*$/.test(t)) items.push({ kind: 'system', uuid: m.uuid, text: clip(cleanUserText(t), 600) });
-      continue;
-    }
-    if (m.parent_tool_use_id) continue; // subagent internals
-    const content = typeof msg.content === 'string' ? [{ type: 'text', text: msg.content }] : (msg.content || []);
-    if (m.type === 'user') {
-      const texts = [];
-      let images = 0;
-      const pics = chatId && m.uuid ? claudeImages(m) : [];
-      const refs = (owner) => (pics.length ? imageRefs(pics, chatId, m.uuid, (p) => p.owner === owner) : []);
-      for (const c of content) {
-        if (c.type === 'text') { const t = cleanUserText(c.text); if (t) texts.push(t); }
-        else if (c.type === 'image') images++;
-        else if (c.type === 'tool_result') {
-          const r = refs(c.tool_use_id);
-          items.push({ kind: 'tool_result', uuid: m.uuid, toolUseId: c.tool_use_id, isError: !!c.is_error, text: clip(resultText(c.content), 3000), ...(r.length ? { imageRefs: r } : {}) });
-        }
-      }
-      const mine = images ? refs('user') : [];
-      if (texts.length || images) items.push({ kind: 'user', uuid: m.uuid, text: texts.join('\n\n'), images, ...(mine.length ? { imageRefs: mine } : {}) });
-    } else if (m.type === 'assistant') {
-      for (const c of content) {
-        if (c.type === 'text' && c.text?.trim()) items.push({ kind: 'assistant', uuid: m.uuid, text: c.text });
-        else if (c.type === 'tool_use') items.push({ kind: AGENT_TOOLS.has(c.name) ? 'agent' : 'tool', uuid: m.uuid, id: c.id, name: c.name, summary: clip(toolSummary(c.name, c.input), 1500) });
-      }
-    }
+
+// ---------- Claude transcripts ----------
+// Main chats and sub-agents have separate cache budgets. A missing file may appear on the next poll.
+const transcripts = new Map();
+const agentTranscripts = new Map();
+
+function readChat(id) {
+  let chat = transcripts.get(id);
+  if (!chat) {
+    const file = transcriptFile(id);
+    if (!file) return null;
+    chat = new ClaudeTranscript(file, { chatId: id });
+    transcripts.set(id, chat);
+    if (transcripts.size > 40) transcripts.delete(transcripts.keys().next().value);
   }
-  return items;
+  chat.refresh();
+  return chat;
 }
 
-// Incremental JSONL reader: only new bytes are parsed after the first read. Lines are picked out of the raw
-// bytes, so lines no chat item comes from are never decoded; lines holding pictures are remembered by where they
-// sit in the file, so a picture is read back from there instead of being kept in memory.
-const tcache = new Map(); // id -> { file, offset, rest: Buffer, items, pictures: Map(message uuid -> [position, length]), agents: AgentTracker }
-const LINE_KEYS = ['"type":"user"', '"type":"assistant"', 'compact_boundary', '"queued_command"'].map((k) => Buffer.from(k));
-const IMAGE_KEY = Buffer.from('"type":"image"');
-const QUEUE_KEY = Buffer.from('{"type":"queue-operation"');   // notifications and hand-backs, for the sub-agent rows
-function entryToMessage(d, sidechain = false) {
-  if (!d || (d.isSidechain && !sidechain) || d.isMeta || d.isCompactSummary) return null;
-  // Slash commands run on the chat (e.g. a model switch from the phone) show as a small note, not as your message.
-  if (d.type === 'user' && typeof d.message?.content === 'string') {
-    const c = d.message.content.trim();
-    if (c.startsWith('<command-name>') || c.startsWith('<local-command-caveat>')) return null;
-    // A command's output, or its error (a /compact that failed says why), is a note too.
-    const m = c.match(/^<local-command-(?:stdout|stderr)>([\s\S]*)<\/local-command-(?:stdout|stderr)>$/);
-    if (m) return m[1].trim() ? { type: 'system', uuid: d.uuid, message: { content: m[1].replace(/`/g, '').trim() }, parent_tool_use_id: null } : null;
+function readAgent(id, agentId) {
+  const key = `${id}/agents/${agentId}`;
+  let agent = agentTranscripts.get(key);
+  if (!agent) {
+    const main = transcripts.get(id)?.file || transcriptFile(id);
+    const file = main && subagentFile(main, agentId);
+    if (!file || !fs.existsSync(file)) return null;
+    agent = new ClaudeTranscript(file, { sidechain: true });
+    agentTranscripts.set(key, agent);
+    if (agentTranscripts.size > 20) agentTranscripts.delete(agentTranscripts.keys().next().value);
   }
-  if (d.type === 'user' || d.type === 'assistant') return { type: d.type, uuid: d.uuid, message: d.message, parent_tool_use_id: null };
-  // A message you sent while Claude was working, taken in mid-turn: Claude Code keeps it as a queued command,
-  // not as a user message, so without this it vanished from the chat once you left and came back.
-  if (d.type === 'attachment' && d.attachment?.type === 'queued_command' && d.attachment.commandMode === 'prompt') {
-    const p = d.attachment.prompt;
-    if (typeof p !== 'string' && !Array.isArray(p)) return null;
-    if (!sidechain && typeof p === 'string' && p.trimStart().startsWith('<agent-message')) return null;   // a sub-agent's report, shown on its row
-    return { type: 'user', uuid: d.uuid, message: { role: 'user', content: p }, parent_tool_use_id: null };
-  }
-  if (d.type === 'system' && d.subtype === 'compact_boundary') return { type: 'system', uuid: d.uuid, message: { content: 'Conversation compacted' }, compact: compactInfo(d), parent_tool_use_id: null };
-  return null;
+  agent.refresh();
+  return agent;
 }
-/**
- * A transcript line as a chat message, minding compaction (providers/compact.mjs): the summary after a
- * boundary goes on its divider, and what compaction leaves behind ("No response requested.", /compact's own
- * "Compacted" note) is left out. `c` is the transcript's cache entry (its trail and items); `msgs` this read's.
- */
-function transcriptMessage(c, d, msgs, sidechain = false) {
-  const role = c.trail.add(d);
-  if (role === 'filler' || role === 'leftover') return null;
-  if (role === 'summary') { attachSummary(c, msgs, cleanSummary(d.message?.content)); return null; }
-  return entryToMessage(d, sidechain);
-}
-function attachSummary(c, msgs, summary) {
-  if (!summary) return;
-  for (let i = msgs.length - 1; i >= Math.max(0, msgs.length - 30); i--) {
-    if (msgs[i].compact) { msgs[i].compact.summary ||= summary; return; }
-  }
-  // The boundary came in an earlier read: change its divider and have the watcher send it again.
-  for (let i = c.items.length - 1; i >= Math.max(0, c.items.length - 30); i--) {
-    const it = c.items[i];
-    if (!it.compact) continue;
-    if (!it.compact.summary) { c.items[i] = { ...it, compact: { ...it.compact, summary } }; c.changedFrom = Math.min(c.changedFrom ?? i, i); }
+
+// A GET may refresh the cache before the next poll. Consume edits only when the stream sees them.
+function emitTranscript(id, watcher, chat) {
+  const total = chat.items.length;
+  const previous = watcher.len;
+  const changed = chat.changedFrom;
+  watcher.len = total;
+  chat.changedFrom = null;
+  if (previous === -1) {
+    // Only the main chat sends an initial count. The client loads its history over HTTP.
+    if (!chat.sidechain) emit('transcript', { id, from: total, items: [], total }, id);
     return;
   }
+  if (previous === total && changed == null) return;
+  const from = Math.min(previous, total, changed ?? Infinity);
+  emit('transcript', { id, from, items: chat.items.slice(from), total }, id);
 }
-function readTranscriptSync(id) {
-  let c = tcache.get(id);
-  if (!c || !c.file) {
-    const file = transcriptFile(id);
-    if (!file) return [];
-    c = { file, offset: 0, rest: Buffer.alloc(0), items: [], pictures: new Map(), agents: new AgentTracker(), trail: new CompactTrail() };
-    tcache.set(id, c);
-    if (tcache.size > 40) tcache.delete(tcache.keys().next().value);
-  }
-  let st; try { st = fs.statSync(c.file); } catch { return c.items; }
-  if (st.size < c.offset) { c.offset = 0; c.rest = Buffer.alloc(0); c.items = []; c.pictures = new Map(); c.agents = new AgentTracker(); c.trail = new CompactTrail(); c.changedFrom = 0; }
-  if (st.size > c.offset) {
-    const buf = Buffer.alloc(st.size - c.offset);
-    const fd = fs.openSync(c.file, 'r');
-    try { fs.readSync(fd, buf, 0, buf.length, c.offset); } finally { fs.closeSync(fd); }
-    const base = c.offset - c.rest.length;   // where `all` starts in the file
-    c.offset = st.size;
-    const all = c.rest.length ? Buffer.concat([c.rest, buf]) : buf;
-    const lastNL = all.lastIndexOf(10);
-    if (lastNL === -1) { c.rest = all; return c.items; }
-    c.rest = all.subarray(lastNL + 1);
-    const msgs = [];
-    for (let start = 0; start < lastNL;) {
-      let nl = all.indexOf(10, start);
-      if (nl === -1 || nl > lastNL) nl = lastNL;
-      const line = all.subarray(start, nl);
-      const queued = line.subarray(0, QUEUE_KEY.length).equals(QUEUE_KEY);
-      if (line.length && (queued || LINE_KEYS.some((k) => line.includes(k)))) {
-        try {
-          const d = JSON.parse(line.toString('utf8'));
-          c.agents.add(d);
-          const m = queued ? (c.trail.add(d), null) : transcriptMessage(c, d, msgs);
-          if (m) {
-            msgs.push(m);
-            if (m.uuid && line.includes(IMAGE_KEY)) c.pictures.set(m.uuid, [base + start, nl - start]);
-          }
-        } catch {}
-      }
-      start = nl + 1;
-    }
-    if (msgs.length) c.items.push(...normalize(msgs, id));
-  }
-  return c.items;
-}
-/// Picture `n` of a transcript message (its place in claudeImages), read back from the transcript.
-async function claudeImage(id, uuid, n) {
-  readTranscriptSync(id);
-  const c = tcache.get(id);
-  const at = c?.pictures?.get(uuid);
-  if (!at) return null;
-  const buf = Buffer.alloc(at[1]);
-  const fh = await fsp.open(c.file, 'r');
-  try { await fh.read(buf, 0, at[1], at[0]); } finally { await fh.close(); }
-  let m = null;
-  try { m = entryToMessage(JSON.parse(buf.toString('utf8'))); } catch { return null; }
-  return m?.uuid === uuid ? claudeImages(m)[n] || null : null;
-}
-async function readTranscript(id) { return readTranscriptSync(id); }
 
 // Watch a session's JSONL for changes while someone is viewing it.
-const watchers = new Map(); // id -> {count, timer, mtime, len}
+const watchers = new Map();
 function transcriptFile(id) {
   const acct = accountOf(id);
   if (!acct) return null;
@@ -691,28 +558,17 @@ function transcriptFile(id) {
 function watchSession(id) {
   let w = watchers.get(id);
   if (w) { w.count++; return; }
-  w = { count: 1, size: -1, len: -1 };
+  w = { count: 1, len: -1 };
   watchers.set(id, w);
   const tick = () => {
-    const c = tcache.get(id);
-    const file = c?.file || transcriptFile(id);
-    if (!file) return;
-    let st; try { st = fs.statSync(file); } catch { return; }
-    if (st.size === w.size) return;
-    w.size = st.size;
-    const items = readTranscriptSync(id);
-    const c2 = tcache.get(id);
-    // A /compact started or finished in the Claude app: the chat's row says so.
-    if (c2 && c2.trail.compacting !== !!w.compacting) { w.compacting = c2.trail.compacting; indexCache.at = 0; scheduleSessionsEvent(); }
-    if (w.len === -1) { w.len = items.length; if (c2) c2.changedFrom = null; emit('transcript', { id, from: items.length, items: [], total: items.length }, id); return; }
-    // An earlier item changed (a divider got its summary): send from there.
-    const changed = c2?.changedFrom ?? null;
-    if (c2) c2.changedFrom = null;
-    if (items.length !== w.len || changed != null) {
-      const from = Math.min(w.len, items.length, changed ?? Infinity);
-      emit('transcript', { id, from, items: items.slice(from), total: items.length }, id);
-      w.len = items.length;
+    const chat = readChat(id);
+    if (!chat) return;
+    if (chat.trail.compacting !== !!w.compacting) {
+      w.compacting = chat.trail.compacting;
+      indexCache.at = 0;
+      scheduleSessionsEvent();
     }
+    emitTranscript(id, w, chat);
   };
   w.timer = setInterval(tick, 400);
   w.agentTimer = setInterval(() => pulseAgents(id, w), 1000);
@@ -753,42 +609,20 @@ function chatProc(id) {
 
 const subagentFile = (mainFile, agentId) => path.join(mainFile.replace(/\.jsonl$/, ''), 'subagents', `agent-${agentId}.jsonl`);
 
-/** Reads the new part of a JSONL file: the complete lines since the last read. `c` = { file, offset, rest }. */
-function newLines(c) {
-  let st; try { st = fs.statSync(c.file); } catch { return []; }
-  if (st.size < c.offset) { c.offset = 0; c.rest = Buffer.alloc(0); c.reset = true; }
-  if (st.size <= c.offset) return [];
-  const buf = Buffer.alloc(st.size - c.offset);
-  const fd = fs.openSync(c.file, 'r');
-  try { fs.readSync(fd, buf, 0, buf.length, c.offset); } finally { fs.closeSync(fd); }
-  c.offset = st.size;
-  const all = c.rest.length ? Buffer.concat([c.rest, buf]) : buf;
-  const nl = all.lastIndexOf(10);
-  if (nl === -1) { c.rest = all; return []; }
-  c.rest = all.subarray(nl + 1);
-  return all.subarray(0, nl).toString('utf8').split('\n');
-}
-
-/** How far a running agent has got: how many tools it has used and the latest one. */
-const progress = new Map(); // agent file -> { file, offset, rest, toolUses, last }
+// Polling a running agent's row needs only the tool count and latest name.
+const progress = new Map();
 function agentProgress(mainFile, agentId) {
   const file = subagentFile(mainFile, agentId);
-  let p = progress.get(file);
-  if (!p) {
-    p = { file, offset: 0, rest: Buffer.alloc(0), toolUses: 0, last: null };
-    progress.set(file, p);
+  if (!progress.has(file)) {
+    progress.set(file, new AgentProgress(file));
     if (progress.size > 100) progress.delete(progress.keys().next().value);
   }
-  for (const line of newLines(p)) {
-    if (!line.includes('"tool_use"') || !line.includes('"type":"assistant"')) continue;
-    try { for (const c of JSON.parse(line).message?.content || []) if (c?.type === 'tool_use') { p.toolUses++; p.last = c.name; } } catch {}
-  }
-  return { toolUses: p.toolUses, last: p.last };
+  return progress.get(file).read();
 }
 
 /** A chat's sub-agents as the phone shows them, and what still runs in the background. */
 function chatAgents(id) {
-  const c = tcache.get(id);
+  const c = transcripts.get(id);
   if (!c?.agents) return { agents: [], activity: null };
   const proc = chatProc(id);
   const agents = c.agents.list(proc);
@@ -798,7 +632,7 @@ function chatAgents(id) {
 
 /** While a chat is open: its agents' rows follow along (started, working, done), and so does its state in the list. */
 function pulseAgents(id, w) {
-  const c = tcache.get(id);
+  const c = transcripts.get(id);
   if (!c?.agents?.agents.size && !c?.agents?.tasks.size) return;
   const { agents, activity } = chatAgents(id);
   const key = JSON.stringify([agents.map((a) => [a.state, a.agentId, a.summary, a.toolUses, a.last]), activity]);
@@ -813,33 +647,9 @@ function pulseAgents(id, w) {
   if (!first) { indexCache.at = 0; scheduleSessionsEvent(); }
 }
 
-/** A sub-agent's own transcript as chat items, read the same way as a chat's (only new lines after the first read). */
-const acache = new Map(); // "<chat>/agents/<agent>" -> { file, offset, rest, items, agents }
-function readAgentTranscriptSync(id, agentId) {
-  const key = `${id}/agents/${agentId}`;
-  let c = acache.get(key);
-  if (!c) {
-    const main = tcache.get(id)?.file || transcriptFile(id);
-    const file = main && subagentFile(main, agentId);
-    if (!file || !fs.existsSync(file)) return null;
-    c = { file, offset: 0, rest: Buffer.alloc(0), items: [], agents: new AgentTracker({ sidechain: true }), trail: new CompactTrail({ sidechain: true }) };
-    acache.set(key, c);
-    if (acache.size > 20) acache.delete(acache.keys().next().value);
-  }
-  const lines = newLines(c);
-  if (c.reset) { c.reset = false; c.items = []; c.agents = new AgentTracker({ sidechain: true }); c.trail = new CompactTrail({ sidechain: true }); }
-  const msgs = [];
-  for (const line of lines) {
-    if (!line) continue;
-    try { const d = JSON.parse(line); c.agents.add(d); const m = transcriptMessage(c, d, msgs, true); if (m) msgs.push(m); } catch {}
-  }
-  if (msgs.length) c.items.push(...normalize(msgs));
-  return c;
-}
-
 /** What the phone shows about one agent: from the chat's list, or (an agent's own agent) from its meta file. */
 function agentInfo(id, agentId, file) {
-  const tr = tcache.get(id)?.agents;
+  const tr = transcripts.get(id)?.agents;
   const proc = chatProc(id);
   const a = tr?.list(proc).find((x) => x.agentId === agentId);
   if (a) return { ...a, report: tr.agent(agentId)?.report || null };
@@ -850,7 +660,7 @@ function agentInfo(id, agentId, file) {
 }
 
 /** Follows a sub-agent's transcript while its page is open; events go out under its own id. */
-const agentWatchers = new Map(); // key -> { count, timer, size, len, ver }
+const agentWatchers = new Map();
 function watchAgent(id, agentId) {
   const key = `${id}/agents/${agentId}`;
   let w = agentWatchers.get(key);
@@ -858,13 +668,9 @@ function watchAgent(id, agentId) {
   w = { count: 1, len: -1, ver: -1 };
   agentWatchers.set(key, w);
   const tick = () => {
-    const c = readAgentTranscriptSync(id, agentId);
+    const c = readAgent(id, agentId);
     if (!c) return;
-    if (w.len !== -1 && c.items.length !== w.len) {
-      const from = Math.min(w.len, c.items.length);
-      emit('transcript', { id: key, from, items: c.items.slice(from), total: c.items.length }, key);
-    }
-    w.len = c.items.length;
+    emitTranscript(key, w, c);
     if (c.agents.version !== w.ver) {
       w.ver = c.agents.version;
       if (c.agents.agents.size) emit('agents', { id: key, agents: c.agents.list(chatProc(id)), activity: null }, key);
@@ -901,7 +707,10 @@ function tailLines(file, bytes) {
 const macBgCache = new Map(); // chat id -> { key, act }
 function macActivity(id, lp, cwd) {
   const proc = { alive: true, since: lp.startedAt || 0 };
-  if (tcache.get(id)?.agents) { readTranscriptSync(id); const c = tcache.get(id); return { ...c.agents.activity(proc), compacting: c.trail.compacting }; }
+  if (transcripts.has(id)) {
+    const chat = readChat(id);
+    return { ...chat.agents.activity(proc), compacting: chat.trail.compacting };
+  }
   const acct = accountOf(id);
   const guess = acct && cwd ? path.join(acct.projectsDir, cwd.replace(/[^a-zA-Z0-9]/g, '-'), rawId(id) + '.jsonl') : null;
   const file = guess && fs.existsSync(guess) ? guess : transcriptFile(id);
@@ -1948,7 +1757,7 @@ code{word-break:break-all;font-size:12px;color:#a29f94;display:block;max-width:3
     if (!/^(?:(?:claude-[\w-]+:)?[0-9a-f-]{36}|(?:codex|forge):[\w.-]+)$/i.test(id) || !/^[\w.:-]{1,200}$/.test(item)) return send(res, 404, { error: 'not found' });
     const rt = route(id);
     if (rt === undefined || (rt === null && !accountOf(id))) return send(res, 404, { error: 'not found' });
-    const src = rt ? await rt.p.image(rt.raw, item, Number(pm[3])) : await claudeImage(id, item, Number(pm[3]));
+    const src = rt ? await rt.p.image(rt.raw, item, Number(pm[3])) : await readChat(id)?.image(item, Number(pm[3]));
     const img = await readImage(src);
     if (!img) return send(res, 404, { error: 'No such picture' });
     return sendImage(req, res, img);
@@ -2087,8 +1896,8 @@ code{word-break:break-all;font-size:12px;color:#a29f94;display:block;max-width:3
     const rt = route(id);
     if (rt) return send(res, 200, await rt.p.readAgent(rt.raw, agentId, limit));
     if (rt === undefined || !accountOf(id) || !/^(claude-[\w-]+:)?[0-9a-f-]{36}$/.test(id)) return send(res, 404, { error: 'Unknown chat' });
-    readTranscriptSync(id);
-    const c = readAgentTranscriptSync(id, agentId);
+    readChat(id);
+    const c = readAgent(id, agentId);
     if (!c) return send(res, 404, { error: 'No such agent' });
     const offset = limit && c.items.length > limit ? c.items.length - limit : 0;
     return send(res, 200, { agent: agentInfo(id, agentId, c.file), items: c.items.slice(offset), total: c.items.length, offset,
@@ -2157,7 +1966,7 @@ code{word-break:break-all;font-size:12px;color:#a29f94;display:block;max-width:3
     const list = await sessionIndex();
     const s = list.find(x => x.id === id);
     if (!action && req.method === 'GET') {
-      const all = await readTranscript(id);
+      const all = readChat(id)?.items ?? [];
       const limit = Number(url.searchParams.get('limit')) || 0;
       const offset = limit && all.length > limit ? all.length - limit : 0;
       const items = offset ? all.slice(offset) : all;
@@ -2189,7 +1998,7 @@ code{word-break:break-all;font-size:12px;color:#a29f94;display:block;max-width:3
       const r = runners.get(id);
       if (r && r.state !== 'idle') return send(res, 200, { text: null });
       // Claude Code sends its guess about half a second after the reply; if it's later, the phone gets it as an event.
-      const text = await suggestions.get(id, await readTranscript(id), { waitMs: r ? 1500 : 0 });
+      const text = await suggestions.get(id, readChat(id)?.items ?? [], { waitMs: r ? 1500 : 0 });
       return send(res, 200, { text });
     }
     if (action === 'send' && req.method === 'POST') {
