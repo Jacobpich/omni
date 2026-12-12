@@ -156,7 +156,7 @@ struct SessionListView: View {
     static let workingTitle = "Running"
     static let chatsTitle = "Chats"
 
-    /// A centered label with a hairline on each side, so each group stands apart.
+    /// The label over a group of chats.
     @ViewBuilder private func sectionHeader(_ name: String, count: Int) -> some View {
         #if targetEnvironment(macCatalyst)
         // Mac: just grey text on a grey line (only "Needs you" keeps its color).
@@ -164,29 +164,7 @@ struct SessionListView: View {
         #else
         let color: Color? = name == Self.needsTitle ? .needsYou : name == Self.workingTitle ? .working : nil
         #endif
-        HStack(spacing: 10) {
-            Rectangle().fill(Color.primary.opacity(0.14)).frame(height: 1)
-            HStack(spacing: 6) {
-                if let color { Circle().fill(color).frame(width: 7, height: 7) }
-                Text(name.uppercased()).tracking(0.8).foregroundStyle(color ?? .secondary)
-                if color != nil || name == Self.workingTitle { Text("\(count)").foregroundStyle(.tertiary) }
-            }
-            .font(.caption.weight(.semibold))
-            .fixedSize()
-            Rectangle().fill(Color.primary.opacity(0.14)).frame(height: 1)
-        }
-        .textCase(nil)
-        .padding(.top, 14).padding(.bottom, 6)
-        .padding(.horizontal, 4)
-        .frame(maxWidth: .infinity)
-        #if targetEnvironment(macCatalyst)
-        .listRowInsets(EdgeInsets(top: 0, leading: Self.macInset, bottom: 0, trailing: Self.macInset))
-        .listRowSeparator(.hidden)
-        .listRowBackground(Color.clear)
-        #else
-        .background(Color(.systemBackground))
-        .listRowInsets(EdgeInsets(top: 0, leading: 16, bottom: 0, trailing: 16))
-        #endif
+        ListSectionLabel(name: name, count: color != nil || name == Self.workingTitle ? count : nil, color: color)
     }
 
     /// Mac sidebar rows sit close to the edge, like Claude's.
@@ -315,14 +293,10 @@ struct SessionListView: View {
 
     /// A faint dotted line between chats, indented to the row's text.
     private func rowDivider(_ r: Row) -> some View {
-        DottedLine()
-            .stroke(Color.primary.opacity(0.16), style: StrokeStyle(lineWidth: 1, lineCap: .round, dash: [1, 4]))
-            .frame(height: 1)
-            .padding(.leading, 56 + CGFloat(r.depth) * 18).padding(.trailing, 8)
-            .opacity(r.divider ? 1 : 0)
+        ListRowDivider(depth: r.depth).opacity(r.divider ? 1 : 0)
     }
 
-    private var rowInsets: EdgeInsets {
+    static var rowInsets: EdgeInsets {
         #if targetEnvironment(macCatalyst)
         EdgeInsets(top: 0, leading: Self.macInset, bottom: 0, trailing: Self.macInset)
         #else
@@ -340,21 +314,11 @@ struct SessionListView: View {
                 .contentShape(Rectangle())
         }
         .overlay(alignment: .bottom) { rowDivider(r) }
-        #if targetEnvironment(macCatalyst)
-        // The chat open on the right gets a soft grey outline, like Claude's sidebar.
-        .background {
-            if app.path.last == r.s.id {
-                RoundedRectangle(cornerRadius: 12, style: .continuous)
-                    .fill(Color.primary.opacity(0.05))
-                    .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous)
-                        .strokeBorder(Color.primary.opacity(0.22), lineWidth: 1))
-            }
-        }
-        #endif
+        .openRowOutline(app.path.last == r.s.id)
         .buttonStyle(RowPressStyle())
         .listRowSeparator(.hidden)
         .listRowBackground(Color.clear)
-        .listRowInsets(rowInsets)
+        .listRowInsets(Self.rowInsets)
         .swipeActions(edge: .leading) {
             if unread {
                 Button { app.markSeen(r.s.id) } label: { Label("Read", systemImage: "envelope.open.fill") }.tint(.blue)
@@ -429,7 +393,7 @@ struct SessionListView: View {
         .overlay(alignment: .bottom) { rowDivider(r) }
         .listRowSeparator(.hidden)
         .listRowBackground(Color.clear)
-        .listRowInsets(rowInsets)
+        .listRowInsets(Self.rowInsets)
         .accessibilityLabel(f.count == 1 ? "1 sub-chat" : "\(f.count) sub-chats")
         .accessibilityValue(f.unread > 0 ? "\(f.unread) new" : "")
         .accessibilityHint(f.open ? "Hides them" : "Shows them")
@@ -603,6 +567,68 @@ struct SessionListView: View {
     }
 }
 
+/// A centered label with a hairline on each side, over each group in the sidebar (chats and assistants).
+struct ListSectionLabel: View {
+    let name: String
+    var count: Int?
+    var color: Color?
+
+    var body: some View {
+        HStack(spacing: 10) {
+            Rectangle().fill(Color.primary.opacity(0.14)).frame(height: 1)
+            HStack(spacing: 6) {
+                if let color { Circle().fill(color).frame(width: 7, height: 7) }
+                Text(name.uppercased()).tracking(0.8).foregroundStyle(color ?? .secondary)
+                if let count { Text("\(count)").foregroundStyle(.tertiary) }
+            }
+            .font(.caption.weight(.semibold))
+            .fixedSize()
+            Rectangle().fill(Color.primary.opacity(0.14)).frame(height: 1)
+        }
+        .textCase(nil)
+        .padding(.top, 14).padding(.bottom, 6)
+        .padding(.horizontal, 4)
+        .frame(maxWidth: .infinity)
+        #if targetEnvironment(macCatalyst)
+        .listRowInsets(EdgeInsets(top: 0, leading: SessionListView.macInset, bottom: 0, trailing: SessionListView.macInset))
+        .listRowSeparator(.hidden)
+        .listRowBackground(Color.clear)
+        #else
+        .background(Color(.systemBackground))
+        .listRowInsets(EdgeInsets(top: 0, leading: 16, bottom: 0, trailing: 16))
+        #endif
+    }
+}
+
+/// A faint dotted line between rows, indented to the row's text.
+struct ListRowDivider: View {
+    var depth = 0
+    var body: some View {
+        DottedLine()
+            .stroke(Color.primary.opacity(0.16), style: StrokeStyle(lineWidth: 1, lineCap: .round, dash: [1, 4]))
+            .frame(height: 1)
+            .padding(.leading, 56 + CGFloat(depth) * 18).padding(.trailing, 8)
+    }
+}
+
+extension View {
+    /// Mac: what's open on the right gets a soft grey outline in the sidebar, like Claude's.
+    @ViewBuilder func openRowOutline(_ on: Bool) -> some View {
+        #if targetEnvironment(macCatalyst)
+        background {
+            if on {
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    .fill(Color.primary.opacity(0.05))
+                    .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        .strokeBorder(Color.primary.opacity(0.22), lineWidth: 1))
+            }
+        }
+        #else
+        self
+        #endif
+    }
+}
+
 /// The chat list's sheets and its Rename prompt (shared by the phone and Mac layouts).
 private struct ListSheets: ViewModifier {
     @Environment(AppModel.self) private var app
@@ -629,11 +655,11 @@ private struct ListSheets: ViewModifier {
                 app.newChatRequest += 1
             }
             #else
-            .fullScreenCover(isPresented: $showNew) { NewChatView() }
+            .fullScreenCover(isPresented: $showNew) { NewChatView().environment(app) }
             #endif
-            .sheet(isPresented: $addingAssistant) { AssistantCatalog() }
-            .sheet(item: $editingAssistant) { a in AssistantEditor(existing: a) }
-            .sheet(isPresented: $showSettings) { SettingsView() }
+            .sheet(isPresented: $addingAssistant) { AssistantCatalog().environment(app) }
+            .sheet(item: $editingAssistant) { a in AssistantEditor(existing: a).environment(app) }
+            .sheet(isPresented: $showSettings) { SettingsView().environment(app) }
     }
 }
 

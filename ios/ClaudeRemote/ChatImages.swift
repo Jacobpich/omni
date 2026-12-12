@@ -172,6 +172,8 @@ struct ChatImageStrip: View {
     var maxWidth: CGFloat = 300
     @State private var visible = false
     @State private var shown: ViewerStart?
+    /// Handed to the full-screen viewer: on the Mac it doesn't come along by itself, and opening a picture crashed.
+    @Environment(AppModel.self) private var app
 
     /// Its own shape, no taller than `height` or wider than `maxWidth`, and never larger than its pixels.
     private func size(_ r: ImageRef) -> CGSize {
@@ -198,7 +200,7 @@ struct ChatImageStrip: View {
         // Fetched only once the row is on screen.
         .onScrollVisibilityChange(threshold: 0.01) { if $0 { visible = true } }
         .fullScreenCover(item: $shown) { s in
-            ChatImageViewer(pictures: refs.map { .remote($0) }, start: s.index)
+            ChatImageViewer(pictures: refs.map { .remote($0) }, start: s.index) { shown = nil }.environment(app)
         }
     }
 }
@@ -208,6 +210,8 @@ struct SentPictures: View {
     let pictures: [ChatPicture]
     @State private var visible = false
     @State private var shown: ViewerStart?
+    /// Handed to the full-screen viewer: on the Mac it doesn't come along by itself, and opening a picture crashed.
+    @Environment(AppModel.self) private var app
 
     var body: some View {
         let side: CGFloat = pictures.count == 1 ? 180 : 96
@@ -226,7 +230,7 @@ struct SentPictures: View {
             }
         }
         .onScrollVisibilityChange(threshold: 0.01) { if $0 { visible = true } }
-        .fullScreenCover(item: $shown) { s in ChatImageViewer(pictures: pictures, start: s.index) }
+        .fullScreenCover(item: $shown) { s in ChatImageViewer(pictures: pictures, start: s.index) { shown = nil }.environment(app) }
     }
 }
 
@@ -235,6 +239,8 @@ struct MadePictures: View {
     let refs: [ImageRef]
     @State private var visible = false
     @State private var shown: ViewerStart?
+    /// Handed to the full-screen viewer: on the Mac it doesn't come along by itself, and opening a picture crashed.
+    @Environment(AppModel.self) private var app
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
@@ -258,7 +264,7 @@ struct MadePictures: View {
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .onScrollVisibilityChange(threshold: 0.01) { if $0 { visible = true } }
-        .fullScreenCover(item: $shown) { s in ChatImageViewer(pictures: refs.map { .remote($0) }, start: s.index) }
+        .fullScreenCover(item: $shown) { s in ChatImageViewer(pictures: refs.map { .remote($0) }, start: s.index) { shown = nil }.environment(app) }
     }
 }
 
@@ -276,10 +282,12 @@ struct ChatImageViewer: View {
     @State private var loaded: [Int: UIImage] = [:]
     @State private var failed: Set<Int> = []
     @Environment(AppModel.self) private var app
-    @Environment(\.dismiss) private var dismiss
+    /// Puts the picture away (asking the system to dismiss it does nothing on the Mac).
+    private let close: () -> Void
 
-    init(pictures: [ChatPicture], start: Int) {
+    init(pictures: [ChatPicture], start: Int, close: @escaping () -> Void) {
         self.pictures = pictures
+        self.close = close
         _index = State(initialValue: min(max(0, start), max(0, pictures.count - 1)))
     }
 
@@ -305,11 +313,12 @@ struct ChatImageViewer: View {
         .ignoresSafeArea()
         .overlay(alignment: .top) {
             HStack {
-                Button { dismiss() } label: {
+                Button { close() } label: {
                     Image(systemName: "xmark")
                         .font(.system(size: 15, weight: .semibold))
                         .frame(width: 38, height: 38)
                         .background(.regularMaterial, in: Circle())
+                        .contentShape(Rectangle())
                 }
                 .keyboardShortcut(.cancelAction)
                 .accessibilityLabel("Close")
@@ -320,6 +329,7 @@ struct ChatImageViewer: View {
                             .font(.system(size: 15, weight: .semibold))
                             .frame(width: 38, height: 38)
                             .background(.regularMaterial, in: Circle())
+                            .contentShape(Rectangle())
                     }
                     .accessibilityLabel("Share")
                 }

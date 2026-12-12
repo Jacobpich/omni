@@ -477,7 +477,11 @@ struct AssistantMessage: Codable, Hashable {
     var tools: [VoiceToolUse]?
 }
 
-struct AssistantHistory: Codable { var messages: [AssistantMessage] }
+struct AssistantHistory: Codable {
+    var messages: [AssistantMessage]
+    /// A reply still being written on the Mac (you left and came back), as far as it's got. Nil when there's none.
+    var answering: String?
+}
 
 /// Plan usage for one app ("claude", "codex"): this week's and this 5-hour session's share used, 0–100.
 struct UsageWindow: Codable, Equatable { var used: Double?; var resetsAt: String? }

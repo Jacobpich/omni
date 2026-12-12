@@ -176,11 +176,11 @@ enum MacWindow {
 extension View {
     /// The strip across the top of the chat side: plain, in the chat's own grey, standing in for the Mac title bar
     /// (double-click it to zoom the window).
-    func macTitleBar() -> some View {
+    func macTitleBar(_ color: Color = Color(.systemBackground)) -> some View {
         self.navigationTitle("")
             // Something in it, or there's no bar at all and the new-chat side has nothing to double-click.
             .toolbar { ToolbarItem(placement: .principal) { Color.clear.frame(width: 1, height: 1) } }
-            .toolbarBackground(Color(.systemBackground), for: .navigationBar)
+            .toolbarBackground(color, for: .navigationBar)
             .toolbarBackground(.visible, for: .navigationBar)
     }
 }

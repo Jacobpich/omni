@@ -481,7 +481,10 @@ struct AttachmentStrip: View {
 struct MessageBox<Controls: View>: View {
     @Binding var text: String
     let placeholder: String
-    let attachments: PendingAttachments
+    /// Nil where only text can be sent (assistants).
+    let attachments: PendingAttachments?
+    /// What to do with a picture pasted into a box that only takes text.
+    var onPicture: () -> Void = {}
     var suggestion: String? = nil
     var focus: Int? = nil
     let onSubmit: () -> Void
@@ -489,20 +492,20 @@ struct MessageBox<Controls: View>: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 2) {
-            if !attachments.isEmpty { AttachmentStrip(attachments: attachments) }
+            if let attachments, !attachments.isEmpty { AttachmentStrip(attachments: attachments) }
             ComposerField(text: $text, placeholder: placeholder,
-                          onImages: { imgs in attachments.add(imgs) },
-                          onVideo: { url in Task { await attachments.addVideo(url) } },
+                          onImages: { imgs in if let attachments { attachments.add(imgs) } else { onPicture() } },
+                          onVideo: { url in if let attachments { Task { await attachments.addVideo(url) } } else { onPicture() } },
                           onSubmit: onSubmit, suggestion: suggestion, focus: focus)
                 .padding(.horizontal, 14)
-                .padding(.top, attachments.isEmpty ? 4 : 0)
+                .padding(.top, attachments?.isEmpty ?? true ? 4 : 0)
             HStack(spacing: 6) { controls }
                 .padding(.leading, 6).padding(.trailing, 8).padding(.bottom, 8)
         }
         .background(Color(.secondarySystemBackground), in: RoundedRectangle(cornerRadius: 24, style: .continuous))
         .overlay(RoundedRectangle(cornerRadius: 24, style: .continuous).stroke(Color(.separator).opacity(0.4), lineWidth: 0.5))
-        .animation(.snappy(duration: 0.25), value: attachments.items.count)
-        .animation(.snappy(duration: 0.25), value: attachments.preparing)
+        .animation(.snappy(duration: 0.25), value: attachments?.items.count)
+        .animation(.snappy(duration: 0.25), value: attachments?.preparing)
     }
 }
 

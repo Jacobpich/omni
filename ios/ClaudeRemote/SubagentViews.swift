@@ -95,6 +95,7 @@ struct SubagentRow: View {
     let item: Item
     let agent: SubAgent?
     let chatId: String
+    @Environment(AppModel.self) private var app
     @State private var open = false
 
     private var shown: SubAgent { agent ?? SubAgent(id: item.toolId ?? "", description: item.summary, state: nil) }
@@ -130,7 +131,7 @@ struct SubagentRow: View {
         .accessibilityElement(children: .combine)
         .accessibilityHint("Shows what this agent did")
         .sheet(isPresented: $open) {
-            if let aid = a.agentId { SubagentSheet(chatId: chatId, agentId: aid, initial: a) }
+            if let aid = a.agentId { SubagentSheet(chatId: chatId, agentId: aid, initial: a).environment(app) }
         }
     }
 }

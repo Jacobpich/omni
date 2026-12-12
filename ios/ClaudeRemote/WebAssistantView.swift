@@ -6,7 +6,6 @@ import WebKit
 struct WebAssistantView: View {
     let a: AssistantInfo
     @Environment(AppModel.self) private var app
-    @Environment(\.dismiss) private var dismiss
     @State private var page: WebPage?
     @State private var whoName: String?
     @State private var whoIcon: UIImage?
@@ -15,8 +14,7 @@ struct WebAssistantView: View {
     @Environment(\.openURL) private var openURL
 
     var body: some View {
-        // Full screen like the assistant's own app, under a slim bar: back on the left, the assistant's logo
-        // (settings and options) on the right. The bar and the strip behind the clock take the page's own color.
+        // The assistant's own site, under the same bar a chat has. The bar takes the page's own color.
         ZStack {
             pageColor.ignoresSafeArea()
             if let page {
@@ -25,30 +23,25 @@ struct WebAssistantView: View {
                 ProgressView()
             }
         }
-        .safeAreaInset(edge: .top, spacing: 0) {
-            AssistantTopBar(title: whoName ?? a.name, titleIcon: whoIcon, background: pageColor, back: { dismiss() }) {
-                if let whoIcon {
-                    Image(uiImage: whoIcon).resizable().scaledToFill()
-                } else {
-                    AssistantIcon(a: a, size: 30)
+        .assistantBar(title: whoName ?? a.name, subtitle: whoName == nil ? a.by : a.name, color: pageColor) {
+        } logo: {
+            AssistantBarLogo(a: a, picture: whoIcon)
+        } menu: {
+            SelectAssistantMenu()
+            Divider()
+            if page?.web.canGoBack == true { Button("Previous page", systemImage: "arrow.uturn.backward") { page?.web.goBack() } }
+            Button("Reload", systemImage: "arrow.clockwise") { page?.web.reload() }
+            Button("Go to start", systemImage: "house") { page?.home() }
+            if let page {
+                Button(page.desktop ? "Use phone site" : "Use desktop site", systemImage: page.desktop ? "iphone" : "desktopcomputer") {
+                    page.setDesktop(!page.desktop)
                 }
-            } menu: {
-                SelectAssistantMenu()
-                Divider()
-                if page?.web.canGoBack == true { Button("Previous page", systemImage: "arrow.uturn.backward") { page?.web.goBack() } }
-                Button("Reload", systemImage: "arrow.clockwise") { page?.web.reload() }
-                Button("Go to start", systemImage: "house") { page?.home() }
-                if let page {
-                    Button(page.desktop ? "Use phone site" : "Use desktop site", systemImage: page.desktop ? "iphone" : "desktopcomputer") {
-                        page.setDesktop(!page.desktop)
-                    }
-                }
-                if let u = a.url.flatMap(URL.init(string:)) {
-                    Button("Open in its app", systemImage: "arrow.up.right.square") { openURL(u) }
-                }
-                Divider()
-                Button("Sign out", systemImage: "rectangle.portrait.and.arrow.right", role: .destructive) { confirmSignOut = true }
             }
+            if let u = a.url.flatMap(URL.init(string:)) {
+                Button("Open in its app", systemImage: "arrow.up.right.square") { openURL(u) }
+            }
+            Divider()
+            Button("Sign out", systemImage: "rectangle.portrait.and.arrow.right", role: .destructive) { confirmSignOut = true }
         }
         .confirmationDialog("Sign out of \(a.name)?", isPresented: $confirmSignOut, titleVisibility: .visible) {
             Button("Sign out", role: .destructive) {
@@ -60,11 +53,8 @@ struct WebAssistantView: View {
         } message: {
             Text("Omni forgets this site's sign-in on this phone. Other assistants on the same site are signed out too.")
         }
-        .edgeSwipeBack { dismiss() }
         // For Select assistant, when this one was opened before the list had loaded.
         .task { if app.assistants.isEmpty { await app.loadAssistants() } }
-        .navigationTitle(whoName ?? a.name)
-        .toolbar(.hidden, for: .navigationBar)
         .task {
             page = WebPage.shared(for: a)
             (whoName, whoIcon) = (page?.whoName, page?.whoIcon)
@@ -78,98 +68,12 @@ struct WebAssistantView: View {
     }
 }
 
-/// The slim bar at the top of every assistant: back on the left, its name in the middle, and its logo on the
-/// right, which opens that assistant's settings and options.
-struct AssistantTopBar<Logo: View, Items: View>: View {
-    let title: String
-    var titleIcon: UIImage? = nil
-    var background: Color? = nil
-    /// A phone button beside the logo (Aster: call her).
-    var call: (() -> Void)? = nil
-    let back: () -> Void
-    @ViewBuilder var logo: () -> Logo
-    @ViewBuilder var menu: () -> Items
-
-    var body: some View {
-        ZStack {
-            HStack(spacing: 8) {
-                if let titleIcon {
-                    Image(uiImage: titleIcon).resizable().scaledToFill()
-                        .frame(width: 24, height: 24).clipShape(Circle())
-                        .accessibilityHidden(true)
-                }
-                Text(title).font(.headline).lineLimit(1)
-            }
-            .padding(.horizontal, 64)
-            HStack {
-                Button(action: back) {
-                    Image(systemName: "chevron.backward").font(.system(size: 18, weight: .semibold))
-                        .frame(width: 40, height: 40).contentShape(Rectangle())
-                }
-                .accessibilityLabel("Back")
-                .accessibilityIdentifier("assistant-back")
-                Spacer()
-                if let call {
-                    Button(action: call) {
-                        Image(systemName: "phone").font(.system(size: 18, weight: .medium))
-                            .frame(width: 40, height: 40).contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel("Call")
-                    .accessibilityIdentifier("assistant-call")
-                }
-                Menu { menu() } label: {
-                    logo()
-                        .frame(width: 30, height: 30)
-                        .clipShape(Circle())
-                        .overlay(alignment: .bottomTrailing) {
-                            Image(systemName: "ellipsis.circle.fill").font(.system(size: 13))
-                                .symbolRenderingMode(.palette).foregroundStyle(.primary, .background)
-                                .offset(x: 3, y: 3)
-                        }
-                        .frame(width: 40, height: 40).contentShape(Rectangle())
-                }
-                .menuStyle(.button).buttonStyle(.plain)
-                .accessibilityLabel("Options")
-                .accessibilityIdentifier("assistant-options")
-            }
-        }
-        .padding(.horizontal, 8)
-        .frame(height: 44)
-        .foregroundStyle(.primary)
-        .background {
-            if let background { background.ignoresSafeArea(edges: .top) } else { Rectangle().fill(.bar).ignoresSafeArea(edges: .top) }
-        }
-        #if targetEnvironment(macCatalyst)
-        // This bar is the window's title bar here: double-click it to zoom.
-        .contentShape(Rectangle())
-        .onTapGesture(count: 2) { TitleBarDoubleClick.act() }
-        #endif
-        .environment(\.colorScheme, background.map { $0.isDark ? .dark : .light } ?? colorScheme)
-    }
-
-    @Environment(\.colorScheme) private var colorScheme
-}
-
 extension Color {
     /// Dark enough that white text reads better on it.
     var isDark: Bool {
         var r: CGFloat = 0, g: CGFloat = 0, b: CGFloat = 0, a: CGFloat = 0
         guard UIColor(self).getRed(&r, green: &g, blue: &b, alpha: &a) else { return false }
         return 0.299 * r + 0.587 * g + 0.114 * b < 0.55
-    }
-}
-
-extension View {
-    /// A swipe in from the left edge goes back (the system one is off when the navigation bar is hidden).
-    func edgeSwipeBack(_ back: @escaping () -> Void) -> some View {
-        overlay(alignment: .leading) {
-            Color.clear.frame(width: 14).contentShape(Rectangle())
-                .gesture(DragGesture(minimumDistance: 10, coordinateSpace: .global).onEnded { v in
-                    if v.translation.width > 60, abs(v.translation.width) > abs(v.translation.height) { back() }
-                })
-                .accessibilityHidden(true)
-        }
     }
 }
 
@@ -316,7 +220,10 @@ extension View {
               var col = null, metas = document.querySelectorAll('meta[name="theme-color"]');
               for (var t = 0; t < metas.length; t++) { var md = metas[t].getAttribute('media'); if (!md || matchMedia(md).matches) { col = metas[t].getAttribute('content'); break; } }
               var bg = function(e){ var c = e && getComputedStyle(e).backgroundColor; return c && c !== 'rgba(0, 0, 0, 0)' && c !== 'transparent' ? c : null; };
-              var body = bg(document.body) || bg(document.documentElement) || bg(document.querySelector('main'));
+              // What's really painted along the top edge first: a page can cover its body with another color.
+              var edge = null, at = document.elementFromPoint(innerWidth / 2, 3);
+              while (at && !edge) { edge = bg(at); if (edge && /^rgba\\(.*,\\s*0?\\.\\d+\\)$/.test(edge)) edge = null; at = at.parentElement; }
+              var body = edge || bg(document.body) || bg(document.documentElement) || bg(document.querySelector('main'));
               window.webkit.messageHandlers.omni.postMessage({ color: body || col || '' });
             } catch (e) { send('who-error', e.message); }
           }

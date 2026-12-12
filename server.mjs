@@ -1883,10 +1883,10 @@ code{word-break:break-all;font-size:12px;color:#a29f94;display:block;max-width:3
     const [, aid, what] = am;
     if (!assistants.get(aid)) return send(res, 404, { error: 'not_found', message: 'No such assistant' });
     if (what === 'history') {
-      try { return send(res, 200, { messages: await assistants.history(aid) }); }
+      try { return send(res, 200, { messages: await assistants.history(aid), answering: assistants.answering(aid) }); }
       catch (e) { return send(res, 502, { error: 'unreachable', message: e.message }); }
     }
-    if (what === 'stop' && req.method === 'POST') return send(res, 200, { stopped: assistants.get(aid)?.kind === 'aster' ? await assistants.asterStop() : false });
+    if (what === 'stop' && req.method === 'POST') return send(res, 200, { stopped: await assistants.stop(aid) });
     if (what === 'weblog' && req.method === 'POST') {
       // What a web assistant's page did on the phone (address, title, errors), for fixing blank pages.
       const b = await body(req);

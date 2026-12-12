@@ -79,6 +79,7 @@ struct NewChatView: View {
                 folder = picked
                 if !recent.contains(picked) { recent.insert(picked, at: 0) }
             }
+            .environment(app)
         }
         .animation(.snappy(duration: 0.2), value: note?.text)
         #if targetEnvironment(macCatalyst)
