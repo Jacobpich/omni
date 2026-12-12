@@ -48,38 +48,30 @@ private struct ChatContent: View {
 
     var body: some View {
         ChatPage(scroller: scroller) {
-            if chat.rows.count > window || chat.offset > 0 {
+            if chat.transcript.rows.count > window || chat.transcript.offset > 0 {
                 Button("Show earlier messages") {
-                    if chat.rows.count > window { window += 80 } else { Task { await chat.loadEarlier(); window += 80 } }
+                    if chat.transcript.rows.count > window { window += 80 } else { Task { await chat.loadEarlier(); window += 80 } }
                 }
                 .font(.footnote).frame(maxWidth: .infinity)
             }
-            if chat.loading && chat.rows.isEmpty {
+            if chat.loading && chat.transcript.rows.isEmpty {
                 ProgressView().frame(maxWidth: .infinity).padding(.top, 40)
             }
-            ForEach(chat.rows.suffix(window)) { item in
-                if item.kind == "toolgroup" {
-                    ToolGroupRow(label: item.text ?? "",
-                                 steps: (item.summary ?? "").split(separator: "\n").compactMap { chat.toolItems[String($0)] },
-                                 results: chat.toolResults)
-                } else if item.kind == "agent" {
-                    SubagentRow(item: item, agent: item.toolId.flatMap { chat.agents[$0] }, chatId: chat.id)
-                } else {
-                    MessageRow(item: item, result: item.toolId.flatMap { chat.toolResults[$0] },
-                               photos: item.kind == "user" ? chat.sentImages[(item.text ?? "").trimmingCharacters(in: .whitespacesAndNewlines)] ?? [] : [])
-                }
+            ForEach(chat.transcript.rows.suffix(window)) { row in
+                TranscriptRow(row: row, results: chat.transcript.toolResults, agents: chat.agents,
+                              chatId: chat.id, sentImages: chat.sentImages)
             }
             if !chat.partial.isEmpty {
                 MarkdownView(text: chat.partial)
             }
-            ForEach(chat.echoes) { item in
+            ForEach(chat.transcript.echoes) { item in
                 MessageRow(item: item, result: nil,
                            photos: chat.sentImages[(item.text ?? "").trimmingCharacters(in: .whitespacesAndNewlines)] ?? [])
             }
             if chat.compacting {
                 CompactingStatusRow()
             } else if chat.working || chat.macWorking {
-                WorkingRow(text: chat.runnerState == "needs_you" ? "Waiting for you" : (chat.activity.map { "\($0)…" } ?? (chat.macWorking ? macWorkingText : "\(chat.appTitle) is thinking…")),
+                WorkingRow(text: chat.runnerState == "needs_you" ? "Waiting for you" : (chat.transcript.activity.map { "\($0)…" } ?? (chat.macWorking ? macWorkingText : "\(chat.appTitle) is thinking…")),
                            needsYou: chat.runnerState == "needs_you")
             } else if let w = chat.waitingOn {
                 BackgroundStatusRow(text: w, agents: chat.runningAgents) { agentSheet = $0 }
@@ -207,7 +199,7 @@ private struct ChatContent: View {
             // Testing: `-call` calls Aster from a Forge chat, as its phone button does.
             if args.contains("-call"), chat.appId == "forge" { calling = true }
         }
-        .onChange(of: app.showTools) { _, _ in chat.rebuild() }
+        .onChange(of: app.showTools) { _, _ in chat.updateToolVisibility() }
         .modifier(AttachmentSources(attachments: attachments, library: $showLibrary, camera: $showCamera))
         .fullScreenCover(isPresented: $calling) { VoiceCallView { calling = false }.environment(app) }
         // The call screen covered the chat, which stops its live updates: pick them up again.
@@ -518,6 +510,27 @@ struct NoticeView: View {
 }
 
 // MARK: - Messages
+
+/// A main chat and its agents share the same rows. Only the sender has local photos.
+struct TranscriptRow: View {
+    let row: ChatTranscript.Row
+    let results: [String: Item]
+    let agents: [String: SubAgent]
+    let chatId: String
+    var sentImages: [String: [UIImage]] = [:]
+
+    var body: some View {
+        let item = row.item
+        if let group = row.group {
+            ToolGroupRow(label: group.label, steps: group.steps, results: results)
+        } else if item.kind == "agent" {
+            SubagentRow(item: item, agent: item.toolId.flatMap { agents[$0] }, chatId: chatId)
+        } else {
+            MessageRow(item: item, result: item.toolId.flatMap { results[$0] },
+                       photos: item.kind == "user" ? sentImages[(item.text ?? "").trimmingCharacters(in: .whitespacesAndNewlines)] ?? [] : [])
+        }
+    }
+}
 
 struct MessageRow: View {
     let item: Item

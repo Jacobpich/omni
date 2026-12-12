@@ -136,7 +136,6 @@ struct Item: Codable, Hashable, Identifiable {
     /// Where the chat compacted (a "system" item): drawn as a divider, with the summary it kept.
     var compact: CompactInfo?
     var pending = false       // our own message, still on its way to the Mac
-    var echo = false          // our own message, shown until the Mac's copy of it arrives
 
     var id: UUID { localId }
 

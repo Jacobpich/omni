@@ -206,11 +206,7 @@ final class SubagentModel {
     let agentId: String
     let app: AppModel
     var agent: SubAgent?
-    var items: [Item] = []
-    var offset = 0
-    var rows: [Item] = []
-    var toolResults: [String: Item] = [:]
-    var toolItems: [String: Item] = [:]
+    private(set) var transcript = ChatTranscript()
     var nested: [String: SubAgent] = [:]   // agents this agent started
     var loading = true
     var error: String?
@@ -230,10 +226,8 @@ final class SubagentModel {
             let r: AgentTranscriptResponse = try await api.get(path + "?limit=400")
             if let a = r.agent { agent = a }
             stream = r.stream
-            offset = r.offset ?? 0
-            items = r.items
+            transcript.load(r.items, offset: r.offset ?? 0, showTools: app.showTools)
             nested = Dictionary((r.agents ?? []).map { ($0.id, $0) }, uniquingKeysWith: { $1 })
-            rebuild()
             error = nil
         } catch {
             if error is CancellationError || (error as? URLError)?.code == .cancelled { return }
@@ -257,7 +251,7 @@ final class SubagentModel {
                     }
                 } catch {}
                 if Task.isCancelled { return }
-                try? await Task.sleep(nanoseconds: delay * 1_000_000_000)
+                do { try await Task.sleep(nanoseconds: delay * 1_000_000_000) } catch { return }
                 delay = min(delay * 2, 10)
                 await self.load()
             }
@@ -271,10 +265,7 @@ final class SubagentModel {
         switch event {
         case "transcript":
             guard let d = try? dec.decode(TranscriptEvent.self, from: data), d.id == stream else { return }
-            let rel = d.from - offset
-            if rel >= 0 && rel <= items.count {
-                items.replaceSubrange(rel..., with: d.items)
-                rebuild()
+            if transcript.apply(d) {
                 bump += 1
             } else {
                 Task { await load() }
@@ -294,28 +285,8 @@ final class SubagentModel {
         }
     }
 
-    /// Same rows as the chat: each run of tool steps is one "Ran 3 commands ›" line (unless tool steps are shown).
-    private func rebuild() {
-        var r: [Item] = [], res: [String: Item] = [:], byId: [String: Item] = [:], run: [Item] = []
-        let tools = app.showTools
-        func closeRun() {
-            guard let first = run.first else { return }
-            var g = Item(kind: "toolgroup")
-            g.localId = first.localId
-            g.text = toolGroupLabel(run.map { $0.name })
-            g.summary = run.compactMap(\.toolId).joined(separator: "\n")
-            r.append(g)
-            run = []
-        }
-        for it in items {
-            if it.kind == "tool_result" { if let t = it.toolUseId { res[t] = it } }
-            else if it.kind == "tool" {
-                if let t = it.toolId { byId[t] = it }
-                if tools { r.append(it) } else { run.append(it) }
-            } else { closeRun(); r.append(it) }
-        }
-        closeRun()
-        rows = r; toolResults = res; toolItems = byId
+    func updateToolVisibility() {
+        transcript.rebuild(showTools: app.showTools)
     }
 }
 
@@ -363,22 +334,14 @@ private struct SubagentTranscript: View {
                 if let e = model.error {
                     Text(e).font(.footnote).foregroundStyle(.secondary)
                 }
-                if model.loading && model.rows.isEmpty {
+                if model.loading && model.transcript.rows.isEmpty {
                     ProgressView().frame(maxWidth: .infinity).padding(.top, 30)
                 }
-                if model.offset > 0 {
+                if model.transcript.offset > 0 {
                     Text("Earlier steps aren't shown.").font(.caption).foregroundStyle(.secondary).frame(maxWidth: .infinity)
                 }
-                ForEach(model.rows) { item in
-                    if item.kind == "toolgroup" {
-                        ToolGroupRow(label: item.text ?? "",
-                                     steps: (item.summary ?? "").split(separator: "\n").compactMap { model.toolItems[String($0)] },
-                                     results: model.toolResults)
-                    } else if item.kind == "agent" {
-                        SubagentRow(item: item, agent: item.toolId.flatMap { model.nested[$0] }, chatId: chatId)
-                    } else {
-                        MessageRow(item: item, result: item.toolId.flatMap { model.toolResults[$0] })
-                    }
+                ForEach(model.transcript.rows) { row in
+                    TranscriptRow(row: row, results: model.transcript.toolResults, agents: model.nested, chatId: chatId)
                 }
                 if model.agent?.running == true {
                     HStack(spacing: 8) {
@@ -401,6 +364,7 @@ private struct SubagentTranscript: View {
             .padding(.vertical, 10)
             .readingColumn()
         }
+        .onChange(of: model.app.showTools) { _, _ in model.updateToolVisibility() }
         .scrollPosition($position)
         .defaultScrollAnchor(.bottom, for: .initialOffset)
     }
@@ -409,7 +373,7 @@ private struct SubagentTranscript: View {
     private var extraReport: String? {
         guard let a = model.agent, !a.running, let r = a.report, !r.isEmpty else { return nil }
         func squash(_ s: String) -> String { s.split(whereSeparator: \.isWhitespace).joined(separator: " ") }
-        let last = squash(model.rows.last { $0.kind == "assistant" }?.text ?? "")
+        let last = squash(model.transcript.rows.last { $0.item.kind == "assistant" }?.item.text ?? "")
         return !last.isEmpty && last.contains(squash(r)) ? nil : r
     }
 
