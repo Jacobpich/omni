@@ -10,7 +10,9 @@ struct FloatingCard {
     let button: Anchor<CGRect>
     let width: CGFloat
     let close: () -> Void
-    /// The card, given the width left beside it and the height above the button.
+    /// Opens under the button instead of above it.
+    var below = false
+    /// The card, given the width left beside it and the height above (or under) the button.
     let card: (_ beside: CGFloat, _ height: CGFloat) -> AnyView
 }
 
@@ -20,10 +22,10 @@ struct FloatingCardKey: PreferenceKey {
 }
 
 extension View {
-    /// Opens `card` just above this button while `isOpen`. The page needs `floatingCards()`.
-    func floatingCard<C: View>(isOpen: Binding<Bool>, width: CGFloat, @ViewBuilder card: @escaping (_ beside: CGFloat, _ height: CGFloat) -> C) -> some View {
+    /// Opens `card` just above this button (or `below` it) while `isOpen`. The page needs `floatingCards()`.
+    func floatingCard<C: View>(isOpen: Binding<Bool>, width: CGFloat, below: Bool = false, @ViewBuilder card: @escaping (_ beside: CGFloat, _ height: CGFloat) -> C) -> some View {
         anchorPreference(key: FloatingCardKey.self, value: .bounds) { a in
-            isOpen.wrappedValue ? FloatingCard(button: a, width: width, close: { isOpen.wrappedValue = false },
+            isOpen.wrappedValue ? FloatingCard(button: a, width: width, close: { isOpen.wrappedValue = false }, below: below,
                                                card: { AnyView(card($0, $1)) }) : nil
         }
     }
@@ -36,7 +38,8 @@ extension View {
                 if let open {
                     let b = g[open.button], edge: CGFloat = 10
                     let x = max(edge, min(b.minX, g.size.width - open.width - edge))
-                    ZStack(alignment: .bottomLeading) {
+                    let corner: Alignment = open.below ? .topLeading : .bottomLeading
+                    ZStack(alignment: corner) {
                         Color.black.opacity(0.001)
                             .ignoresSafeArea()
                             .onTapGesture { open.close() }
@@ -46,11 +49,12 @@ extension View {
                             .keyboardShortcut(.cancelAction)
                             .opacity(0)
                             .accessibilityHidden(true)
-                        open.card(g.size.width - x - open.width - edge, max(140, b.minY - 6 - edge))
+                        open.card(g.size.width - x - open.width - edge, max(140, open.below ? g.size.height - b.maxY - 6 - edge : b.minY - 6 - edge))
                             .padding(.leading, x)
-                            .padding(.bottom, max(0, g.size.height - b.minY + 6))
+                            .padding(.top, open.below ? b.maxY + 6 : 0)
+                            .padding(.bottom, open.below ? 0 : max(0, g.size.height - b.minY + 6))
                     }
-                    .frame(width: g.size.width, height: g.size.height, alignment: .bottomLeading)
+                    .frame(width: g.size.width, height: g.size.height, alignment: corner)
                 }
             }
         }
@@ -82,7 +86,7 @@ struct PickerCardDivider: View {
 }
 
 /// A list that's only as tall as it needs to be, and scrolls when there isn't room for all of it.
-private struct CardList<Content: View>: View {
+struct CardList<Content: View>: View {
     let maxHeight: CGFloat
     @ViewBuilder var content: Content
     var body: some View {
@@ -96,7 +100,7 @@ private struct CardList<Content: View>: View {
 }
 
 /// One line of a card: lit under the pointer or finger.
-private struct CardRowStyle: ButtonStyle {
+struct CardRowStyle: ButtonStyle {
     var lit = false
     @State private var hover = false
     func makeBody(configuration: Configuration) -> some View {

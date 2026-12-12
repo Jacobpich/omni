@@ -56,26 +56,43 @@ async function codex() {
 export class Usage {
   /// claudeAccounts: [{ id, custom, dir }] with separate Claude accounts on; each one's numbers are under its id
   /// ("claude", "claude-work"…). Without it, there's one Claude, run with the server's own environment.
-  constructor({ claudeBin, claudeAccounts } = {}) {
+  constructor({ claudeBin, claudeAccounts, read } = {}) {
+    this.read = read || { codex, claude };   // tests read from somewhere else
     this.claudeBin = claudeBin; this.accounts = claudeAccounts?.length ? claudeAccounts : [{ id: 'claude' }];
-    this.last = {}; this.at = 0; this.busy = null;
+    this.last = {}; this.tried = 0; this.failed = false; this.used = false; this.busy = null;
   }
 
-  /// Cached for 5 minutes; a failed read keeps the last good numbers.
+  /// A chat just finished a turn: the numbers have moved, so the next look reads them again.
+  touch() { this.used = true; }
+
+  /// What's known now. Each app's numbers say when they were read (`at`); a limit that has started over since then
+  /// is left out instead of showing the old window's number.
+  current(now = Date.now()) {
+    const open = (w) => (w && !(w.resetsAt && Date.parse(w.resetsAt) <= now) ? w : null);
+    return Object.fromEntries(Object.entries(this.last).map(([id, u]) => [id, { ...u, week: open(u.week), session: open(u.session) }]));
+  }
+
+  /// Read again when they're 2 minutes old, or 20 seconds after a chat used some or a read failed. A failed read
+  /// keeps the last good numbers, with the time they're from.
   async get(fresh = false) {
-    if (!fresh && Date.now() - this.at < 5 * 60e3) return this.last;
+    const age = Date.now() - this.tried;
+    if (!fresh && age < (this.used || this.failed ? 20e3 : 120e3)) return this.current();
     if (!this.busy) {
       this.busy = (async () => {
+        this.used = false;
         const bin = this.claudeBin?.();
-        const [x, ...cs] = await Promise.allSettled([codex(), ...this.accounts.map((a) => claude(bin, a.dir ? a : null))]);
+        const [x, ...cs] = await Promise.allSettled([this.read.codex(), ...this.accounts.map((a) => this.read.claude(bin, a.dir ? a : null))]);
+        const at = Date.now();
         const next = { ...this.last };
         cs.forEach((c, i) => {
           const id = this.accounts[i].id;
-          if (c.status === 'fulfilled') { if (c.value) next[id] = c.value; else delete next[id]; }
+          if (c.status === 'fulfilled') { if (c.value) next[id] = { ...c.value, at }; else delete next[id]; }
         });
-        if (x.status === 'fulfilled') { if (x.value) next.codex = x.value; else delete next.codex; }
-        this.last = next; this.at = Date.now();
-        return next;
+        if (x.status === 'fulfilled') { if (x.value) next.codex = { ...x.value, at }; else delete next.codex; }
+        this.last = next; this.tried = at;
+        this.failed = [x, ...cs].some((r) => r.status === 'rejected');
+        if (this.failed) console.log(`usage: couldn't read ${[x, ...cs].map((r, i) => (r.status === 'rejected' ? `${i ? this.accounts[i - 1].id : 'codex'} (${String(r.reason?.message || r.reason).slice(0, 80)})` : null)).filter(Boolean).join(', ')}`);
+        return this.current();
       })().finally(() => { this.busy = null; });
     }
     return this.busy;

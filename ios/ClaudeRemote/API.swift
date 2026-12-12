@@ -52,6 +52,22 @@ final class API: @unchecked Sendable {
         try await run(request(path, method: "POST", body: body))
     }
 
+    /// A file as it is (a picture or PDF from the Files tab).
+    func data(_ path: String) async throws -> Data {
+        let (data, resp) = try await session.data(for: request(path))
+        let status = (resp as? HTTPURLResponse)?.statusCode ?? 0
+        guard status == 200 else {
+            let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+            throw APIError(status: status, code: nil, message: obj?["error"] as? String ?? "Couldn't open it (\(status)).")
+        }
+        return data
+    }
+
+    /// A value for the query part of an address.
+    static func escape(_ s: String) -> String {
+        s.addingPercentEncoding(withAllowedCharacters: CharacterSet(charactersIn: "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-._~/")) ?? ""
+    }
+
     /// Sends a file (a video) to the Mac as-is; returns where the Mac saved it.
     func upload(_ file: URL, ext: String) async throws -> String {
         var r = request("/api/upload?ext=\(ext)", method: "POST")

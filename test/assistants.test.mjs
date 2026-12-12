@@ -9,6 +9,8 @@ function endpoint() {
   const state = { aborted: 0 };
   const s = http.createServer((req, res) => {
     if (req.url.endsWith('/models')) { res.setHeader('content-type', 'application/json'); return res.end(JSON.stringify({ data: [{ id: 'm' }] })); }
+    // Other tests look through this Mac's ports for web pages; only a question gets an answer.
+    if (req.method !== 'POST') { res.statusCode = 404; return res.end(); }
     req.resume();
     res.writeHead(200, { 'content-type': 'text/event-stream' });
     const words = ['one ', 'two ', 'three ', 'four ', 'five '];
