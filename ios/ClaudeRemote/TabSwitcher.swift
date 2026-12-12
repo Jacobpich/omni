@@ -1,6 +1,7 @@
 import SwiftUI
 
-/// The Chats / Apps / Assistants switch at the top. Press and hold one to make them wiggle, then drag to change the order.
+/// The chats / apps / assistants switch at the top, as icons; the assistants one turns into your default
+/// assistant's icon once you've picked one. Press and hold one to make them wiggle, then drag to change the order.
 struct TabSwitcher: View {
     @Environment(AppModel.self) private var app
     @State private var editing = false
@@ -13,7 +14,8 @@ struct TabSwitcher: View {
     @State private var startedHere = false
 
     static let names = ["chats": "Chats", "apps": "Apps", "assistants": "Assistants"]
-    private let segW: CGFloat = 88
+    static let icons = ["chats": "bubble.left.and.bubble.right", "apps": "square.grid.2x2", "assistants": "sparkles"]
+    private let segW: CGFloat = 64
     private let segH: CGFloat = 32
 
     var body: some View {
@@ -46,6 +48,7 @@ struct TabSwitcher: View {
             .gesture(touch(t))
             .accessibilityElement(children: .ignore)
             .accessibilityLabel(Self.names[t] ?? t)
+            .accessibilityValue(t == "assistants" ? app.defaultAssistant.map { "Opens \($0.name)" } ?? "" : "")
             .accessibilityAddTraits(selected ? [.isButton, .isSelected] : .isButton)
             .accessibilityIdentifier("tab-\(t)")
             .accessibilityAction { select(t) }
@@ -54,11 +57,16 @@ struct TabSwitcher: View {
     }
 
     private func label(_ t: String, _ selected: Bool) -> some View {
-        Text(Self.names[t] ?? t.capitalized)
-            .font(.subheadline.weight(selected ? .semibold : .medium))
-            .foregroundStyle(selected ? Color.primary : Color.secondary)
-            .lineLimit(1)
-            .minimumScaleFactor(0.8)
+        Group {
+            if t == "assistants", let a = app.defaultAssistant {
+                AssistantIcon(a: a, size: 24)
+            } else {
+                Image(systemName: Self.icons[t] ?? "circle")
+                    .symbolVariant(selected ? .fill : .none)
+                    .font(.system(size: 16, weight: .semibold))
+                    .foregroundStyle(selected ? Color.primary : Color.secondary)
+            }
+        }
             .frame(width: segW, height: segH)
             .background {
                 if selected {
@@ -109,7 +117,7 @@ struct TabSwitcher: View {
 
     private func select(_ t: String) {
         if editing { stopEditing(); return }
-        app.selectTab(t)
+        app.tapTab(t)
     }
 
     private func follow(_ t: String, _ x: CGFloat) {

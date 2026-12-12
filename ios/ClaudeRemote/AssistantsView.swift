@@ -25,6 +25,11 @@ struct AssistantsView: View {
                         if let s = a.url, let u = URL(string: s) {
                             Button { UIApplication.shared.open(u) } label: { Label("Open in its app", systemImage: "arrow.up.right.square") }.tint(.blue)
                         }
+                        Button { app.toggleDefault(a) } label: {
+                            if app.defaultAssistant?.id == a.id { Label("Not default", systemImage: "star.slash.fill") }
+                            else { Label("Default", systemImage: "star.fill") }
+                        }
+                        .tint(.indigo)
                     }
             }
             // Press and hold a row, then drag it up or down.
@@ -43,7 +48,7 @@ struct AssistantsView: View {
                 .listRowBackground(Color.clear)
                 .listRowInsets(EdgeInsets(top: 10, leading: 16, bottom: 4, trailing: 16))
                 #endif
-                Text("Every assistant chats right here. Web assistants like Dots and Claude Duet run their own site inside Omni: sign in once and it stays signed in. Ones with a chat endpoint (a local model, or a harness on your Mac or tailnet) talk through your Mac.")
+                Text("To open one straight from the assistant icon, swipe it right and tap Default, or open it and choose Select assistant from its icon at the top right. Every assistant chats right here. Web assistants like Dots and Claude Duet run their own site inside Omni: sign in once and it stays signed in. Ones with a chat endpoint (a local model, or a harness on your Mac or tailnet) talk through your Mac.")
                     .font(.footnote).foregroundStyle(.secondary)
                     .padding(.horizontal, 6).padding(.vertical, 8)
                     .listRowSeparator(.hidden)
@@ -122,8 +127,25 @@ struct AssistantIcon: View {
     }
 }
 
+/// In every assistant's own menu: pick which one the top icon opens. The new one takes over right away.
+struct SelectAssistantMenu: View {
+    @Environment(AppModel.self) private var app
+    var body: some View {
+        Menu("Select assistant", systemImage: "sparkles") {
+            ForEach(app.assistants) { a in
+                // Toggles show a checkmark on the current one, and picking it again still opens it.
+                Toggle(a.opensInside ? WebStatus.shared.names[a.id] ?? a.name : a.name,
+                       isOn: Binding(get: { app.defaultAssistant?.id == a.id }, set: { _ in app.selectAssistant(a) }))
+            }
+            Divider()
+            Button("All assistants", systemImage: "list.bullet") { app.showAllAssistants() }
+        }
+    }
+}
+
 private struct AssistantRow: View {
     let a: AssistantInfo
+    @Environment(AppModel.self) private var app
 
     private var web: WebStatus { WebStatus.shared }
     /// A dot's own name (e.g. "Codey") once its page has been opened; otherwise the assistant's name.
@@ -155,7 +177,12 @@ private struct AssistantRow: View {
         HStack(spacing: 14) {
             AssistantIcon(a: a)
             VStack(alignment: .leading, spacing: 2) {
-                Text(title).font(.body.weight(.semibold)).lineLimit(1)
+                HStack(spacing: 5) {
+                    Text(title).font(.body.weight(.semibold)).lineLimit(1)
+                    if app.defaultAssistant?.id == a.id {
+                        Image(systemName: "star.fill").font(.caption2).foregroundStyle(.indigo).accessibilityLabel("Default")
+                    }
+                }
                 if let subtitle { Text(subtitle).font(.caption).foregroundStyle(.secondary).lineLimit(1) }
                 let (t, c) = detail
                 HStack(spacing: 5) {
@@ -312,6 +339,7 @@ struct AssistantChatView: View {
                     }
                     .pickerStyle(.menu)
                 }
+                SelectAssistantMenu()
                 if a?.isAster != true {
                     Button("New conversation", systemImage: "square.and.pencil") { Task { await newConversation() } }
                         .disabled(streaming || messages.isEmpty)

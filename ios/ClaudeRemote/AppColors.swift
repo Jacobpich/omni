@@ -102,17 +102,6 @@ struct AppTabBar: View {
                                     .accessibilityLabel(color == .needsYou ? "\(n) need you" : "\(n) running")
                             }
                         }
-                        .overlay(alignment: .leading) {
-                            // This week's share used, small, just left of the icon.
-                            if let u = usage[id]?.week?.used {
-                                Text("\(Int(u.rounded()))%")
-                                    .font(.system(size: 9, weight: .semibold)).monospacedDigit()
-                                    .foregroundStyle(u >= 90 ? Color.red : Color.secondary)
-                                    .fixedSize()
-                                    .frame(width: 0, alignment: .trailing)   // grows leftward from the icon's edge
-                                    .offset(x: -8)
-                            }
-                        }
                         .frame(maxWidth: .infinity, minHeight: 44)
                         .background {
                             if on {

@@ -152,6 +152,18 @@ struct SettingsView: View {
                     Text("Chats that need you (orange) and running chats (blue) sit at the top; every other chat is listed under Chats, newest first, with the chats a chat started folded under it as sub-chats. A red dot means a chat finished since you last opened it. Swipe right to mark read or unread, left to rename or delete. Deleting only removes a chat from Omni; it stays on the Mac and can be restored. Tool steps are the commands, file reads and searches a chat runs; with them off you see just the conversation. Suggest my next message has Claude Code guess what you'll say next after each reply (gray in the message box; swipe right to use it), one extra request on your Claude plan per reply, from the next message on.")
                 }
                 Section {
+                    Picker("Default assistant", selection: Binding(
+                        get: { app.defaultAssistant?.id ?? "" },
+                        set: { id in app.defaultAssistant = app.assistants.first { $0.id == id } })) {
+                        Text("None").tag("")
+                        ForEach(app.assistants) { Text($0.name).tag($0.id) }
+                        // Until the list has loaded.
+                        if let d = app.defaultAssistant, !app.assistants.contains(where: { $0.id == d.id }) { Text(d.name).tag(d.id) }
+                    }
+                } header: { Text("Assistants") } footer: {
+                    Text("The assistant icon shows the one you pick and opens it right away. To switch, tap its icon at the top right, then Select assistant. With None, the icon opens the list.")
+                }
+                Section {
                     LabeledContent("Mac", value: app.hostName)
                     LabeledContent("Connection", value: app.connected ? "Live" : "Reconnecting…")
                     TextField("Server address", text: $base)
@@ -179,6 +191,7 @@ struct SettingsView: View {
                 auth = try? await app.api?.get("/api/auth")
                 app.loggedIn = auth?.loggedIn
                 await app.loadMacSync()
+                if app.assistants.isEmpty { await app.loadAssistants() }
             }
         }
     }

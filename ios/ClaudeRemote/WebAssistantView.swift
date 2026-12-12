@@ -33,6 +33,8 @@ struct WebAssistantView: View {
                     AssistantIcon(a: a, size: 30)
                 }
             } menu: {
+                SelectAssistantMenu()
+                Divider()
                 if page?.web.canGoBack == true { Button("Previous page", systemImage: "arrow.uturn.backward") { page?.web.goBack() } }
                 Button("Reload", systemImage: "arrow.clockwise") { page?.web.reload() }
                 Button("Go to start", systemImage: "house") { page?.home() }
@@ -59,6 +61,8 @@ struct WebAssistantView: View {
             Text("Omni forgets this site's sign-in on this phone. Other assistants on the same site are signed out too.")
         }
         .edgeSwipeBack { dismiss() }
+        // For Select assistant, when this one was opened before the list had loaded.
+        .task { if app.assistants.isEmpty { await app.loadAssistants() } }
         .navigationTitle(whoName ?? a.name)
         .toolbar(.hidden, for: .navigationBar)
         .task {

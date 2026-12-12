@@ -27,8 +27,9 @@ struct MacSidebarHeader: View {
             }
             MacSidebarRow(icon: onAssistants ? "bubble.left.and.bubble.right" : "sparkles",
                           title: onAssistants ? "Chats" : "Assistants",
+                          assistant: onAssistants ? nil : app.defaultAssistant,
                           shortcut: onAssistants ? "⌘1" : "⌘2") {
-                withAnimation(.snappy(duration: 0.2)) { app.mainTab = onAssistants ? "chats" : "assistants" }
+                withAnimation(.snappy(duration: 0.2)) { app.tapTab(onAssistants ? "chats" : "assistants") }
             }
             MacSidebarRow(icon: app.connected ? "gearshape" : "exclamationmark.icloud", title: "Settings", shortcut: "⌘,") {
                 showSettings = true
@@ -47,7 +48,7 @@ struct MacSidebarHeader: View {
             // ⌘1 / ⌘2 jump between chats and assistants; ⌘F goes to search.
             Group {
                 Button("") { app.mainTab = "chats" }.keyboardShortcut("1", modifiers: .command)
-                Button("") { app.mainTab = "assistants" }.keyboardShortcut("2", modifiers: .command)
+                Button("") { app.tapTab("assistants") }.keyboardShortcut("2", modifiers: .command)
                 Button("") { app.mainTab = "chats"; searching.wrappedValue = true }.keyboardShortcut("f", modifiers: .command)
             }
             .opacity(0).accessibilityHidden(true)
@@ -189,6 +190,8 @@ struct UsageBar: View {
 struct MacSidebarRow: View {
     let icon: String
     let title: String
+    /// Shows this assistant's icon instead (the default one).
+    var assistant: AssistantInfo? = nil
     var shortcut: String? = nil
     let action: () -> Void
     @State private var hover = false
@@ -196,7 +199,10 @@ struct MacSidebarRow: View {
     var body: some View {
         Button(action: action) {
             HStack(spacing: 10) {
-                Image(systemName: icon).frame(width: 22)
+                Group {
+                    if let assistant { AssistantIcon(a: assistant, size: 20) } else { Image(systemName: icon) }
+                }
+                .frame(width: 22)
                 Text(title)
                 Spacer()
                 if let shortcut, hover { Text(shortcut).font(.caption).foregroundStyle(.tertiary) }
