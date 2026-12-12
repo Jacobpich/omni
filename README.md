@@ -32,7 +32,7 @@ Put **Omni** in Applications and open it.
 
 The chat list sits on the left and the open chat on the right. Return sends, Shift-Return starts a new line, and ⌘N starts a new chat.
 
-The chat list puts chats that need you and running chats on top, then every other chat, newest first. A chat that another chat started or forked (the Claude app's "start session" and hand-offs, a Codex fork) is folded under it as a sub-chat: click "3 sub-chats" to show them, newest first. A chat's place counts its sub-chats, so a busy sub-chat brings it up; a sub-chat that needs you or is running shows at the top instead, saying which chat started it.
+The chat list puts chats that need you and running chats on top, then every other chat, newest first. A chat that another chat started or forked (the Claude app's "start session" and hand-offs, a Codex fork) is folded under it as a sub-chat: click "3 sub-chats" to show them, newest first. A chat's time is its last message, tool or agent step (its sub-agents' included), not when its files were last written, and its place and the time on its row count its sub-chats too, so a busy sub-chat brings it up; a sub-chat that needs you or is running shows at the top instead, saying which chat started it.
 
 ### Several Claude accounts
 If this Mac runs Claude Code under more than one account (each with its own `CLAUDE_CONFIG_DIR`, say Personal and Work), turn on **Separate Claude accounts** in Omni Connect › Settings › AI tools and add each account's folder. Each one then gets its own tab, chats, sign-in and usage on the phone. It's off unless you turn it on; Apply restarts the server.

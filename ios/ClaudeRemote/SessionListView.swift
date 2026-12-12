@@ -60,6 +60,7 @@ struct SessionListView: View {
         var showFolder = true
         var divider = true               // the dotted line under it
         var foldBelow = false            // its "sub-chats" line comes right after it
+        var at: Double? = nil            // when it or its sub-chats last did something: its place, and the time shown
         var id: String { fold == nil ? s.id : "fold:" + s.id }
     }
     struct Fold { let count: Int; let unread: Int; let open: Bool }
@@ -67,8 +68,9 @@ struct SessionListView: View {
 
     /// Needs you, then Running, then one "Chats" list of everything else, newest first, on every tab. A chat that
     /// another chat started or forked sits under it, behind a "3 sub-chats" line (tap it to show them), and a chat's
-    /// place counts its sub-chats' activity, so a busy sub-chat brings the chat that started it up. A sub-chat that
-    /// needs you or is running shows on its own at the top, saying which chat started it.
+    /// place counts its sub-chats' activity, so a busy sub-chat brings the chat that started it up; the time on its
+    /// row is that same time, so the list always reads newest first. A sub-chat that needs you or is running shows
+    /// on its own at the top, saying which chat started it.
     private var groups: [ChatGroup] {
         let list = filtered
         let byId = Dictionary(list.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
@@ -77,13 +79,14 @@ struct SessionListView: View {
         var kids: [String: [ChatSummary]] = [:]
         for s in list { if let p = parent(s) { kids[p.id, default: []].append(s) } }
 
-        // Newest activity anywhere in a chat's family, the sub-chats up top included.
+        // Newest activity anywhere in a chat's family, the sub-chats up top included (the Mac works it out too).
         var latestCache: [String: Double] = [:]
         var visiting = Set<String>()
         func latest(_ s: ChatSummary) -> Double {
             if let v = latestCache[s.id] { return v }
-            guard visiting.insert(s.id).inserted else { return s.lastActivity ?? 0 }
-            let v = (kids[s.id] ?? []).reduce(s.lastActivity ?? 0) { max($0, latest($1)) }
+            let own = s.familyActivity ?? s.lastActivity ?? 0
+            guard visiting.insert(s.id).inserted else { return own }
+            let v = (kids[s.id] ?? []).reduce(own) { max($0, latest($1)) }
             latestCache[s.id] = v
             return v
         }
@@ -119,7 +122,7 @@ struct SessionListView: View {
             func add(_ s: ChatSummary, _ depth: Int, _ seen: Set<String>, parentFolder: String?) {
                 // On its own, a sub-chat says which chat started it; nested, it names its folder only if it differs.
                 let from = depth == 0 ? s.parentId.flatMap { $0 == s.id ? nil : app.session($0)?.displayTitle } : nil
-                out.append(Row(s: s, depth: depth, parentTitle: from, showFolder: depth == 0 || s.folderName != parentFolder))
+                out.append(Row(s: s, depth: depth, parentTitle: from, showFolder: depth == 0 || s.folderName != parentFolder, at: latest(s)))
                 let seen = seen.union([s.id])
                 let children = newestFirst(below(s).filter { !seen.contains($0.id) })
                 guard !children.isEmpty else { return }
@@ -320,7 +323,7 @@ struct SessionListView: View {
         let unread = app.isUnread(r.s)
         return Button { open(r.s.id) } label: {
             SessionRow(s: r.s, state: st, unread: unread, draft: app.drafts[r.s.id],
-                       showFolder: r.showFolder, parentTitle: r.parentTitle, foldBelow: r.foldBelow)
+                       showFolder: r.showFolder, parentTitle: r.parentTitle, foldBelow: r.foldBelow, at: r.at)
                 .padding(.leading, CGFloat(r.depth) * 18)
                 .contentShape(Rectangle())
         }
@@ -701,6 +704,7 @@ struct SessionRow: View {
     var showFolder = true
     var parentTitle: String? = nil   // a sub-chat listed away from the chat that started it
     var foldBelow = false            // its "sub-chats" line sits right under it
+    var at: Double? = nil            // when it (with its sub-chats) last did something; else its own last activity
 
     private var bold: Bool {
         if case .needsYou = state { return true }
@@ -754,10 +758,15 @@ struct SessionRow: View {
                         .font(.body.weight(bold ? .semibold : .medium))
                         .lineLimit(1)
                     Spacer(minLength: 6)
-                    if let d = s.lastDate {
-                        Text(d, format: .relative(presentation: .numeric, unitsStyle: .narrow))
-                            .font(.caption.weight(unread ? .semibold : .regular))
-                            .foregroundStyle(unread ? Color.primary : Color.secondary)
+                    if let ms = at ?? s.lastActivity, ms > 0 {
+                        // Worked out again every minute: a time formatted once keeps saying "8m ago" for as long
+                        // as the row isn't redrawn, hours later.
+                        TimelineView(.everyMinute) { _ in
+                            let d = Date(timeIntervalSince1970: ms / 1000)
+                            Text(min(d, Date()).formatted(.relative(presentation: .numeric, unitsStyle: .narrow)))
+                                .font(.caption.weight(unread ? .semibold : .regular))
+                                .foregroundStyle(unread ? Color.primary : Color.secondary)
+                        }
                     }
                 }
                 if s.live?.compacting == true, case .working = state {

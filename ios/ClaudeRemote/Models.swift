@@ -50,7 +50,8 @@ struct ChatSummary: Codable, Identifiable, Hashable {
     let id: String
     var title: String?
     var cwd: String?
-    var lastActivity: Double?
+    var lastActivity: Double?    // its last message, tool or agent step (ms), not when its files were last touched
+    var familyActivity: Double?  // the newest lastActivity of it and the chats it started (what the list goes by)
     var archived: Bool?
     var source: String?
     var model: String?

@@ -31,6 +31,7 @@ import { ForgeVoice, ForgeVoiceLine, refuseUpgrade } from './providers/voice.mjs
 import { claudeImages, imageRefs, readImage } from './providers/images.mjs';
 import { AgentTracker, AGENT_TOOLS, honestStatus } from './providers/subagents.mjs';
 import { sdkCompacting, compactInfo, cleanSummary, CompactTrail } from './providers/compact.mjs';
+import { claudeChatActivity, claudeTranscripts, addFamilyActivity } from './providers/activity.mjs';
 import { Terminals } from './providers/terminal.mjs';
 import { Workspace } from './providers/workspace.mjs';
 import { Simulators } from './providers/simulator.mjs';
@@ -399,6 +400,9 @@ async function sessionIndex(force = false) {
     const list = claude.concat(...others.map((l) => config.showTempChats ? l : l.filter((s) => !isTemp(s) || s.live)));
     list.sort((a, b) => (b.lastActivity || 0) - (a.lastActivity || 0));
     nameProjects(list);
+    // A sub-chat counts toward the chat that started it where the list shows them together.
+    const hidden = hiddenChats();
+    addFamilyActivity(list, (p, k) => !!p.archived === !!k.archived && !!hidden[p.id] === !!hidden[k.id]);
     indexCache = { at: Date.now(), list };
     return list;
   })();
@@ -408,17 +412,26 @@ async function claudeIndex() {
   const lists = await Promise.all(CLAUDE_ACCOUNTS.map((a) => listClaudeSessions(a, { includeProgrammatic: true })
     .then((l) => (Array.isArray(l) ? l : []).map((s) => ({ ...s, id: a.prefix + s.sessionId })))));
   const [desk, live] = [desktopRecords(), liveProcesses()];
+  // A chat's time is its last message, tool or agent step, from its transcript (providers/activity.mjs): not
+  // the file's modified time or the Claude app's lastActivityAt, which bookkeeping alone moves.
+  const files = new Map();
+  for (const a of CLAUDE_ACCOUNTS) for (const [raw, f] of claudeTranscripts(a.projectsDir)) files.set(a.prefix + raw, f);
+  const said = new Map(); // chat id -> its time from the transcript, when that tells
+  const saidAt = (id) => {
+    if (!said.has(id)) said.set(id, claudeChatActivity(files.get(id), live.has(id) || (runners.get(id) && !runners.get(id).closed)));
+    return said.get(id);
+  };
   const byId = new Map();
   for (const s of lists.flat()) {
     byId.set(s.id, {
       id: s.id, title: s.customTitle || s.summary || s.firstPrompt || 'Untitled', cwd: s.cwd,
-      lastActivity: s.lastModified, createdAt: s.createdAt, archived: !!s.archived, source: 'cli', branch: s.gitBranch,
+      lastActivity: saidAt(s.id) ?? s.lastModified, createdAt: s.createdAt, archived: !!s.archived, source: 'cli', branch: s.gitBranch,
     });
   }
   for (const [id, d] of desk) {
     const base = byId.get(id) || { id };
     byId.set(id, { ...base, id, title: d.title || base.title, cwd: d.cwd || base.cwd, archived: d.archived,
-      lastActivity: Math.max(d.lastActivity || 0, base.lastActivity || 0), createdAt: d.createdAt || base.createdAt,
+      lastActivity: saidAt(id) ?? Math.max(d.lastActivity || 0, base.lastActivity || 0), createdAt: d.createdAt || base.createdAt,
       source: 'desktop', model: d.model, effort: d.effort, permissionMode: d.permissionMode,
       preview: d.preview, outcome: d.outcome, needsAction: d.needsAction, seenAt: d.seenAt, turnEndAt: d.turnEndAt });
   }
@@ -437,7 +450,7 @@ async function claudeIndex() {
   }
   for (const [id, r] of Object.entries(remoteState.sessions)) {
     if (!accountOf(id)) continue;   // an account no longer in config.json
-    const base = byId.get(id) || { id, cwd: r.cwd, lastActivity: r.createdAt, createdAt: r.createdAt };
+    const base = byId.get(id) || { id, cwd: r.cwd, lastActivity: saidAt(id) ?? r.createdAt, createdAt: r.createdAt };
     byId.set(id, { ...base, title: r.title || base.title, source: base.source === 'desktop' ? 'desktop' : 'remote', model: base.model || r.model, effort: base.effort || r.effort || undefined });
   }
   const list = [];
