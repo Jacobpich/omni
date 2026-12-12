@@ -97,7 +97,7 @@ struct CompactDivider: View {
                             .font(.footnote)
                             .foregroundStyle(.secondary)
                             .textSelection(.enabled)
-                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .exactWidth()
                     }
                     .frame(maxHeight: 360)
                 }

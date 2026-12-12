@@ -148,6 +148,7 @@ struct ApprovalCard: View {
                         }
                     }
                 }
+                .exactWidth()
             }
             .frame(maxHeight: 340)
             HStack {
@@ -232,6 +233,7 @@ struct ApprovalCard: View {
                         VStack(alignment: .leading, spacing: 12) {
                             ForEach(fields, id: \.key) { f in formField(f.key, f.schema) }
                         }
+                        .exactWidth()
                     }
                     .frame(maxHeight: 340)
                 }
@@ -369,7 +371,7 @@ private struct FitOrScroll<Content: View>: View {
 
     var body: some View {
         ScrollView {
-            content.onGeometryChange(for: CGFloat.self) { $0.size.height } action: { height = $0 }
+            content.exactWidth().onGeometryChange(for: CGFloat.self) { $0.size.height } action: { height = $0 }
         }
         .frame(height: min(max(height, 1), maxHeight))
         .scrollBounceBehavior(.basedOnSize)
