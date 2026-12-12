@@ -1111,6 +1111,12 @@ async function deliverWaiting() {
     const live = liveProcesses();
     for (const [id, list] of [...waitingMsgs]) {
       if (!list.length) { waitingMsgs.delete(id); continue; }
+      // A Codex or Forge chat: it goes once the program that has it open lets go of it.
+      const rt = route(id);
+      if (rt) {
+        if (!(await heldElsewhere(rt))) await sendProviderWaiting(id, rt);
+        continue;
+      }
       // Claude Code's own status: 'busy' while it works, 'waiting' on a prompt in the Mac app.
       const st = live.get(id)?.status;
       if (st === 'busy' || st === 'waiting') continue;
@@ -1148,6 +1154,63 @@ async function sendWaiting(id, stopMac) {
     console.log(`chat ${id}: ${list.length} waiting message${list.length > 1 ? 's' : ''} couldn't be sent: ${message}`);
     failedMsgs.set(id, [...(failedMsgs.get(id) || []), ...list.map((q) => ({ ...q, error: message }))]);
     return message;
+  } finally {
+    starting.delete(id); release();
+    emitWaiting(id);
+    indexCache.at = 0; scheduleSessionsEvent();
+  }
+}
+
+// Codex and Forge let only one program write a chat. One open in the Codex app (or a terminal Codex) refuses
+// Omni until that program lets go of it, which Codex does about a minute after the app stops showing the chat.
+// A message sent meanwhile waits in the same queue as Claude's and goes by itself then.
+const isHeld = (e) => e?.status === 409 && e.body?.locked === true;
+
+/// Whether another program on the Mac has the chat open (not Omni's own runner).
+async function heldElsewhere(rt) {
+  const r = rt.p.runners?.get(rt.raw);
+  if (r && !r.closed) return false;
+  const locks = await rt.p.lockMap?.().catch(() => null);
+  return !!locks?.has(rt.raw);
+}
+
+/// Lines a Codex or Forge message up to go once the chat is free; the reply the phone gets for it.
+function queueForProvider(id, b) {
+  const q = { qid: crypto.randomUUID(), text: b.text || '', images: b.images || [], at: Date.now(), model: b.model, effort: b.effort, permissionMode: b.permissionMode };
+  waitingMsgs.set(id, [...(waitingMsgs.get(id) || []), q]);
+  emitWaiting(id);
+  watchWaiting();
+  return { id, waiting: true, qid: q.qid };
+}
+
+/**
+ * Sends a Codex or Forge chat's waiting messages, in order. Still held by another program: they stay waiting
+ * and `{ held }` says why. Another failure moves them to the failed list. null when they all went.
+ */
+async function sendProviderWaiting(id, rt) {
+  while (starting.has(id)) await starting.get(id);
+  const list = waitingMsgs.get(id) || [];
+  if (!list.length) return null;
+  let release; starting.set(id, new Promise((r) => { release = r; }));
+  waitingMsgs.delete(id);
+  let sent = 0;
+  try {
+    for (const q of list) {
+      await rt.p.send(rt.raw, { text: q.text, images: q.images, model: q.model, effort: q.effort, permissionMode: q.permissionMode });
+      sent++;
+    }
+    return null;
+  } catch (e) {
+    const rest = list.slice(sent);
+    if (isHeld(e)) {
+      waitingMsgs.set(id, [...rest, ...(waitingMsgs.get(id) || [])]);
+      watchWaiting();
+      return { held: e.body.message };
+    }
+    const message = e?.body?.message || e?.body?.error || e?.message || String(e);
+    console.log(`chat ${id}: ${rest.length} waiting message${rest.length > 1 ? 's' : ''} couldn't be sent: ${message}`);
+    failedMsgs.set(id, [...(failedMsgs.get(id) || []), ...rest.map((q) => ({ ...q, error: message }))]);
+    return { error: message };
   } finally {
     starting.delete(id); release();
     emitWaiting(id);
@@ -1926,7 +1989,25 @@ code{word-break:break-all;font-size:12px;color:#a29f94;display:block;max-width:3
     const { p: pv, raw } = rt;
     if (!action && req.method === 'GET') {
       const out = await pv.read(raw, Number(url.searchParams.get('limit')), url.searchParams.get('before'));
-      return send(res, 200, { ...out, session: out.session && { ...out.session, ...picks(id) } });
+      return send(res, 200, { ...out, session: out.session && { ...out.session, ...picks(id) }, waiting: waitingList(id) });
+    }
+    if (action === 'waiting' && req.method === 'POST') {
+      // { qid, do: 'cancel' } (or 'dismiss') drops one. 'now' and 'retry' try to send at once; while the Codex
+      // app still has the chat open they keep waiting (409 says why), as nothing here can take it from the app.
+      const b = await body(req);
+      if (b.do === 'cancel' || b.do === 'dismiss') {
+        dropWaiting(id, b.qid);
+        emitWaiting(id);
+        return send(res, 200, { ok: true });
+      }
+      if (b.do === 'now' || b.do === 'retry') {
+        if (b.do === 'retry' && !requeueFailed(id, b.qid)) return send(res, 404, { error: 'That message is gone.' });
+        if (b.do === 'now') requeueFailed(id);
+        const out = await sendProviderWaiting(id, rt);
+        if (out?.held) return send(res, 409, { error: 'busy', locked: true, message: `${out.held.split(' on your Mac has this chat open')[0]} still has this chat open on your Mac. Your message goes by itself about a minute after you close it there.` });
+        return out?.error ? send(res, 500, { error: out.error }) : send(res, 200, { ok: true });
+      }
+      return send(res, 400, { error: 'Unknown action' });
     }
     if (action === 'send' && req.method === 'POST') {
       const b = await body(req);
@@ -1936,9 +2017,19 @@ code{word-break:break-all;font-size:12px;color:#a29f94;display:block;max-width:3
       // The model picked for this chat goes with every message (Codex sets it on each turn).
       if (!b.fork) { rememberModel(id, b.model); rememberEffort(id, { effort: b.effort }); b.model ||= chatModels()[id]; }
       b.effort = cleanEffort(b.effort) || chatEfforts()[id];
+      const queue = !b.fork && b.wait !== false;
+      const remember = (sid) => { if (b.clientId) { seenClientIds.set(b.clientId, sid); if (seenClientIds.size > 500) seenClientIds.delete(seenClientIds.keys().next().value); } };
+      // Earlier messages still waiting for this chat: this one lines up behind them.
+      if (queue && waitingMsgs.get(id)?.length) { remember(id); return send(res, 200, queueForProvider(id, b)); }
       let release; starting.set(id, new Promise((r) => { release = r; }));
       try {
-        const r = await pv.send(raw, b);
+        let r;
+        try { r = await pv.send(raw, b); } catch (e) {
+          // Open in the Codex app or a terminal Codex: it waits here and goes once that lets go of the chat,
+          // instead of an error asking to close it there.
+          if (queue && isHeld(e)) { remember(id); return send(res, 200, queueForProvider(id, b)); }
+          throw e;
+        }
         if (b.fork) rememberEffort(r.id, { effort: b.effort });
         if (b.clientId) { seenClientIds.set(b.clientId, r.id); if (seenClientIds.size > 500) seenClientIds.delete(seenClientIds.keys().next().value); }
         indexCache.at = 0; emit('sessions', {});

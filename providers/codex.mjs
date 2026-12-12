@@ -13,6 +13,7 @@ import { codexRequest } from './decisions.mjs';
 import { ProjectIndex, projectFields } from './codex-projects.mjs';
 import { CodexHistory } from './codex-history.mjs';
 import { effortChoice, fitEffort } from './effort.mjs';
+import { TurnWatch } from './turns.mjs';
 export { normalizeTurn } from './codex-history.mjs';
 
 const CODEX_HOME = process.env.CODEX_HOME || path.join(HOME, '.codex');
@@ -239,6 +240,7 @@ export class CodexProvider {
     this.listAt = 0;
     this.listing = null;
     this.locks = { at: 0, map: new Map(), running: null };
+    this.turns = new TurnWatch();   // whether a chat open in another program is mid-turn, from its file
     this.cmdCache = new Map();
     this.parents = new Map();   // threadId -> the thread it was forked or spawned from (or null)
     this.extra = new Map();     // threads read on their own (sub-agents' threads), which the chat list leaves out
@@ -301,9 +303,11 @@ export class CodexProvider {
   }
 
   async summaries(locks) {
-    if (!this.threads.size) return [];
-    const projects = await codexProjects(this.home);
-    return [...this.threads.values()].map((t) => this.summary(t, locks, projects));
+    const threads = [...this.threads.values()];
+    const projects = threads.length ? await codexProjects(this.home) : [];
+    const list = threads.map(t => this.summary(t, locks, projects));
+    this.turns.keep(new Set(threads.filter(t => locks.has(t.id)).map(t => t.path)));
+    return list;
   }
 
   summary(t, locks, projects) {
@@ -312,9 +316,14 @@ export class CodexProvider {
     if (r && !r.closed) live = { owner: 'remote', status: r.pending.size ? 'needs_you' : r.state, ...(r.compacting ? { compacting: true } : {}) };
     else if (locks.has(t.id)) {
       const h = locks.get(t.id);
-      let recent = false;
-      try { recent = t.path && Date.now() - fs.statSync(t.path).mtimeMs < 8000; } catch {}
-      live = { owner: h.app ? `${this.id}-app` : 'cli', status: recent ? 'running' : 'idle', pid: h.pid };
+      // Open in the Codex app or a terminal: running while its file says a turn is going. Only a file that
+      // never says falls back to a write in the last 8 s (quiet thinking or a long command isn't "finished").
+      let running = this.turns.open(t.path);
+      if (running === null) {
+        running = false;
+        try { running = !!t.path && Date.now() - fs.statSync(t.path).mtimeMs < 8000; } catch {}
+      }
+      live = { owner: h.app ? `${this.id}-app` : 'cli', status: running ? 'running' : 'idle', pid: h.pid };
     }
     const src = typeof t.source === 'string' ? t.source : Object.keys(t.source || {})[0] || '';
     const source = /^claude[-_]remote$/.test(t.originator || '') ? 'remote' : src === 'vscode' || /desktop/i.test(t.originator || '') ? 'app' : src === 'exec' ? 'exec' : src === 'cli' ? 'cli' : src || this.id;

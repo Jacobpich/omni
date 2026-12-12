@@ -328,7 +328,10 @@ final class ChatModel {
         do {
             let _: OKResponse = try await api.post("/api/sessions/\(id)/waiting", body)
         } catch {
+            // Why it's still waiting (Codex still has the chat open on the Mac): the message stays queued, so
+            // no "send as a separate copy" here.
             notice = error.localizedDescription
+            noticeCanFork = false
         }
     }
 

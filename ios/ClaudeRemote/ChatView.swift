@@ -77,7 +77,7 @@ private struct ChatContent: View {
                 BackgroundStatusRow(text: w, agents: chat.runningAgents) { agentSheet = $0 }
             }
             ForEach(chat.waiting) { w in
-                WaitingRow(message: w, appTitle: chat.appTitle) {
+                WaitingRow(message: w, appTitle: chat.appTitle, heldByApp: chat.appId == "codex" || chat.appId == "forge") {
                     Task { await chat.waitingAction("now") }
                 } retry: {
                     Task { await chat.waitingAction("retry", qid: w.qid) }
@@ -415,10 +415,14 @@ extension ScrollGeometry {
 }
 
 /// Your message waiting on the Mac for the chat's turn there to end. Send now stops that turn and sends it.
+/// A Codex or Forge chat waits instead for the program that has it open on the Mac (the Codex app) to let go:
+/// nothing here can stop that, so it offers Try now, which sends if the chat is free and otherwise says why.
 /// One that couldn't be sent is no longer waiting: it says why, with Retry and Dismiss, and keeps its text.
 private struct WaitingRow: View {
     let message: WaitingMessage
     let appTitle: String
+    /// Waiting for another program to let go of the chat (Codex, Forge), not for a Claude turn to end.
+    var heldByApp = false
     var sendNow: () -> Void
     var retry: () -> Void
     var cancel: () -> Void
@@ -438,12 +442,16 @@ private struct WaitingRow: View {
                         .background(Color(.secondarySystemFill), in: RoundedRectangle(cornerRadius: 20, style: .continuous))
                         .opacity(0.6)
                 }
-                Text(message.didFail ? "Couldn't send: \(message.error ?? "unknown error")" : "Sends when \(appTitle) finishes on the Mac")
+                Text(message.didFail ? "Couldn't send: \(message.error ?? "unknown error")" : caption)
                     .font(.caption2).foregroundStyle(message.didFail ? Color.red : Color.secondary)
+                    .multilineTextAlignment(.trailing)
                 HStack(spacing: 14) {
                     if message.didFail {
                         Button("Dismiss", role: .destructive, action: cancel)
                         Button("Retry", action: retry).bold()
+                    } else if heldByApp {
+                        Button("Cancel", role: .destructive, action: cancel)
+                        Button("Try now", action: sendNow).bold()
                     } else {
                         Button("Cancel", role: .destructive, action: cancel)
                         Button("Send now") { confirming = true }.bold()
@@ -460,6 +468,10 @@ private struct WaitingRow: View {
         } message: {
             Text("\(appTitle) is still working on this chat on the Mac. Sending now stops that and sends your message.")
         }
+    }
+
+    private var caption: String {
+        heldByApp ? "Sends by itself when \(appTitle) on the Mac lets go of this chat" : "Sends when \(appTitle) finishes on the Mac"
     }
 }
 
