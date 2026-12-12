@@ -1,6 +1,13 @@
 import SwiftUI
 
 extension Color {
+    /// Your own messages: a slate-navy bubble (like the Claude app's) that stands apart from the replies,
+    /// which sit as plain text on the black background.
+    static let userBubble = Color(UIColor { t in
+        t.userInterfaceStyle == .dark ? UIColor(red: 0.125, green: 0.153, blue: 0.212, alpha: 1)
+                                      : UIColor(red: 0.886, green: 0.918, blue: 0.965, alpha: 1)
+    })
+
     /// One color per app, for small status touches.
     static func app(_ id: String) -> Color {
         switch id {

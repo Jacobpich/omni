@@ -192,17 +192,18 @@ private struct ChatContent: View {
         .modifier(AttachmentDrop(attachments: attachments))
         .navigationBarTitleDisplayMode(.inline)
         #if targetEnvironment(macCatalyst)
-        // A solid dark-grey bar behind the chat name and model, so they read clearly over the scrolling chat.
-        .toolbarBackground(Color(uiColor: UIColor { $0.userInterfaceStyle == .dark ? UIColor(white: 0.09, alpha: 1) : UIColor(white: 0.95, alpha: 1) }), for: .navigationBar)
-        .toolbarBackground(.visible, for: .navigationBar)
+        .macTitleBar()
         #endif
         .toolbar {
+            #if !targetEnvironment(macCatalyst)
+            // Mac: nothing up there; the name is in the sidebar and the model in the message box.
             ToolbarItem(placement: .principal) {
                 VStack(spacing: 0) {
                     Text(title).font(.subheadline.bold()).lineLimit(1)
                     Text(subtitle).font(.caption2).foregroundStyle(.secondary).lineLimit(1)
                 }
             }
+            #endif
             ToolbarItemGroup(placement: .topBarTrailing) {
                 // Forge chats: call Aster on Forge's voice line, when the Mac has one.
                 if chat.appId == "forge", app.provider("forge")?.voice == true {
@@ -490,7 +491,7 @@ struct MessageRow: View {
         switch item.kind {
         case "user":
             HStack {
-                Spacer(minLength: 56)
+                Spacer(minLength: 44)
                 VStack(alignment: .trailing, spacing: 6) {
                     if !photos.isEmpty {
                         SentPictures(pictures: photos.map { .local($0) })
@@ -504,9 +505,9 @@ struct MessageRow: View {
                     }
                     if let t = item.text, !t.isEmpty {
                         Text(t).textSelection(.enabled)
-                            .lineSpacing(3)
-                            .padding(.horizontal, 16).padding(.vertical, 11)
-                            .background(Color(.secondarySystemFill), in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+                            .lineSpacing(4)
+                            .padding(.horizontal, 18).padding(.vertical, 13)
+                            .background(Color.userBubble, in: RoundedRectangle(cornerRadius: 22, style: .continuous))
                     }
                     if item.pending {
                         Text("Sending…").font(.caption2).foregroundStyle(.secondary)
@@ -515,7 +516,7 @@ struct MessageRow: View {
                 .opacity(item.pending ? 0.6 : 1)
                 .animation(.easeOut(duration: 0.2), value: item.pending)
             }
-            .padding(.top, 10)          // a little air above each of your messages, so turns read apart
+            .padding(.top, 14).padding(.bottom, 6)   // air around each of your messages, so turns read apart
         case "assistant":
             MarkdownView(text: item.text ?? "")
         case "image":
