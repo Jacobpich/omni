@@ -588,19 +588,6 @@ struct SessionListView: View {
                     .buttonStyle(.plain)
                     .glassCircle()
                     .accessibilityLabel("Search chats")
-                    // A shell on the Mac, when its Omni has Terminal.
-                    if app.terminalAllowed != nil {
-                        TerminalMenuButton {
-                            Image(systemName: "apple.terminal")
-                                .font(.system(size: 16, weight: .semibold))
-                                .foregroundStyle(Color.primary)
-                                .frame(width: 46, height: 46)
-                                .contentShape(Circle())
-                        }
-                        .buttonStyle(.plain)
-                        .glassCircle()
-                        .accessibilityLabel("Terminal")
-                    }
                 }
             }
         }

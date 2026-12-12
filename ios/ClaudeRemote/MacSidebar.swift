@@ -30,7 +30,6 @@ struct MacSidebarHeader: View {
                           shortcut: onAssistants ? "⌘1" : "⌘2") {
                 withAnimation(.snappy(duration: 0.2)) { app.mainTab = onAssistants ? "chats" : "assistants" }
             }
-            if app.terminalAllowed != nil { MacTerminalRows() }
             MacSidebarRow(icon: app.connected ? "gearshape" : "exclamationmark.icloud", title: "Settings", shortcut: "⌘,") {
                 showSettings = true
             }

@@ -988,10 +988,15 @@ function hideNotice() { $('#notice').classList.add('hidden'); }
 $('#stopBtn').onclick = () => S.current && api(`/api/sessions/${enc(S.current.id)}/interrupt`, { body: {} }).catch(() => {});
 $('#menuBtn').onclick = (e) => {
   e.stopPropagation();
+  // Terminal opens only from a chat: a new one in its folder, or one already open on the Mac.
   $('#termHereBtn').classList.toggle('hidden', !T.supported || !S.current?.cwd);
+  const showList = () => $('#termListBtn').classList.toggle('hidden', !T.supported || !T.list.length);
+  showList();
   $('#chatMenu').classList.toggle('hidden');
+  if (T.supported && !$('#chatMenu').classList.contains('hidden')) loadTerminals().then(showList);
 };
 $('#termHereBtn').onclick = () => { $('#chatMenu').classList.add('hidden'); if (S.current?.cwd) openTerminal(S.current.cwd); };
+$('#termListBtn').onclick = () => { $('#chatMenu').classList.add('hidden'); pickTerminal(); };
 document.addEventListener('click', (e) => {
   const b = e.target.closest('.codebox .copy');
   if (!b) return;
@@ -1369,17 +1374,15 @@ async function loadTerminals() {
     const d = await api('/api/terminals', { quiet: true });
     Object.assign(T, { supported: true, allowed: !!d.allowed, list: d.terminals || [], folder: d.folder || d.home || '' });
   } catch (e) { if (e.status === 404) T.supported = false; }
-  $('#termBtn').classList.toggle('hidden', !T.supported);
   return T;
 }
 
-$('#termBtn').onclick = async () => {
+// The terminals open on the Mac, from a chat's menu: pick one to go back to it.
+async function pickTerminal() {
   await loadTerminals();
-  if (!T.list.length) return openTerminal(T.folder);
-  openSheet(`<h3>Terminals</h3>
+  if (!T.list.length) return;
+  openSheet(`<h3>Open on the Mac</h3>
     <div class="term-pick" id="tPick">
-      <button data-new="1"><span>New Terminal</span><span class="sub">${esc(shortPath(T.folder))}</span></button>
-      <div class="group-h">Open on the Mac</div>
       ${T.list.map((t) => `<button data-id="${esc(t.id)}"><span>${esc(t.command || 'Terminal')}</span><span class="sub">${esc(shortPath(t.cwd))}</span></button>`).join('')}
     </div>
     <div class="btns"><button id="tCancel">Cancel</button></div>`);
@@ -1387,9 +1390,9 @@ $('#termBtn').onclick = async () => {
   $('#tPick').onclick = (e) => {
     const b = e.target.closest('button'); if (!b) return;
     closeSheet();
-    if (b.dataset.new) openTerminal(T.folder); else showTerminal(b.dataset.id);
+    showTerminal(b.dataset.id);
   };
-};
+}
 
 async function openTerminal(cwd) {
   const size = termSize();

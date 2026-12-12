@@ -233,10 +233,22 @@ private struct ChatContent: View {
                     Button("Copy chat ID", systemImage: "doc.on.doc") {
                         UIPasteboard.general.string = chat.id.replacingOccurrences(of: #"^(codex|forge|claude-[\w-]+):"#, with: "", options: .regularExpression)
                     }
-                    // A shell on the Mac in this chat's folder.
-                    if app.terminalAllowed != nil, let cwd = chat.summary?.cwd ?? app.session(chat.id)?.cwd, !cwd.isEmpty {
-                        Button("Open Terminal Here", systemImage: "apple.terminal") {
-                            Task { await app.openTerminal(in: cwd) }
+                    // Terminal opens only from a chat: a shell on the Mac in this chat's folder, or one already open there.
+                    if app.terminalAllowed != nil {
+                        if let cwd = chat.summary?.cwd ?? app.session(chat.id)?.cwd, !cwd.isEmpty {
+                            Button("Open Terminal Here", systemImage: "apple.terminal") {
+                                Task { await app.openTerminal(in: cwd) }
+                            }
+                        }
+                        if !app.terminals.isEmpty {
+                            Menu("Open Terminals", systemImage: "apple.terminal.on.rectangle") {
+                                ForEach(app.terminals) { t in
+                                    Button { app.showTerminal(t.id) } label: {
+                                        Text(t.title)
+                                        Text(t.shortFolder)
+                                    }
+                                }
+                            }
                         }
                     }
                     if chat.appId == "claude" {

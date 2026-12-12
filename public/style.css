@@ -220,7 +220,6 @@ button.typing.bg-agents:hover { color: var(--text); }
 /* terminal (xterm.js draws the screen) */
 :root { --term-bg: #13120f; --term-fg: #ecebe6; }
 @media (prefers-color-scheme: light) { :root { --term-bg: #fbfaf6; --term-fg: #1f1e1a; } }
-.term-btn { font: 600 15px/1 ui-monospace, Menlo, monospace; }
 .term { flex: 1; display: flex; flex-direction: column; min-height: 0; position: relative; background: var(--term-bg); }
 .term-screen { flex: 1; min-height: 0; padding: 6px 4px 0 8px; overflow: hidden; }
 .term-screen .xterm { height: 100%; }
@@ -237,7 +236,6 @@ button.typing.bg-agents:hover { color: var(--text); }
 .term-pick button { border: none; border-bottom: 1px solid var(--line); border-radius: 0; background: transparent; text-align: left; padding: 10px 12px; display: grid; gap: 1px; }
 .term-pick button:last-child { border-bottom: none; }
 .term-pick button .sub { font-size: 12.5px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.term-pick .group-h { padding: 10px 12px 4px; }
 
 /* phone */
 @media (max-width: 760px) {

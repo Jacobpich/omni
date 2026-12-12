@@ -67,7 +67,7 @@ The app bundles Node and the server, but **not** Claude Code: it uses the Claude
 - Approve or deny tool use, answer questions, approve plans and fill in what an MCP tool asks for, from the phone. Waiting chats show in the list's Needs you group.
 - With Settings › Notifications › Also prompts from the Mac's Claude app on, prompts from Claude chats in the Mac app or a terminal show in Omni too (Omni adds a hook to Claude Code's settings).
 - Stop a running turn. Chat with local models and web assistants.
-- Open a terminal on the Mac: your login shell, in a chat's folder (••• › Open Terminal Here) or from the terminal button. Interactive programs work (vim, top, claude). A shell keeps running about 30 minutes after you leave it, so you can come back to it, scrollback and all. Omni for Mac lists open terminals in its sidebar, and the web page has one too.
+- Open a terminal on the Mac from a chat: your login shell, in the chat's folder (••• › Open Terminal Here). Interactive programs work (vim, top, claude). A shell keeps running about 30 minutes after you leave it, so you can come back to it, scrollback and all, from any chat's ••• › Open Terminals.
 
 ## Run the server without the Mac app
 For development you can run the server directly with your own Node:
