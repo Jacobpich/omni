@@ -275,12 +275,19 @@ struct ViewerStart: Identifiable {
 
 // MARK: - Full screen
 
-/// A chat's pictures full screen: swipe between them, pinch or double-tap to zoom, share.
+/// A chat's pictures full screen: swipe between them, pinch or double-tap to zoom, share, and drag one down to put
+/// them away (as in Photos and Messages).
 struct ChatImageViewer: View {
     let pictures: [ChatPicture]
     @State private var index: Int
     @State private var loaded: [Int: UIImage] = [:]
     @State private var failed: Set<Int> = []
+    /// How far the picture has been dragged to put it away, and the point of it under the finger.
+    @State private var pull: CGSize = .zero
+    @State private var pullAnchor: UnitPoint = .center
+    /// Let go far enough down: on its way off the screen.
+    @State private var closing = false
+    @State private var height: CGFloat = 800
     @Environment(AppModel.self) private var app
     /// Puts the picture away (asking the system to dismiss it does nothing on the Mac).
     private let close: () -> Void
@@ -291,10 +298,13 @@ struct ChatImageViewer: View {
         _index = State(initialValue: min(max(0, start), max(0, pictures.count - 1)))
     }
 
+    /// 0 at rest, 1 once the picture is dragged far enough down that the chat shows through completely.
+    private var fade: CGFloat { closing ? 1 : min(1, max(0, pull.height) / 300) }
+
     var body: some View {
         TabView(selection: $index) {
             ForEach(pictures.indices, id: \.self) { i in
-                ZoomableImage(image: loaded[i])
+                ZoomableImage(image: loaded[i], onPull: pulled, onLetGo: letGo)
                     .overlay {
                         if loaded[i] == nil {
                             if failed.contains(i) {
@@ -304,13 +314,17 @@ struct ChatImageViewer: View {
                             }
                         }
                     }
+                    // Follows the finger, a little smaller the further down it goes.
+                    .scaleEffect(i == index ? 1 - 0.25 * fade : 1, anchor: pullAnchor)
+                    .offset(i == index ? pull : .zero)
                     .tag(i)
                     .task { await load(i) }
             }
         }
         .tabViewStyle(.page(indexDisplayMode: pictures.count > 1 ? .always : .never))
-        .background(Color.black.ignoresSafeArea())
+        .background(Color.black.opacity(1 - fade).ignoresSafeArea())
         .ignoresSafeArea()
+        .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { height = $0 }
         .overlay(alignment: .top) {
             HStack {
                 Button { close() } label: {
@@ -338,8 +352,40 @@ struct ChatImageViewer: View {
             .foregroundStyle(.primary)
             .padding(.horizontal, 16)
             .padding(.top, 8)
+            // Out of the way as soon as the picture is dragged.
+            .opacity(1 - min(1, fade * 3))
         }
+        .allowsHitTesting(!closing)
+        // The chat shows through as the black fades.
+        .presentationBackground(.clear)
         .environment(\.colorScheme, .dark)
+    }
+
+    /// The picture is being dragged (it isn't zoomed in): it follows the finger.
+    private func pulled(_ moved: CGSize, _ anchor: UnitPoint) {
+        guard !closing else { return }
+        pullAnchor = anchor
+        pull = moved
+    }
+
+    /// Let go far enough down, or flicked down, the picture goes off the bottom and the viewer closes;
+    /// otherwise it springs back.
+    private func letGo(_ moved: CGSize, _ speed: CGSize) {
+        guard !closing else { return }
+        guard speed.height > 700 || (moved.height > 110 && speed.height > -300) else {
+            withAnimation(.snappy(duration: 0.3)) { pull = .zero }
+            return
+        }
+        let duration = min(0.28, max(0.12, Double((height - moved.height) / max(speed.height, 1500))))
+        withAnimation(.easeOut(duration: duration)) {
+            closing = true
+            pull = CGSize(width: moved.width, height: height)
+        } completion: {
+            // Already off the screen: no slide down as well.
+            var t = Transaction()
+            t.disablesAnimations = true
+            withTransaction(t) { close() }
+        }
     }
 
     private func load(_ i: Int) async {
@@ -356,15 +402,30 @@ struct ChatImageViewer: View {
 }
 
 /// A picture that fits the screen and zooms with a pinch or a double tap (UIKit's scroll view does this best).
+/// While it isn't zoomed in, dragging it down tells `onPull` how far it has moved (and the point of it held, 0–1
+/// across), and letting go tells `onLetGo` how far and how fast (points a second).
 struct ZoomableImage: UIViewRepresentable {
     let image: UIImage?
+    var onPull: (CGSize, UnitPoint) -> Void = { _, _ in }
+    var onLetGo: (CGSize, CGSize) -> Void = { _, _ in }
+
     func makeUIView(context: Context) -> ZoomingImageView { ZoomingImageView() }
-    func updateUIView(_ view: ZoomingImageView, context: Context) { view.show(image) }
+    func updateUIView(_ view: ZoomingImageView, context: Context) {
+        view.show(image)
+        view.onPull = onPull
+        view.onLetGo = onLetGo
+    }
 }
 
 final class ZoomingImageView: UIScrollView, UIScrollViewDelegate {
     private let imageView = UIImageView()
     private var laidOut: CGSize = .zero
+    var onPull: (CGSize, UnitPoint) -> Void = { _, _ in }
+    var onLetGo: (CGSize, CGSize) -> Void = { _, _ in }
+    /// One finger dragging the picture down, to put it away.
+    private let pull = UIPanGestureRecognizer()
+    private let pullRules = PullRules()
+    private var pullAnchor = UnitPoint.center
 
     override init(frame: CGRect) {
         super.init(frame: frame)
@@ -381,8 +442,41 @@ final class ZoomingImageView: UIScrollView, UIScrollViewDelegate {
         let tap = UITapGestureRecognizer(target: self, action: #selector(doubleTapped(_:)))
         tap.numberOfTapsRequired = 2
         addGestureRecognizer(tap)
+        pull.addTarget(self, action: #selector(pulled(_:)))
+        pull.maximumNumberOfTouches = 1
+        pull.delegate = pullRules
+        addGestureRecognizer(pull)
     }
     required init?(coder: NSCoder) { fatalError("not used") }
+
+    /// The drag to put the picture away starts only while it isn't zoomed in (zoomed, a drag moves around it),
+    /// and only downwards (sideways goes to the next picture).
+    override func gestureRecognizerShouldBegin(_ g: UIGestureRecognizer) -> Bool {
+        guard g === pull else { return super.gestureRecognizerShouldBegin(g) }
+        guard zoomScale <= minimumZoomScale + 0.01, !isZooming, !isZoomBouncing else { return false }
+        let t = pull.translation(in: self)
+        return t.y > abs(t.x)
+    }
+
+    @objc private func pulled(_ g: UIPanGestureRecognizer) {
+        // Measured on the window: this view moves with the finger.
+        let t = g.translation(in: nil), v = g.velocity(in: nil)
+        switch g.state {
+        case .began:
+            let p = g.location(in: nil), f = convert(bounds, to: nil)
+            pullAnchor = f.width > 0 && f.height > 0
+                ? UnitPoint(x: (p.x - t.x - f.minX) / f.width, y: (p.y - t.y - f.minY) / f.height) : .center
+            onPull(CGSize(width: t.x, height: t.y), pullAnchor)
+        case .changed:
+            onPull(CGSize(width: t.x, height: t.y), pullAnchor)
+        case .ended:
+            onLetGo(CGSize(width: t.x, height: t.y), CGSize(width: v.x, height: v.y))
+        case .cancelled, .failed:
+            onLetGo(.zero, .zero)   // springs back
+        default:
+            break
+        }
+    }
 
     func show(_ image: UIImage?) {
         guard imageView.image !== image else { return }
@@ -423,5 +517,18 @@ final class ZoomingImageView: UIScrollView, UIScrollViewDelegate {
             let size = CGSize(width: bounds.width / scale, height: bounds.height / scale)
             zoom(to: CGRect(x: p.x - size.width / 2, y: p.y - size.height / 2, width: size.width, height: size.height), animated: true)
         }
+    }
+}
+
+/// The drag that puts a picture away goes first: the pages around it wait to see whether a drag is one before
+/// they turn, and the picture's own scrolling carries on alongside it.
+private final class PullRules: NSObject, UIGestureRecognizerDelegate {
+    func gestureRecognizer(_ g: UIGestureRecognizer, shouldBeRequiredToFailBy other: UIGestureRecognizer) -> Bool {
+        guard let mine = g.view, let theirs = other.view, theirs !== mine, other is UIPanGestureRecognizer else { return false }
+        return mine.isDescendant(of: theirs)
+    }
+
+    func gestureRecognizer(_ g: UIGestureRecognizer, shouldRecognizeSimultaneouslyWith other: UIGestureRecognizer) -> Bool {
+        other === (g.view as? UIScrollView)?.panGestureRecognizer
     }
 }
