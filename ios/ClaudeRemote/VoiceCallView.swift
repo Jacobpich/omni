@@ -117,7 +117,7 @@ struct VoiceCallView: View {
     }
 }
 
-/// One line of the call, as a chat shows it: yours in a bubble, hers as text, a problem on the line, or what a job
+/// One line of the call, as Forge sets it: who's speaking over what they said, a problem on the line, or what a job
 /// found. Steps go in a run (AsterToolGroup).
 private struct CallLineRow: View {
     let line: VoiceCall.Line
@@ -125,15 +125,24 @@ private struct CallLineRow: View {
     var body: some View {
         switch line.speaker {
         case .you, .aster:
-            SpokenLine(text: line.text, isYou: line.speaker == .you)
+            VStack(alignment: .leading, spacing: 3) {
+                Text(line.speaker == .you ? "You" : "Aster")
+                    .font(.system(AsterType.smaller, weight: .semibold))
+                    .foregroundStyle(AsterColor.faint)
+                Text(line.text)
+                    .font(.system(AsterType.body))
+                    .foregroundStyle(line.speaker == .you ? Color.secondary : Color.primary)
+                    .textSelection(.enabled)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
         case .note, .job:
             Text(line.text)
-                .font(.footnote)
+                .font(.system(AsterType.small))
                 .foregroundStyle(line.speaker == .note ? Color.orange : Color.secondary)
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .textSelection(.enabled)
         case .tool:
-            if let tool = line.tool { AssistantStepRow(tool: tool) }
+            if let tool = line.tool { AsterToolRow(tool: tool) }
         }
     }
 }
