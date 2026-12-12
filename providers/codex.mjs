@@ -12,6 +12,7 @@ import { Feed, clip, oneLine, genericToolSummary, saveUpload, HttpError, HOME, s
 import { codexRequest, shellText } from './decisions.mjs';
 import { codexAgents } from './subagents.mjs';
 import { effortChoice, fitEffort } from './effort.mjs';
+import { lastActivity, codexEntryTime } from './activity.mjs';
 import { codexImages, imageRefs } from './images.mjs';
 
 const CODEX_HOME = process.env.CODEX_HOME || path.join(HOME, '.codex');
@@ -290,6 +291,7 @@ export class CodexProvider {
     this.cmdCache = new Map();
     this.parents = new Map();   // threadId -> the thread it was forked or spawned from (or null)
     this.extra = new Map();     // threads read on their own (sub-agents' threads), which the chat list leaves out
+    this.agentThreads = new Map(); // threadId -> its sub-agents' threads in the last thread/list (their work is its activity)
     this.runners = new Map();   // threadId -> CodexRunner
     this.starting = new Map();
     this.cache = new Map();     // threadId -> { turns: Map, order: [], items, loaded, stamp }
@@ -335,8 +337,14 @@ export class CodexProvider {
         rpc.call('thread/list', { limit: 100, sortKey: 'updated_at', modelProviders: [], archived: true }).catch(() => ({ data: [] })),
         this.lockMap(),
       ]);
-      const map = new Map();
+      const map = new Map(), agents = new Map();
       for (const t of cur.data || []) if (!t.parentThreadId && !t.ephemeral) map.set(t.id, t);
+      for (const t of cur.data || []) {
+        if (!t.parentThreadId || t.ephemeral) continue;
+        if (!agents.has(t.parentThreadId)) agents.set(t.parentThreadId, []);
+        agents.get(t.parentThreadId).push(t);
+      }
+      this.agentThreads = agents;
       this.archived = new Set();
       for (const t of arch.data || []) if (!t.parentThreadId && !t.ephemeral) { map.set(t.id, t); this.archived.add(t.id); }
       // Threads we started or forked this session may not be indexed yet.
@@ -367,12 +375,26 @@ export class CodexProvider {
     const proj = projectFor(t.cwd, this.home);
     return {
       id: this.prefix + t.id, provider: this.id, title: t.name || oneLine(t.preview, 120) || 'New chat', cwd: t.cwd,
-      lastActivity: (t.updatedAt || t.createdAt || 0) * 1000, createdAt: (t.createdAt || 0) * 1000,
+      lastActivity: this.activityAt(t), createdAt: (t.createdAt || 0) * 1000,
       archived: this.archived.has(t.id), source, model: t.model || null, effort: r?.effort || t.reasoningEffort || undefined, modelProvider: t.modelProvider,
       // `project` as it has always been (the sidebar project's name); `repo` and `projectPath` for By project.
       permissionMode: r?.mode || 'default', live, project: sidebarProject(t.cwd, this.home)?.label || null, repo: proj?.name || null, projectPath: proj?.path || null,
       parentId: this.parentOf(t),
     };
+  }
+
+  /**
+   * When a chat last happened (ms): its newest message, reasoning, tool call or turn, or its sub-agents', from
+   * their rollout files (providers/activity.mjs). Not `updatedAt`, which settings and names written by any app
+   * that opens the chat move too. A chat with nothing said yet goes by when it was made.
+   */
+  activityAt(t) {
+    let at = (t.path && lastActivity(t.path, codexEntryTime)) || (t.createdAt || t.updatedAt || 0) * 1000;
+    for (const a of this.agentThreads.get(t.id) || []) {
+      const x = a.path && lastActivity(a.path, codexEntryTime);
+      if (x > at) at = x;
+    }
+    return at;
   }
 
   /**
