@@ -227,8 +227,9 @@ function renderTabs() {
 /**
  * Sections for the list, the same on every tab: Needs you, then Running, then every other chat under Chats, newest
  * first. A chat another chat started or forked sits under it, folded behind a "3 sub-chats" row, and a chat's place
- * counts its sub-chats' activity, so a busy sub-chat brings the chat that started it up. A sub-chat that needs you
- * or is running shows on its own at the top, saying which chat started it.
+ * counts its sub-chats' activity, so a busy sub-chat brings the chat that started it up; the time on its row is that
+ * same time, so the list always reads newest first. A sub-chat that needs you or is running shows on its own at the
+ * top, saying which chat started it.
  */
 function listGroups(list) {
   const byId = new Map(list.map((x) => [x.id, x]));
@@ -236,13 +237,14 @@ function listGroups(list) {
   const parentOf = (x) => (x.parentId && x.parentId !== x.id && byId.get(x.parentId)) || null;
   const kids = new Map();
   for (const x of list) { const p = parentOf(x); if (p) { if (!kids.has(p.id)) kids.set(p.id, []); kids.get(p.id).push(x); } }
-  // Newest activity anywhere in a chat's family, the sub-chats up top included.
+  // Newest activity anywhere in a chat's family, the sub-chats up top included (the Mac works it out too).
   const cache = new Map(), visiting = new Set();
   const latest = (x) => {
     if (cache.has(x.id)) return cache.get(x.id);
-    if (visiting.has(x.id)) return x.lastActivity || 0;
+    const own = x.familyActivity || x.lastActivity || 0;
+    if (visiting.has(x.id)) return own;
     visiting.add(x.id);
-    const v = Math.max(x.lastActivity || 0, ...(kids.get(x.id) || []).map(latest));
+    const v = Math.max(own, ...(kids.get(x.id) || []).map(latest));
     cache.set(x.id, v);
     return v;
   };
@@ -274,7 +276,7 @@ function listGroups(list) {
     const out = [];
     const add = (x, depth, seen, parentDir) => {
       // On its own, a sub-chat says which chat started it; nested, it names its folder only if it differs.
-      out.push({ ...x, depth, from: depth ? null : parentTitle(x), showDir: !depth || shortPath(x.cwd) !== parentDir });
+      out.push({ ...x, depth, at: latest(x), from: depth ? null : parentTitle(x), showDir: !depth || shortPath(x.cwd) !== parentDir });
       seen = new Set([...seen, x.id]);
       const children = newestFirst(below(x).filter((c) => !seen.has(c.id)));
       if (!children.length) return;
@@ -311,7 +313,7 @@ function rowHTML(s) {
   const where = [s.from && `↳ ${esc(s.from)}`, dir && esc(dir)].filter(Boolean).join(' · ');
   return `<li data-id="${esc(s.id)}" class="${S.current?.id === s.id ? 'sel' : ''}"${s.depth ? ` style="padding-left:${10 + 18 * s.depth}px"` : ''}>
       <div class="s-title">${s.depth ? '<span class="nest">↳</span>' : ''}<span class="dot ${st}"></span><span>${esc(s.title)}</span></div>
-      <div class="s-time">${ago(s.lastActivity)}</div>
+      <div class="s-time">${ago(s.at ?? s.lastActivity)}</div>
       <div class="s-sub">${S.app === 'all' ? `<span class="ptag ${appClass(a)}">${appName(a)}</span>` : ''}${src ? `<span class="tag">${src}</span>` : ''}
         ${s.live ? `<span>${statusLabel(s.live)}${own ? ' · ' + own : ''}</span>${where || (!isClaude(a) && s.model) ? ' ·' : ''}` : ''}${where ? `<span>${where}</span>` : ''}${!isClaude(a) && s.model ? `${where ? ' · ' : ''}<span>${esc(s.model)}</span>` : ''}</div>
     </li>`;
