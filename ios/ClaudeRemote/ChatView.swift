@@ -381,6 +381,7 @@ struct ChatPage<Rows: View, Bottom: View>: View {
                 .background(.bar)
                 #endif
         }
+        .floatingCards()
     }
 }
 

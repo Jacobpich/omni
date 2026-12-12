@@ -14,6 +14,7 @@ import { fileURLToPath } from 'node:url';
 import { Worker } from 'node:worker_threads';
 import { query, listSessions } from '@anthropic-ai/claude-agent-sdk';
 import QRCode from 'qrcode';
+import { CLAUDE_EFFORTS, ClaudeDefaults, cleanEffort } from './providers/effort.mjs';
 import { CodexProvider, FLAVORS } from './providers/codex.mjs';
 import { HttpError, withTimeout, pruneUploads, UPLOAD_DIR, projectOf, nameProjects, readHead } from './providers/common.mjs';
 import { Assistants } from './providers/assistants.mjs';
@@ -260,6 +261,22 @@ function rememberModel(id, model) {
   if (!id || !model || model.startsWith('profile:') || chatModels()[id] === model) return;
   chatModels()[id] = model; saveState();
 }
+// The effort picked beside it, and Claude Code's Ultracode switch: kept for the chat in the same way.
+const chatEfforts = () => (remoteState.efforts ||= {});
+const chatUltracode = () => (remoteState.ultracode ||= {});
+function rememberEffort(id, { effort, ultracode } = {}) {
+  effort = cleanEffort(effort);
+  if (!id) return;
+  let changed = false;
+  if (effort && chatEfforts()[id] !== effort) { chatEfforts()[id] = effort; changed = true; }
+  if (typeof ultracode === 'boolean' && !!chatUltracode()[id] !== ultracode) {
+    if (ultracode) chatUltracode()[id] = true; else delete chatUltracode()[id];
+    changed = true;
+  }
+  if (changed) saveState();
+}
+/// What was picked for a chat, as the phone gets it with the chat.
+const picks = (id) => ({ chosenModel: chatModels()[id] || null, chosenEffort: chatEfforts()[id] || null, ultracode: !!chatUltracode()[id] });
 // App Store Connect API key IDs look like push keys but can't push; listed here so they're never adopted.
 const ascKeyId = config.ascKeyId || null;
 const usage = new Usage({ claudeBin: () => cliBin(), claudeAccounts: ACCOUNTS_ON ? CLAUDE_ACCOUNTS.map((a) => ({ id: a.id, custom: a.custom, dir: a.dir })) : null });
@@ -982,9 +999,14 @@ const CLAUDE_INFO = {
   models: [{ id: '', label: 'Default' }, { id: 'claude-opus-5-5', label: 'Opus 5.5' }, { id: 'claude-sonnet-5-5', label: 'Sonnet 5.5' }, { id: 'claude-haiku-5-5', label: 'Haiku 5.5' }, { id: 'claude-fable-5-2', label: 'Fable 5.2' }],
   modes: [{ id: 'default', label: 'Ask before acting' }, { id: 'acceptEdits', label: 'Auto-accept edits' }, { id: 'plan', label: 'Plan only' }, { id: 'auto', label: 'Auto' }, { id: 'bypassPermissions', label: 'Bypass all (careful)' }],
   defaultMode: 'default',
-  // Claude Code's effort levels, picked when a chat starts (the new-chat screen's model menu). None: its own default.
-  efforts: [{ id: 'low', label: 'Low' }, { id: 'medium', label: 'Medium' }, { id: 'high', label: 'High' }, { id: 'xhigh', label: 'Extra high' }, { id: 'max', label: 'Max' }],
+  // Claude Code's effort levels, the same for each of these models. `defaultEffort` is what it uses when none is picked.
+  efforts: CLAUDE_EFFORTS, defaultEffort: 'medium',
 };
+
+const claudeDefaults = new ClaudeDefaults({
+  query, bin: () => cliBin(), env: (a) => claudeEnv(a),
+  store: () => (remoteState.claudeDefaults ||= {}), save: () => saveState(), log: (t) => console.log(t),
+});
 
 // ---------- other agents on this Mac ----------
 const providerCtx = {
@@ -1013,7 +1035,7 @@ setInterval(pruneUploads, 6 * 3600e3);
 
 class Runner {
   /// `id` and `resume` are Omni chat ids (with the account prefix); Claude Code gets the plain ones.
-  constructor({ id, cwd, model, permissionMode, effort, resume, fork }) {
+  constructor({ id, cwd, model, permissionMode, effort, ultracode, resume, fork }) {
     this.id = id;
     this.acct = accountOf(id) || CLAUDE_ACCOUNTS[0];
     this.raw = rawId(id);
@@ -1028,6 +1050,8 @@ class Runner {
     this.lastActive = Date.now();
     this.startedAt = Date.now();
     this.permissionMode = permissionMode || 'default';
+    this.effort = effort || null;
+    this.ultracode = !!ultracode;
     // Claude Code keeps a turn open while background agents run. These tell "working" from "waiting on them".
     this.bg = new Map();      // background task id -> its task_started / background_tasks_changed entry
     this.mainDone = false;    // the main agent's last message ended its turn
@@ -1035,6 +1059,7 @@ class Runner {
       cwd,
       model: model || undefined,
       effort: effort || undefined,
+      ...(ultracode ? { settings: { ultracode: true } } : {}),
       permissionMode: this.permissionMode,
       allowDangerouslySkipPermissions: true,
       includePartialMessages: true,
@@ -1236,6 +1261,14 @@ class Runner {
   async setMode(mode) { this.permissionMode = mode; rememberMode(this.id, mode); try { await this.q.setPermissionMode(mode); } catch {} emit('state', { id: this.id, state: this.state, permissionMode: mode }, this.id); }
   /// Switch this chat's model (the model button under the message box); takes effect from the next reply.
   async setModel(model) { if (!model || model === this.model) return; this.model = model; try { await this.q.setModel(model); } catch {} emit('state', { id: this.id, state: this.state, model, permissionMode: this.permissionMode }, this.id); }
+  /// Switch its effort and Ultracode, from the next reply. Both go together: a new effort alone turns Ultracode off.
+  async setEffort(effort, ultracode) {
+    effort ||= this.effort; ultracode = !!ultracode;
+    if (effort === this.effort && ultracode === this.ultracode) return;
+    try { await this.q.applyFlagSettings({ ...(effort ? { effortLevel: effort } : {}), ultracode }); } catch (e) { console.log(`chat ${this.id}: effort not switched: ${e.message}`); return; }
+    this.effort = effort; this.ultracode = ultracode;
+    emit('state', { id: this.id, state: this.state, model: this.model, effort, permissionMode: this.permissionMode, ...this.bgInfo() }, this.id);
+  }
   close() {
     if (this.closed) return;
     this.closed = true;
@@ -1360,7 +1393,10 @@ async function startClaudeRunner(id, cur, b) {
   // The model picked for this chat (with this message, or earlier); else the one the Mac app has for it.
   const picked = b.model || chatModels()[id];
   rememberModel(newId, picked);
-  const r = new Runner({ id: newId, cwd: cur.cwd || HOME, model: picked || cur.model, effort: cur.effort, permissionMode: mode, resume: id, fork: !!b.fork });
+  // Its effort the same way.
+  const effort = cleanEffort(b.effort) || chatEfforts()[id], ultracode = b.ultracode ?? !!chatUltracode()[id];
+  rememberEffort(newId, { effort, ultracode });
+  const r = new Runner({ id: newId, cwd: cur.cwd || HOME, model: picked || cur.model, effort: effort || cur.effort, ultracode, permissionMode: mode, resume: id, fork: !!b.fork });
   runners.set(newId, r);
   r.send(b.text || '', b.images || []);
   indexCache.at = 0; emit('sessions', {});
@@ -1975,7 +2011,11 @@ code{word-break:break-all;font-size:12px;color:#a29f94;display:block;max-width:3
     // `voice`: Forge's voice line answers, so Forge chats offer a call to Aster.
     if (voice) for (const x of others) if (x.id === 'forge' && x.available) x.voice = true;
     // Each Claude account is its own app. `kind` says which apps are Claude, and `short` is a tab's name.
-    const claudes = CLAUDE_ACCOUNTS.map((a) => ({ ...CLAUDE_INFO, id: a.id, name: a.name, short: a.short || undefined, kind: 'claude' }));
+    // `defaultModel` and `effort`: what a chat uses when nothing is picked for it.
+    const claudes = CLAUDE_ACCOUNTS.map((a) => {
+      const d = claudeDefaults.get(a);
+      return { ...CLAUDE_INFO, id: a.id, name: a.name, short: a.short || undefined, kind: 'claude', ultracode: d.ultracode, ...(d.model ? { defaultModel: d.model } : {}), ...(d.effort ? { effort: d.effort } : {}) };
+    });
     return send(res, 200, { providers: [...claudes, ...others] });
   }
 
@@ -2020,18 +2060,20 @@ code{word-break:break-all;font-size:12px;color:#a29f94;display:block;max-width:3
       if (!pv) return send(res, 400, { error: `Unknown app: ${b.provider}` });
       const r = await pv.create({ ...b, cwd });
       rememberModel(r.id, b.model);
+      rememberEffort(r.id, { effort: b.effort });
       indexCache.at = 0; emit('sessions', {});
       return send(res, 200, r);
     }
     const id = (CLAUDE_BY_ID.get(b.provider) || CLAUDE_ACCOUNTS[0]).prefix + crypto.randomUUID();
     const title = (b.title || b.text || 'New chat').replace(/\s+/g, ' ').slice(0, 80);
     // The effort picked for the chat stays with it: a chat opened again later runs at the same effort.
-    const effort = CLAUDE_INFO.efforts.some((e) => e.id === b.effort) ? b.effort : null;
+    const effort = CLAUDE_INFO.efforts.some((e) => e.id === b.effort) ? b.effort : null, ultracode = b.ultracode === true;
     remoteState.sessions[id] = { title, cwd, createdAt: Date.now(), model: b.model || null, effort };
     saveState();
     rememberMode(id, b.permissionMode);
     rememberModel(id, b.model);
-    const r = new Runner({ id, cwd, model: b.model, permissionMode: b.permissionMode, effort });
+    rememberEffort(id, { effort, ultracode });
+    const r = new Runner({ id, cwd, model: b.model, permissionMode: b.permissionMode, effort, ultracode });
     runners.set(id, r);
     r.send(b.text || '', b.images || []);
     indexCache.at = 0; emit('sessions', {});
@@ -2062,7 +2104,7 @@ code{word-break:break-all;font-size:12px;color:#a29f94;display:block;max-width:3
     const { p: pv, raw } = rt;
     if (!action && req.method === 'GET') {
       const out = await pv.read(raw, Number(url.searchParams.get('limit')) || 0);
-      return send(res, 200, { ...out, session: out.session && { ...out.session, chosenModel: chatModels()[id] || null } });
+      return send(res, 200, { ...out, session: out.session && { ...out.session, ...picks(id) } });
     }
     if (action === 'send' && req.method === 'POST') {
       const b = await body(req);
@@ -2070,10 +2112,12 @@ code{word-break:break-all;font-size:12px;color:#a29f94;display:block;max-width:3
       while (starting.has(id)) await starting.get(id);
       if (b.clientId && seenClientIds.has(b.clientId)) return send(res, 200, { id: seenClientIds.get(b.clientId), duplicate: true });
       // The model picked for this chat goes with every message (Codex sets it on each turn).
-      if (!b.fork) { rememberModel(id, b.model); b.model ||= chatModels()[id]; }
+      if (!b.fork) { rememberModel(id, b.model); rememberEffort(id, { effort: b.effort }); b.model ||= chatModels()[id]; }
+      b.effort = cleanEffort(b.effort) || chatEfforts()[id];
       let release; starting.set(id, new Promise((r) => { release = r; }));
       try {
         const r = await pv.send(raw, b);
+        if (b.fork) rememberEffort(r.id, { effort: b.effort });
         if (b.clientId) { seenClientIds.set(b.clientId, r.id); if (seenClientIds.size > 500) seenClientIds.delete(seenClientIds.keys().next().value); }
         indexCache.at = 0; emit('sessions', {});
         return send(res, 200, r);
@@ -2089,6 +2133,13 @@ code{word-break:break-all;font-size:12px;color:#a29f94;display:block;max-width:3
       rememberModel(id, model);
       await pv.setModel(raw, model);
       return send(res, 200, { ok: true, model });
+    }
+    if (action === 'effort' && req.method === 'POST') {
+      const effort = cleanEffort((await body(req)).effort);
+      if (!effort) return send(res, 400, { error: 'Pick an effort' });
+      rememberEffort(id, { effort });
+      await pv.setEffort(raw, effort);
+      return send(res, 200, { ok: true, effort });
     }
     if (action === 'release' && req.method === 'POST') { await pv.release(raw); return send(res, 200, { ok: true }); }
     if (action === 'rename' && req.method === 'POST') {
@@ -2111,7 +2162,7 @@ code{word-break:break-all;font-size:12px;color:#a29f94;display:block;max-width:3
       const offset = limit && all.length > limit ? all.length - limit : 0;
       const items = offset ? all.slice(offset) : all;
       const r = runners.get(id);
-      return send(res, 200, { session: { ...(s || { id }), chosenModel: chatModels()[id] || null }, items, total: all.length, offset, runner: r ? { state: r.state, permissionMode: r.permissionMode, model: r.model, partial: r.partial, ...r.bgInfo() } : null, waiting: waitingList(id), ...chatAgents(id) });
+      return send(res, 200, { session: { ...(s || { id }), ...picks(id) }, items, total: all.length, offset, runner: r ? { state: r.state, permissionMode: r.permissionMode, model: r.model, effort: r.effort || undefined, partial: r.partial, ...r.bgInfo() } : null, waiting: waitingList(id), ...chatAgents(id) });
     }
     if (action === 'waiting' && req.method === 'POST') {
       // { qid, do: 'cancel' } (or 'dismiss') drops a waiting or failed message. { do: 'now' } stops the Mac's
@@ -2152,7 +2203,7 @@ code{word-break:break-all;font-size:12px;color:#a29f94;display:block;max-width:3
         seenClientIds.set(b.clientId, sid);
         if (seenClientIds.size > 500) seenClientIds.delete(seenClientIds.keys().next().value);
       };
-      if (!b.fork) rememberModel(id, b.model);
+      if (!b.fork) { rememberModel(id, b.model); rememberEffort(id, b); }
       // A second tap while the first is still starting the chat waits for it instead of starting a twin.
       while (starting.has(id)) await starting.get(id);
       yieldToMac();
@@ -2195,6 +2246,7 @@ code{word-break:break-all;font-size:12px;color:#a29f94;display:block;max-width:3
       // The model picked for this chat, from this message or an earlier pick, answers from here on.
       const picked = b.model || chatModels()[id];
       if (picked) await r.setModel(picked);
+      await r.setEffort(chatEfforts()[id], chatUltracode()[id]);
       r.send(b.text || '', b.images || []);
       remember(id);
       return send(res, 200, { id });
@@ -2210,6 +2262,15 @@ code{word-break:break-all;font-size:12px;color:#a29f94;display:block;max-width:3
       const r = runners.get(id);
       if (r && !r.closed && r.state === 'idle') await r.setModel(model);
       return send(res, 200, { ok: true, model });
+    }
+    if (action === 'effort' && req.method === 'POST') {
+      // { effort, ultracode }, either or both. Kept and applied as the model is.
+      const b = await body(req);
+      if (b.effort != null && !CLAUDE_INFO.efforts.some((e) => e.id === b.effort)) return send(res, 400, { error: 'Pick an effort' });
+      rememberEffort(id, b);
+      const r = runners.get(id);
+      if (r && !r.closed && r.state === 'idle') await r.setEffort(chatEfforts()[id], chatUltracode()[id]);
+      return send(res, 200, { ok: true, effort: chatEfforts()[id] || null, ultracode: !!chatUltracode()[id] });
     }
     if (action === 'mode' && req.method === 'POST') {
       const b = await body(req);
