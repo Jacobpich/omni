@@ -8,8 +8,9 @@ import fs from 'node:fs';
 import path from 'node:path';
 import readline from 'node:readline';
 import { spawn, execFile } from 'node:child_process';
-import { Feed, clip, oneLine, genericToolSummary, saveUpload, HttpError, HOME, sleep, projectOf, isScratchFolder, readHead } from './common.mjs';
+import { Feed, clip, oneLine, genericToolSummary, saveUpload, HttpError, HOME, sleep, isScratchFolder, readHead } from './common.mjs';
 import { codexRequest, shellText } from './decisions.mjs';
+import { ProjectIndex, projectFields } from './codex-projects.mjs';
 import { codexAgents } from './subagents.mjs';
 import { effortChoice, fitEffort } from './effort.mjs';
 import { codexImages, imageRefs } from './images.mjs';
@@ -146,61 +147,12 @@ export function modelChoices(base, listed = [], profs = []) {
     ...(base.model_reasoning_effort ? { effort: base.model_reasoning_effort } : {}) };
 }
 
-// ---------- projects (the Codex app's sidebar) ----------
-// The Codex app's projects are the folders in config.toml's [projects."<path>"] tables. Their names live in
-// the app's account data; the app hands them to its agent through the `list_projects` tool, so the latest
-// such result in the chat logs gives the names. A folder with no known name shows as its own folder name.
-const projectCaches = new Map(); // home -> { at, list }
-function codexProjects(home = CODEX_HOME) {
-  const cached = projectCaches.get(home);
-  if (cached && Date.now() - cached.at < 60e3) return cached.list;
-  let roots = [];
-  try { roots = Object.keys(parseToml(fs.readFileSync(path.join(home, 'config.toml'), 'utf8')).projects || {}); } catch {}
-  const labels = new Map();
-  const files = [];
-  const walk = (dir, depth) => {
-    let ents = [];
-    try { ents = fs.readdirSync(dir, { withFileTypes: true }); } catch { return; }
-    for (const e of ents) {
-      const p = path.join(dir, e.name);
-      if (e.isDirectory() && depth < 4) walk(p, depth + 1);
-      else if (e.name.endsWith('.jsonl')) { try { files.push([fs.statSync(p).mtimeMs, p]); } catch {} }
-    }
-  };
-  walk(path.join(home, 'sessions'), 0);
-  walk(path.join(home, 'archived_sessions'), 0);
-  files.sort((a, b) => a[0] - b[0]); // oldest first, so newer names win
-  for (const [, f] of files) {
-    let text = '';
-    try { text = fs.readFileSync(f, 'utf8'); } catch { continue; }
-    if (!text.includes('list_projects')) continue;
-    const re = /\\"label\\":\\"([^"\\]*)\\",\\"path\\":\\"([^"\\]*)\\"/g;
-    let m;
-    while ((m = re.exec(text))) labels.set(m[2], m[1]);
-  }
-  const all = new Set([...roots, ...labels.keys()]);
-  const entry = {
-    at: Date.now(),
-    list: [...all].map((p) => ({ path: p, label: labels.get(p) || path.basename(p) || p })).sort((a, b) => b.path.length - a.path.length),
-  };
-  projectCaches.set(home, entry);
-  return entry.list;
+// All requests for one provider share the same in-flight scan and project snapshot.
+const projectIndexes = new Map();
+export function codexProjects(home = CODEX_HOME) {
+  if (!projectIndexes.has(home)) projectIndexes.set(home, new ProjectIndex(home, parseToml));
+  return projectIndexes.get(home).list();
 }
-/** The Codex app's sidebar project a folder is in, if any. */
-function sidebarProject(cwd, home = CODEX_HOME) {
-  if (!cwd) return null;
-  return codexProjects(home).find((x) => cwd === x.path || cwd.startsWith(x.path.replace(/\/$/, '') + '/')) || null;
-}
-/**
- * For grouping chats by project: the sidebar project a folder is in, else its git repo or folder: { name, path }.
- * The home folder and the app's dated chat folders are on the trusted list but aren't projects.
- */
-function projectFor(cwd, home = CODEX_HOME) {
-  const p = sidebarProject(cwd, home);
-  const root = p && p.path.replace(/\/$/, '');
-  return root && root !== HOME && !isScratchFolder(root) ? { name: p.label, path: root } : projectOf(cwd);
-}
-export { codexProjects };
 
 // ---------- JSON-RPC over a codex app-server process ----------
 class Rpc {
@@ -348,11 +300,13 @@ export class CodexProvider {
     try { return await this.listing; } finally { this.listing = null; }
   }
 
-  summaries(locks) {
-    return [...this.threads.values()].map((t) => this.summary(t, locks));
+  async summaries(locks) {
+    if (!this.threads.size) return [];
+    const projects = await codexProjects(this.home);
+    return [...this.threads.values()].map((t) => this.summary(t, locks, projects));
   }
 
-  summary(t, locks = this.locks.map) {
+  summary(t, locks, projects) {
     const r = this.runners.get(t.id);
     let live = null;
     if (r && !r.closed) live = { owner: 'remote', status: r.pending.size ? 'needs_you' : r.state, ...(r.compacting ? { compacting: true } : {}) };
@@ -364,13 +318,11 @@ export class CodexProvider {
     }
     const src = typeof t.source === 'string' ? t.source : Object.keys(t.source || {})[0] || '';
     const source = /^claude[-_]remote$/.test(t.originator || '') ? 'remote' : src === 'vscode' || /desktop/i.test(t.originator || '') ? 'app' : src === 'exec' ? 'exec' : src === 'cli' ? 'cli' : src || this.id;
-    const proj = projectFor(t.cwd, this.home);
     return {
       id: this.prefix + t.id, provider: this.id, title: t.name || oneLine(t.preview, 120) || 'New chat', cwd: t.cwd,
       lastActivity: (t.updatedAt || t.createdAt || 0) * 1000, createdAt: (t.createdAt || 0) * 1000,
       archived: this.archived.has(t.id), source, model: t.model || null, effort: r?.effort || t.reasoningEffort || undefined, modelProvider: t.modelProvider,
-      // `project` as it has always been (the sidebar project's name); `repo` and `projectPath` for By project.
-      permissionMode: r?.mode || 'default', live, project: sidebarProject(t.cwd, this.home)?.label || null, repo: proj?.name || null, projectPath: proj?.path || null,
+      permissionMode: r?.mode || 'default', live, ...projectFields(t.cwd, projects),
       parentId: this.parentOf(t),
     };
   }
@@ -550,7 +502,7 @@ export class CodexProvider {
     const offset = limit && all.length > limit ? all.length - limit : 0;
     const r = this.runners.get(tid);
     return {
-      session: this.summary(t, await this.lockMap()), items: offset ? all.slice(offset) : all, total: all.length, offset,
+      session: this.summary(t, await this.lockMap(), await codexProjects(this.home)), items: offset ? all.slice(offset) : all, total: all.length, offset,
       runner: r && !r.closed ? { state: r.pending.size ? 'needs_you' : r.state, model: r.model, effort: r.effort || undefined, permissionMode: r.mode, partial: r.partial, ...(r.compacting ? { compacting: true } : {}) } : null,
       agents: c.agents || [], activity: null,
     };
@@ -690,7 +642,7 @@ export class CodexProvider {
       if (this.flavor.id === 'codex') try { models = ((await (await this.readerRpc()).call('model/list', {}))?.data || []).filter((m) => !m.hidden); } catch {}
       this.infoCache = { at: Date.now(), value: { id: this.id, name: this.name, available: true, ...modelChoices(this.base, models, profiles(this.home)), modes: this.flavor.id === 'codex' ? MODES : MODES.map((m) => m.id === 'default' ? { ...m, label: `${this.name} default (your config)` } : m), defaultMode: 'default' } };
     }
-    const projects = codexProjects(this.home).filter((p) => p.path.replace(/\/$/, '') !== HOME && !isScratchFolder(p.path));
+    const projects = (await codexProjects(this.home)).filter((p) => p.path.replace(/\/$/, '') !== HOME && !isScratchFolder(p.path));
     return { ...this.infoCache.value, projects: projects.map((p) => ({ label: p.label, path: p.path })) };
   }
 }
