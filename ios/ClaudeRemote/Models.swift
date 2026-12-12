@@ -504,7 +504,14 @@ struct AssistantHistory: Codable {
 
 /// Plan usage for one app ("claude", "codex"): this week's and this 5-hour session's share used, 0–100.
 struct UsageWindow: Codable, Equatable { var used: Double?; var resetsAt: String? }
-struct AppUsage: Codable, Equatable { var week: UsageWindow?; var session: UsageWindow? }
+struct AppUsage: Codable, Equatable {
+    var week: UsageWindow?
+    var session: UsageWindow?
+    /// When the Mac read these (ms). An older Mac doesn't say.
+    var at: Double?
+    /// Minutes since they were read, once that's long enough to mention (the Mac couldn't reach the app's service).
+    var staleMinutes: Int? { at.map { Int((Date().timeIntervalSince1970 - $0 / 1000) / 60) }.flatMap { $0 >= 15 ? $0 : nil } }
+}
 
 /// The Mac's Claude app catches up on phone turns when it restarts; Omni can do that for you.
 struct MacSyncStatus: Codable { var auto: Bool; var behind: Bool?; var lastAt: Double?; var running: Bool?; var error: String?; var ok: Bool?; var renamed: Int? }

@@ -409,6 +409,8 @@ final class AppModel {
             let first = sessions.isEmpty
             let wasWaiting = Set(sessions.filter(\.isWaiting).map(\.id))
             let wasWorking = Set(sessions.filter(\.isWorking).map(\.id))
+            // A chat just finished: what it used shows on the next look, not a minute from now.
+            if !wasWorking.subtracting(r.sessions.filter(\.isWorking).map(\.id)).isEmpty { usageAt = .distantPast }
             if r.sessions != sessions { sessions = r.sessions }   // the same list again redraws nothing
             // Until the Mac can send real push notifications, Omni notifies by itself while it's open.
             if !first, notify, push?.ready != true {
@@ -439,7 +441,7 @@ final class AppModel {
             lastError = error.localizedDescription
         }
         // Own task: a refresh started by a view can be cancelled when that view changes.
-        if Date().timeIntervalSince(usageAt) > 120 { usageAt = Date(); Task { await loadUsage() } }
+        if Date().timeIntervalSince(usageAt) > 60 { usageAt = Date(); Task { await loadUsage() } }
     }
 
     func loadMacSync() async {
@@ -472,7 +474,7 @@ final class AppModel {
     func loadUsage(fresh: Bool = false) async {
         guard let api else { return }
         guard let r: [String: AppUsage] = try? await api.get(fresh ? "/api/usage?fresh=1" : "/api/usage") else {
-            usageAt = Date().addingTimeInterval(-100)   // try again on a refresh ~20 s from now
+            usageAt = Date().addingTimeInterval(-40)   // try again on a refresh ~20 s from now
             return
         }
         usageAt = Date()

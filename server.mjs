@@ -307,6 +307,8 @@ function childEnv() {
 // ---------- event bus (SSE) ----------
 const clients = new Set(); // {res, session}
 function emit(event, data, sessionId = null) {
+  // A turn ended, whichever app ran it: plan usage has moved.
+  if (event === 'result' || (event === 'state' && (data?.state === 'idle' || data?.state === 'closed'))) usage.touch();
   const line = `event: ${event}\ndata: ${JSON.stringify(data)}\n\n`;
   for (const c of clients) {
     if (sessionId === null || c.session === sessionId || c.stream === sessionId || event === 'approval') c.res.write(line);
