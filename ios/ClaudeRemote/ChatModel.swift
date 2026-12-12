@@ -176,6 +176,7 @@ final class ChatModel {
             while !Task.isCancelled {
                 do {
                     for try await (event, data) in api.events(session: self?.id) {
+                        guard !Task.isCancelled, self?.app.api === api else { return }
                         delay = 1
                         self?.handle(event, data)
                     }
@@ -242,7 +243,7 @@ final class ChatModel {
         case "approval":
             if let a = try? dec.decode(Approval.self, from: data) { app.addApproval(a) }
         case "approval_done":
-            if let d = try? dec.decode(ApprovalDone.self, from: data) { app.approvals[d.id] = nil }
+            if let d = try? dec.decode(ApprovalDone.self, from: data) { app.approvalInbox.finish(d) }
         default: break
         }
     }

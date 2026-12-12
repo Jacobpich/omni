@@ -1,5 +1,22 @@
 import SwiftUI
 
+/// Keep each prompt mounted while others arrive, so a typed answer stays with its request.
+/// A queue of several prompts scrolls above the composer as a single unit.
+struct ApprovalStack: View {
+    let approvals: [Approval]
+
+    var body: some View {
+        FitOrScroll(maxHeight: 440) {
+            VStack(spacing: 8) {
+                ForEach(approvals) { approval in
+                    ApprovalCard(approval: approval).id(approval.id + "-" + String(approval.at ?? 0))
+                }
+            }
+            .padding(1)
+        }
+    }
+}
+
 /// A decision box: the chat is waiting on you to allow something, answer a question, OK a plan or fill in
 /// what one of its tools asks for (an MCP server's form, or a page to open).
 struct ApprovalCard: View {
@@ -11,7 +28,7 @@ struct ApprovalCard: View {
     @State private var denying = false
     @State private var replanning = false
     @State private var denyReason = ""
-    @State private var busy = false
+    private var busy: Bool { app.approvalInbox.sending.contains(approval.id) }
     // A tool's form: typed values, switches and multi-picks, by field.
     @State private var typed: [String: String] = [:]
     @State private var flags: [String: Bool] = [:]
@@ -25,6 +42,13 @@ struct ApprovalCard: View {
             case "plan": plan
             case "form": form
             default: permission
+            }
+            if busy {
+                HStack { ProgressView().controlSize(.small); Text("Sending answer…") }
+                    .font(.footnote)
+            } else if let message = app.approvalInbox.errors[approval.id] {
+                Label(message, systemImage: "exclamationmark.circle")
+                    .font(.footnote).foregroundStyle(.red)
             }
         }
         .padding(12)
@@ -117,7 +141,7 @@ struct ApprovalCard: View {
     private var questions: some View {
         Group {
             Label(!isClaudeApp(approval.app) && approval.title != nil ? approval.title! : "\(appName(approval.app)) has a question", systemImage: "questionmark.bubble.fill").font(.subheadline.bold())
-            ScrollView {
+            FitOrScroll(maxHeight: 340) {
                 VStack(alignment: .leading, spacing: 14) {
                     ForEach(Array(qs.enumerated()), id: \.offset) { qi, q in
                         VStack(alignment: .leading, spacing: 6) {
@@ -148,9 +172,7 @@ struct ApprovalCard: View {
                         }
                     }
                 }
-                .exactWidth()
             }
-            .frame(maxHeight: 340)
             HStack {
                 Button("Skip") { answer("deny", message: "The user skipped the question.") }.buttonStyle(.bordered)
                 Button("Send answer") { sendAnswers() }.buttonStyle(.filled)
@@ -229,13 +251,11 @@ struct ApprovalCard: View {
                 .frame(maxWidth: .infinity, alignment: .trailing)
             } else {
                 if !fields.isEmpty {
-                    ScrollView {
+                    FitOrScroll(maxHeight: 340) {
                         VStack(alignment: .leading, spacing: 12) {
                             ForEach(fields, id: \.key) { f in formField(f.key, f.schema) }
                         }
-                        .exactWidth()
                     }
-                    .frame(maxHeight: 340)
                 }
                 HStack {
                     Button("Decline") { answer("deny") }.buttonStyle(.bordered)
@@ -357,7 +377,6 @@ struct ApprovalCard: View {
 
     private func answer(_ decision: String, message: String? = nil, answers: [String: String]? = nil,
                         answerLists: [String: [String]]? = nil, content: [String: JSONValue]? = nil) {
-        busy = true
         Task { await app.answer(approval, decision: decision, message: message, answers: answers, answerLists: answerLists, content: content) }
     }
 }
@@ -373,7 +392,7 @@ private struct FitOrScroll<Content: View>: View {
         ScrollView {
             content.exactWidth().onGeometryChange(for: CGFloat.self) { $0.size.height } action: { height = $0 }
         }
-        .frame(height: min(max(height, 1), maxHeight))
+        .frame(maxHeight: min(max(height, 1), maxHeight))
         .scrollBounceBehavior(.basedOnSize)
     }
 }

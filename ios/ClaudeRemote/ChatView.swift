@@ -43,7 +43,7 @@ private struct ChatContent: View {
     /// exact and it opens on the real bottom instead of blank space; earlier rows are one tap away.
     @State private var window = 80
 
-    private var approvals: [Approval] { app.approvals.values.filter { $0.sessionId == chat.id }.sorted { $0.id < $1.id } }
+    private var approvals: [Approval] { app.approvalInbox.prompts(for: chat.id) }
     private var title: String { chat.summary?.displayTitle ?? app.session(chat.id)?.displayTitle ?? "Chat" }
 
     var body: some View {
@@ -93,7 +93,7 @@ private struct ChatContent: View {
                     Task { await send(fork: true) }
                 }
             }
-            ForEach(approvals) { a in ApprovalCard(approval: a) }
+            if !approvals.isEmpty { ApprovalStack(approvals: approvals) }
             if approvals.isEmpty, chat.runnerState == nil, let live = chat.live, live.status == "needs_you" {
                 MacWaitingBanner(text: waitingText(live.detail, app: chat.appId), where: whereText(live.owner),
                                  // Claude's prompts on the Mac can come here too, once that's switched on.

@@ -5,7 +5,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { kindOf, claudeDecision, claudeForm, formResult, codexRequest, webURL, macPromptGate } from '../providers/decisions.mjs';
+import { kindOf, acceptsDecision, claudeDecision, claudeForm, formResult, codexRequest, webURL, macPromptGate } from '../providers/decisions.mjs';
 import { PermissionHook } from '../providers/permhook.mjs';
 
 test('kinds come from the tool', () => {
@@ -13,6 +13,18 @@ test('kinds come from the tool', () => {
   assert.equal(kindOf('ExitPlanMode'), 'plan');
   assert.equal(kindOf('MCP'), 'form');
   assert.equal(kindOf('Bash'), 'permission');
+});
+
+test('the server accepts only the actions offered for each kind of prompt', () => {
+  const permission = { provider: 'claude-work', kind: 'permission', canAlways: true };
+  const codex = { provider: 'codex', kind: 'permission', choices: [{ id: 'host0' }] };
+  const options = ['allow', 'deny', 'auto', 'always', 'acceptEdits', 'host0', 'host1', 'cancel', '', null, undefined];
+  const valid = prompt => options.filter(choice => acceptsDecision(prompt, choice));
+  assert.deepEqual(valid(permission), ['allow', 'deny', 'auto', 'always']);
+  assert.deepEqual(valid(codex), ['allow', 'deny', 'host0']);
+  assert.deepEqual(valid({ ...permission, kind: 'question' }), ['allow', 'deny']);
+  assert.deepEqual(valid({ ...permission, kind: 'plan' }), ['allow', 'deny', 'acceptEdits']);
+  assert.deepEqual(valid({ ...codex, kind: 'form' }), ['allow', 'deny', 'cancel']);
 });
 
 // ---------- Claude ----------

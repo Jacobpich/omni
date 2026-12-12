@@ -19,6 +19,7 @@ struct SessionListView: View {
     @State private var addingAssistant = false
     @State private var renaming: ChatSummary?
     @State private var newTitle = ""
+    @State private var answerError: String?
     /// The app bar's height, so the search button beside it is a circle just as tall.
     @State private var barHeight: CGFloat = 60
 
@@ -184,6 +185,13 @@ struct SessionListView: View {
         #endif
     }
 
+    private func quickAnswer(_ approval: Approval, _ decision: String) {
+        Task {
+            await app.answer(approval, decision: decision)
+            answerError = app.approvalInbox.errors[approval.id]
+        }
+    }
+
     private func chatRow(_ r: ChatList.Row) -> some View {
         let st = app.state(r.s)
         let unread = app.isUnread(r.s)
@@ -212,19 +220,21 @@ struct SessionListView: View {
         }
         .contextMenu {
             // Waiting on you? Answer right from the list: hold the chat, then Approve, Always or Deny.
-            ForEach(app.approvals.values.filter { $0.sessionId == r.s.id }.sorted { $0.id < $1.id }) { a in
-                if a.needsScreen {
+            ForEach(app.approvalInbox.prompts(for: r.s.id)) { a in
+                if app.approvalInbox.sending.contains(a.id) {
+                    Text("Sending answer…")
+                } else if a.needsScreen {
                     Button(a.boxKind == "plan" ? "Open to review the plan" : "Open to answer", systemImage: "arrow.up.right") { open(r.s.id) }
                 } else {
                     Section([a.title ?? "\(appName(a.app)) wants to use \(a.tool)", a.summary?.split(separator: "\n").last.map { String($0.prefix(120)) }].compactMap { $0 }.joined(separator: "\n")) {
-                        Button("Approve", systemImage: "checkmark.circle") { Task { await app.answer(a, decision: "allow") } }
+                        Button("Approve", systemImage: "checkmark.circle") { quickAnswer(a, "allow") }
                         if isClaudeApp(a.app) {
-                            Button("Approve + Auto from now on", systemImage: "bolt.fill") { Task { await app.answer(a, decision: "auto") } }
+                            Button("Approve + Auto from now on", systemImage: "bolt.fill") { quickAnswer(a, "auto") }
                         }
                         if a.canAlways == true {
-                            Button(a.alwaysLabel ?? "Always allow", systemImage: "checkmark.seal") { Task { await app.answer(a, decision: "always") } }
+                            Button(a.alwaysLabel ?? "Always allow", systemImage: "checkmark.seal") { quickAnswer(a, "always") }
                         }
-                        Button("Deny", systemImage: "xmark.circle", role: .destructive) { Task { await app.answer(a, decision: "deny") } }
+                        Button("Deny", systemImage: "xmark.circle", role: .destructive) { quickAnswer(a, "deny") }
                     }
                 }
             }
@@ -366,6 +376,11 @@ struct SessionListView: View {
                     ProgressView()
                 }
             }
+        }
+        .alert("Answer not confirmed", isPresented: Binding(get: { answerError != nil }, set: { if !$0 { answerError = nil } })) {
+            Button("OK", role: .cancel) {}
+        } message: {
+            Text(answerError ?? "")
         }
         .refreshable { await app.refresh(); await Task { await app.loadUsage(fresh: true) }.value }
         #if !targetEnvironment(macCatalyst)

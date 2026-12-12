@@ -26,7 +26,7 @@ import { Accounts } from './providers/accounts.mjs';
 import { setClaudeProjectDirs } from './providers/links.mjs';
 import { findClaudeFolders } from './providers/claude-folders.mjs';
 import { Suggestions, textKey } from './providers/suggest.mjs';
-import { kindOf, claudeDecision, claudeForm, formResult, macPromptGate, MAC_AWAY_AFTER } from './providers/decisions.mjs';
+import { kindOf, acceptsDecision, claudeDecision, claudeForm, formResult, macPromptGate, MAC_AWAY_AFTER } from './providers/decisions.mjs';
 import { ForgeVoice, ForgeVoiceLine, refuseUpgrade } from './providers/voice.mjs';
 import { readImage } from './providers/images.mjs';
 import { AgentTracker, honestStatus } from './providers/subagents.mjs';
@@ -757,14 +757,14 @@ function honestLive(live, id, lp, cwd) {
 const runners = new Map();
 const starting = new Map(); // chat id -> promise while a resume is being set up
 const seenClientIds = new Map();
-let approvalSeq = 0;
 const approvals = new Map(); // id -> { payload, answer(body) }
 
 // Every app's approvals (Claude tool use, Codex and Forge commands, questions, plans, a tool's forms) share
 // one list, so the phone shows them the same way (providers/decisions.mjs). `answer` gets the phone's reply.
 // `push: false` leaves the push to the caller (prompts from the Mac are pushed once nobody's at the Mac).
 function addApproval(payload, answer, { push: pushNow = true } = {}) {
-  const id = String(++approvalSeq);
+  // A notification can outlive this process, even when the same chat resumes.
+  const id = crypto.randomUUID();
   payload.id = id;
   payload.provider = payload.provider || 'claude';
   payload.kind = payload.kind || kindOf(payload.tool);
@@ -787,14 +787,14 @@ async function pushApproval(a) {
     subtitle: question ? `${app} has a question` : plan ? `${app} has a plan for your OK` : form ? a.title || `${app} needs your answer` : a.title || `${app} wants to use ${a.tool}`,
     body: question ? String(a.input?.questions?.[0]?.question || 'Tap to answer.') : plan ? 'Tap to read it.'
       : form ? clip(String(a.input?.message || ''), 300) || 'Tap to answer.' : clip(String(a.summary || ''), 300) || 'Long-press to approve or deny.',
-    chatId: a.sessionId, kind: 'needs', approval: { id: a.id, buttons: !question && !plan && !form },
+    chatId: a.sessionId, kind: 'needs', approval: { id: a.id, buttons: !question && !plan && !form, auto: isClaudeApp(a.provider) },
   });
 }
 function finishApproval(id) {
   const a = approvals.get(id);
   if (!a) return false;
   approvals.delete(id);
-  emit('approval_done', { id, sessionId: a.payload.sessionId });
+  emit('approval_done', { id, sessionId: a.payload.sessionId, at: a.payload.at });
   return true;
 }
 function pendingApprovals(sessionId) {
@@ -2100,14 +2100,20 @@ code{word-break:break-all;font-size:12px;color:#a29f94;display:block;max-width:3
 
   // Everything waiting on an answer right now, so a phone coming back drops boxes answered elsewhere.
   if (p === '/api/approvals' && req.method === 'GET') return send(res, 200, { approvals: [...approvals.values()].map((a) => a.payload) });
-  m = p.match(/^\/api\/approvals\/(\d+)$/);
+  m = p.match(/^\/api\/approvals\/([0-9a-f-]+)$/);
   if (m && req.method === 'POST') {
-    const a = approvals.get(m[1]);
-    if (!a) return send(res, 404, { error: 'Already answered' });
+    // Read first. Another device may have answered while this request was uploading.
     const b = await body(req);
-    // Answers from a notification name their chat, so one from another Mac's Omni can't land on the wrong prompt.
-    if (b.sessionId && b.sessionId !== a.payload.sessionId) return send(res, 404, { error: 'Already answered' });
-    await a.answer(b);
+    const a = approvals.get(m[1]);
+    if (!a || (b?.sessionId !== undefined && b.sessionId !== a.payload.sessionId)) {
+      return send(res, 404, { error: 'Already answered' });
+    }
+    if (!acceptsDecision(a.payload, b?.decision)) {
+      return send(res, 400, { error: 'Choose an available answer for this request.' });
+    }
+    if (a.answering) return send(res, 409, { error: 'An answer is already being processed.' });
+    a.answering = true;
+    try { await a.answer(b); } finally { a.answering = false; }
     return send(res, 200, { ok: true });
   }
 

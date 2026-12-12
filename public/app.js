@@ -373,6 +373,7 @@ async function openSession(id, { push = true } = {}) {
   renderChatHeader();
   renderList();
   $('#transcript').innerHTML = '<div class="msg system">Loading…</div>';
+  renderApprovals();
   connectSession(id);
   await refreshTranscript(true);
   localStorage.setItem('cr_last', id);
@@ -418,6 +419,7 @@ function acceptSuggestion() {
 }
 function closeChat() {
   S.current = null;
+  renderApprovals();
   S.es?.close(); S.es = null;
   $('#app').classList.remove('in-chat');
   $('#chat').classList.add('hidden');
@@ -623,7 +625,6 @@ function renderTranscript(scrollBottom) {
   const lm = $('#loadMore');
   if (lm) lm.onclick = () => { const h = el.scrollHeight; S.showFrom = Math.max(0, S.showFrom - 250); renderTranscript(false); el.scrollTop = el.scrollHeight - h; };
   if (scrollBottom || nearBottom) el.scrollTop = el.scrollHeight;
-  renderApprovals();
 }
 
 // A picture clicked in the chat opens large; arrows move through its row, Escape or a click outside closes it.
@@ -745,40 +746,93 @@ function connectGlobal() {
     syncApprovals();
   };
 }
-/// Drops boxes answered somewhere else (the Mac, a phone) while this page wasn't listening.
-async function syncApprovals() {
-  const before = new Set(S.approvals.keys());
-  let d; try { d = await api('/api/approvals', { quiet: true }); } catch { return; }   // an older Mac
-  const waiting = new Set((d.approvals || []).map((a) => a.id));
-  for (const id of before) if (!waiting.has(id)) S.approvals.delete(id);
-  renderApprovals();
+// Both event streams replay pending prompts. Keep one card per request, including its
+// unsent inputs, until the Mac confirms an answer. Never persist answers in storage.
+const approvalCards = new Map();
+const completedApprovals = new Map();
+let approvalSync = 0;
+
+function addApproval(a) {
+  const previous = S.approvals.get(a.id);
+  // Older Macs reused numeric IDs after restarting. Their timestamps distinguish prompts.
+  if (completedApprovals.has(a.id) && completedApprovals.get(a.id) === a.at) return false;
+  if (previous && (previous.at ?? 0) >= (a.at ?? 0)) return false;
+  approvalCards.get(a.id)?.remove();
+  approvalCards.delete(a.id);
+  S.approvals.set(a.id, a);
+  return true;
 }
+
+function finishApproval({ id, sessionId, at }) {
+  const current = S.approvals.get(id);
+  if (current && ((sessionId && current.sessionId !== sessionId) || (at != null && at !== current.at))) return;
+  completedApprovals.set(id, at ?? current?.at ?? completedApprovals.get(id));
+  if (completedApprovals.size > 256) completedApprovals.delete(completedApprovals.keys().next().value);
+  S.approvals.delete(id);
+  approvalCards.get(id)?.remove();
+  approvalCards.delete(id);
+}
+
+// A delayed snapshot must not undo a more recent live event or a completed answer.
+async function syncApprovals() {
+  const request = ++approvalSync;
+  const before = new Map(S.approvals);
+  let d;
+  try { d = await api('/api/approvals', { quiet: true }); } catch { return; }
+  if (request !== approvalSync || !Array.isArray(d.approvals)) return;
+  const waiting = new Set(d.approvals.map(a => a.id));
+  for (const [id, a] of before) {
+    if (S.approvals.get(id) === a && !waiting.has(id)) finishApproval(a);
+  }
+  for (const a of d.approvals) addApproval(a);
+  renderApprovals();
+  renderList();
+}
+
 function hookApprovalEvents(es) {
-  es.addEventListener('approval', (e) => {
+  es.addEventListener('approval', e => {
     const a = JSON.parse(e.data);
-    const isNew = !S.approvals.has(a.id);
-    S.approvals.set(a.id, a);
+    if (!addApproval(a)) return;
     renderApprovals();
-    if (isNew) notify(a);
+    renderList();
+    notify(a);
   });
-  es.addEventListener('approval_done', (e) => {
-    const d = JSON.parse(e.data);
-    S.approvals.delete(d.id); renderApprovals();
+  es.addEventListener('approval_done', e => {
+    finishApproval(JSON.parse(e.data));
+    renderApprovals();
+    renderList();
   });
 }
 
-// ---------- approvals ----------
-function renderApprovals() {
-  const here = [...S.approvals.values()].filter((a) => a.sessionId === S.current?.id);
-  const other = [...S.approvals.values()].filter((a) => a.sessionId !== S.current?.id);
-  const box = $('#approvals');
-  box.innerHTML = here.map(approvalHTML).join('');
-  box.querySelectorAll('[data-act]').forEach((b) => b.onclick = () => answerApproval(b.closest('.approval'), b.dataset.act));
-  box.querySelectorAll('.opts button').forEach((b) => b.onclick = () => {
+function approvalCard(a) {
+  if (approvalCards.has(a.id)) return approvalCards.get(a.id);
+  const template = document.createElement('template');
+  template.innerHTML = approvalHTML(a);
+  const card = template.content.firstElementChild;
+  card.querySelectorAll('[data-act]').forEach(b => b.onclick = () => answerApproval(card, b.dataset.act));
+  card.querySelectorAll('.opts button').forEach(b => b.onclick = () => {
     const q = b.closest('.q');
-    if (q.dataset.multi !== '1') q.querySelectorAll('.opts button').forEach((x) => x.classList.remove('on'));
+    if (q.dataset.multi !== '1') q.querySelectorAll('.opts button').forEach(x => x.classList.remove('on'));
     b.classList.toggle('on');
   });
+  const status = document.createElement('div');
+  status.setAttribute('role', 'status');
+  card.append(status);
+  approvalCards.set(a.id, card);
+  return card;
+}
+
+function renderApprovals() {
+  const here = [...S.approvals.values()].filter(a => a.sessionId === S.current?.id);
+  const other = [...S.approvals.values()].filter(a => a.sessionId !== S.current?.id);
+  const box = $('#approvals');
+  for (const card of [...box.children]) {
+    if (S.approvals.get(card.dataset.id)?.sessionId !== S.current?.id) card.remove();
+  }
+  for (const a of here) {
+    const card = approvalCard(a);
+    if (card.parentNode !== box) box.append(card);
+  }
   const ban = $('#approvalBanner');
   if (other.length) {
     const titles = other.map((a) => S.sessions.find((s) => s.id === a.sessionId)?.title || 'a chat');
@@ -793,7 +847,7 @@ const boxKind = (a) => a.kind || (a.tool === 'AskUserQuestion' ? 'question' : a.
 function approvalHTML(a) {
   const kind = boxKind(a), app = appOf({ id: a.sessionId });
   if (kind === 'question' && Array.isArray(a.input?.questions)) {
-    return `<div class="approval" data-id="${a.id}"><h4>${a.title && !isClaude(app) ? esc(a.title) : `${appName(app)} has a question`}</h4>
+    return `<div class="approval" data-id="${esc(a.id)}"><h4>${a.title && !isClaude(app) ? esc(a.title) : `${appName(app)} has a question`}</h4>
       ${a.input.questions.map((q, qi) => `<div class="q" data-q="${qi}" data-multi="${q.multiSelect ? 1 : 0}">
         <div class="qh">${esc(q.question)}${q.multiSelect ? ' <small class="muted">Pick any</small>' : ''}</div>
         <div class="opts">${(q.options || []).map((o) => `<button type="button" data-label="${esc(o.label)}">${esc(o.label)}<small>${esc(o.description || '')}</small></button>`).join('')}</div>
@@ -802,7 +856,7 @@ function approvalHTML(a) {
       <div class="btns"><button data-act="deny">Skip</button><button class="primary" data-act="answer">Send answer</button></div></div>`;
   }
   if (kind === 'plan') {
-    return `<div class="approval" data-id="${a.id}"><h4>Claude's plan is ready</h4>
+    return `<div class="approval" data-id="${esc(a.id)}"><h4>Claude's plan is ready</h4>
       <div class="md" style="max-height:300px;overflow:auto;margin-bottom:10px">${md(a.input?.plan || '')}</div>
       <div class="btns"><button data-act="replan">Keep planning</button><button class="primary" data-act="allow">Approve plan</button></div>
       ${isClaude(app) ? '<div class="more"><button data-act="acceptEdits">Approve, then auto-accept edits</button></div>' : ''}</div>`;
@@ -811,13 +865,13 @@ function approvalHTML(a) {
     const i = a.input || {};
     const page = i.mode === 'url';
     const link = webPage(i.url);
-    return `<div class="approval" data-id="${a.id}"><h4>${esc(a.title || `${i.server || 'A tool'} is asking`)}</h4>
+    return `<div class="approval" data-id="${esc(a.id)}"><h4>${esc(a.title || `${i.server || 'A tool'} is asking`)}</h4>
       ${i.message ? `<p>${esc(i.message)}</p>` : ''}
       ${page ? `${link ? `<p class="muted mono">${esc(link.host)}</p>` : `<p class="muted">The tool's link isn't a web page, so it can't be opened from here.</p>`}<div class="btns"><button data-act="cancel">Cancel</button>${link ? '<button class="primary" data-act="open">Open page</button>' : ''}</div>`
         : `<div class="form">${formFieldsHTML(i.schema)}</div><div class="btns"><button data-act="deny">Decline</button><button class="primary" data-act="form">Send</button></div>`}</div>`;
   }
   const title = a.title || `${appName(app)} wants to use ${a.tool}`;
-  return `<div class="approval" data-id="${a.id}"><h4>${esc(title)}</h4>
+  return `<div class="approval" data-id="${esc(a.id)}"><h4>${esc(title)}</h4>
     <pre>${esc(a.summary)}</pre>${a.blockedPath ? `<p class="muted mono">${esc(a.blockedPath)}</p>` : ''}
     <div class="btns"><button data-act="deny">Deny</button>${a.canAlways ? `<button data-act="always">${esc(a.alwaysLabel || 'Always allow')}</button>` : ''}<button class="primary" data-act="allow">Allow</button></div>
     ${(a.choices || []).length ? `<div class="more">${a.choices.map((c) => `<button data-act="${esc(c.id)}">${esc(c.label)}</button>`).join('')}</div>` : ''}</div>`;
@@ -868,7 +922,7 @@ function formContent(card) {
 async function answerApproval(card, act) {
   const id = card.dataset.id;
   const a = S.approvals.get(id);
-  if (!a) return;
+  if (!a || approvalCards.get(id) !== card || card.getAttribute('aria-busy') === 'true') return;
   const app = appName({ id: a.sessionId });
   const body = { decision: act === 'answer' || act === 'form' || act === 'open' ? 'allow' : act === 'replan' ? 'deny' : act };
   if (act === 'answer') {
@@ -904,9 +958,31 @@ async function answerApproval(card, act) {
     if (why === null) return;
     if (why) body.message = why;
   }
-  card.querySelectorAll('button').forEach((b) => b.disabled = true);
-  try { await api(`/api/approvals/${id}`, { body }); } catch (e) { alert(e.message); }
-  S.approvals.delete(id); renderApprovals();
+  body.sessionId = a.sessionId;
+  const status = card.querySelector('[role=status]');
+  const setSending = busy => {
+    card.setAttribute('aria-busy', String(busy));
+    card.querySelectorAll('button, input, select, textarea').forEach(el => el.disabled = busy);
+  };
+  setSending(true);
+  status.className = 'muted';
+  status.textContent = 'Sending answer…';
+  try {
+    const response = await api(`/api/approvals/${enc(id)}`, { body });
+    if (response.ok !== true) throw new Error('The Mac did not confirm the answer.');
+  } catch (error) {
+    if (S.approvals.get(id) !== a) return; // already settled by the stream
+    if (error.status !== 404) {
+      setSending(false);
+      status.className = 'err';
+      status.textContent = `Couldn’t confirm your answer. ${error.message} Try again.`;
+      syncApprovals();
+      return;
+    }
+  }
+  finishApproval(a);
+  renderApprovals();
+  renderList();
 }
 function notify(a) {
   if (navigator.vibrate) navigator.vibrate(120);
@@ -1415,7 +1491,7 @@ function termSize() {
 
 async function showTerminal(id, { push = true } = {}) {
   // Leaves the chat that was open, if any.
-  if (S.current) { S.current = null; S.es?.close(); S.es = null; renderList(); }
+  if (S.current) { S.current = null; S.es?.close(); S.es = null; renderApprovals(); renderList(); }
   $('#emptyChat').classList.add('hidden');
   $('#chat').classList.add('hidden');
   $('#term').classList.remove('hidden');

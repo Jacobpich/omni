@@ -141,6 +141,45 @@ test('the "even while I\'m at the Mac" setting is off until turned on, is saved,
   } finally { sse.close(); await srv.stop(); }
 });
 
+// Two Omni instances may serve the same chat across a restart or a change of host.
+async function pendingPermission(t, sessionId) {
+  const srv = await startServer({ config: { macPromptsAtMac: true } });
+  t.after(() => srv.stop());
+  const events = await srv.listen();
+  t.after(() => events.close());
+  const secret = fs.readFileSync(path.join(srv.home, '.claude', 'omni-hook', `1-${srv.port}.secret`), 'utf8');
+  const result = fetch(srv.base + '/api/hook/permission', {
+    method: 'POST', headers: { 'x-omni-hook': secret, 'content-type': 'application/json' },
+    body: JSON.stringify({ hook_event_name: 'PermissionRequest', session_id: sessionId, tool_name: 'Read', tool_input: {} }),
+  }).then(r => r.json()).catch(() => null);
+  const box = await until(() => events.events.find(e => e.event === 'approval')?.data);
+  return { srv, box, result };
+}
+
+test('a notification for a different Omni instance cannot answer a new request in the same chat', async t => {
+  const sessionId = crypto.randomUUID();
+  const first = await pendingPermission(t, sessionId);
+  const next = await pendingPermission(t, sessionId);
+  const stale = await next.srv.post('/api/approvals/' + first.box.id, { sessionId, decision: 'deny' });
+  assert.equal(stale.status, 404);
+  assert.deepEqual((await next.srv.get('/api/approvals')).body.approvals, [next.box]);
+});
+
+test('invalid decisions leave the prompt available, and only one device can answer', async t => {
+  const sessionId = crypto.randomUUID();
+  const { srv, box, result } = await pendingPermission(t, sessionId);
+  const url = '/api/approvals/' + box.id;
+  assert.equal((await srv.post(url, { sessionId: crypto.randomUUID(), decision: 'allow' })).status, 404);
+  for (const decision of [undefined, 'unknown', 'acceptEdits', 'always']) {
+    assert.equal((await srv.post(url, { sessionId, decision })).status, 400);
+  }
+  assert.deepEqual((await srv.get('/api/approvals')).body.approvals, [box]);
+  const replies = await Promise.all(['deny', 'allow'].map(decision => srv.post(url, { decision, sessionId })));
+  assert.deepEqual(replies.map(r => r.status).sort(), [200, 404]);
+  assert.equal((await result).hookSpecificOutput.decision.behavior, replies[0].status === 200 ? 'deny' : 'allow');
+  assert.deepEqual((await srv.get('/api/approvals')).body.approvals, []);
+});
+
 // ---------- suggestions ----------
 
 test('"Suggest my next message" is off until turned on, and new turns follow the setting', { timeout: 30000 }, async () => {

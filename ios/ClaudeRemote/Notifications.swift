@@ -21,6 +21,7 @@ final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCent
         let auto = UNNotificationAction(identifier: "auto", title: "Approve + Auto from now on", options: [.authenticationRequired],
                                         icon: UNNotificationActionIcon(systemImageName: "bolt.fill"))
         UNUserNotificationCenter.current().setNotificationCategories([
+            UNNotificationCategory(identifier: "OMNI_PERMISSION", actions: [approve, deny], intentIdentifiers: [], options: []),
             UNNotificationCategory(identifier: "OMNI_APPROVAL", actions: [approve, auto, deny], intentIdentifiers: [], options: [])
         ])
         return true
