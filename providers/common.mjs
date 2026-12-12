@@ -48,15 +48,22 @@ export function genericToolSummary(name, input) {
  * their list from that index on, so tool rows can update in place (running -> done).
  */
 export class Feed {
-  constructor(id, emit) { this.id = id; this.emit = emit; this.keys = null; }
+  constructor(id, emit) { this.id = id; this.emit = emit; this.previous = null; }
+
   update(items) {
-    const keys = items.map((x) => JSON.stringify(x));
-    if (!this.keys) { this.keys = keys; return; }
-    let i = 0;
-    while (i < keys.length && i < this.keys.length && keys[i] === this.keys[i]) i++;
-    if (i === keys.length && keys.length === this.keys.length) return;
-    this.keys = keys;
-    this.emit('transcript', { id: this.id, from: i, items: items.slice(i), total: items.length }, this.id);
+    const previous = this.previous;
+    this.previous = items;
+    if (!previous || previous === items) return;
+    // Histories share immutable items across refreshes. Only compare the
+    // serialized content for rows that were rebuilt from fresh turn data.
+    let from = 0;
+    while (from < previous.length && from < items.length) {
+      const a = previous[from], b = items[from];
+      if (a !== b && JSON.stringify(a) !== JSON.stringify(b)) break;
+      from++;
+    }
+    if (from === previous.length && from === items.length) return;
+    this.emit('transcript', { id: this.id, from, items: items.slice(from), total: items.length }, this.id);
   }
 }
 
