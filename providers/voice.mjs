@@ -7,7 +7,7 @@
 import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
-import { HOME } from './common.mjs';
+import { HOME, refuseUpgrade as refuse } from './common.mjs';
 
 const FORGE_HOME = process.env.FORGE_HOME || path.join(HOME, '.forge');
 // A host that answered is trusted this long before it's asked again.
@@ -129,17 +129,6 @@ function health(host, port, token) {
     req.on('timeout', () => req.destroy());
     req.on('error', () => resolve(0));
   });
-}
-
-/// Turns a WebSocket upgrade down. The reason also goes in `x-omni-error`: the phone can't read the body of a
-/// refused WebSocket, but it can read the headers, so the call screen shows what really went wrong.
-function refuse(socket, status, error) {
-  const body = JSON.stringify({ error });
-  const text = { 400: 'Bad Request', 401: 'Unauthorized', 404: 'Not Found', 502: 'Bad Gateway', 503: 'Service Unavailable' }[status] || 'Error';
-  const header = String(error).replace(/[^\x20-\x7e]/g, '?');
-  try {
-    socket.end(`HTTP/1.1 ${status} ${text}\r\ncontent-type: application/json\r\nx-omni-error: ${header}\r\ncontent-length: ${Buffer.byteLength(body)}\r\nconnection: close\r\n\r\n${body}`);
-  } catch {}
 }
 
 export class ForgeVoice {

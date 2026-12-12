@@ -299,11 +299,28 @@ struct AssistantChatView: View {
     @FocusState private var focused: Bool
 
     private var a: AssistantInfo? { app.assistant(id) }
+    private var isAster: Bool { a?.isAster == true }
+
+    /// Aster's messages, known by forge-voice's id where they have one (so a call that's open stays open as more
+    /// arrive), and whether a time goes over each.
+    private var asterRows: [AsterRowRef] {
+        messages.indices.map { i in
+            AsterRowRef(id: messages[i].id ?? "#\(i)", index: i,
+                        stamp: AsterFormat.showsStamp(messages[i].date, after: i > 0 ? messages[i - 1].date : nil, first: i == 0))
+        }
+    }
+
+    private struct AsterRowRef: Identifiable {
+        let id: String
+        let index: Int
+        let stamp: Bool
+    }
 
     var body: some View {
         ScrollViewReader { proxy in
             ScrollView {
-                LazyVStack(alignment: .leading, spacing: 14) {
+                // Aster's rows space themselves, as in Forge.
+                LazyVStack(alignment: .leading, spacing: isAster ? 0 : 14) {
                     if messages.isEmpty && !streaming {
                         VStack(spacing: 10) {
                             if let a { AssistantIcon(a: a, size: 56) }
@@ -312,9 +329,19 @@ struct AssistantChatView: View {
                         }
                         .frame(maxWidth: .infinity).padding(.top, 80)
                     }
-                    ForEach(Array(messages.enumerated()), id: \.offset) { _, m in bubble(m) }
+                    if isAster {
+                        // As Forge's own apps show her: bubbles, the time after a quiet while, calls as cards that open.
+                        ForEach(asterRows) { row in
+                            let m = messages[row.index]
+                            if row.stamp, let date = m.date { AsterStamp(date: date) }
+                            AsterMessageRow(message: m, step: step)
+                        }
+                    } else {
+                        ForEach(Array(messages.enumerated()), id: \.offset) { _, m in bubble(m) }
+                    }
                     if let error {
                         Label(error, systemImage: "exclamationmark.triangle").font(.footnote).foregroundStyle(.red)
+                            .padding(.top, isAster ? 8 : 0)
                     }
                     Color.clear.frame(height: 1).id("end")
                 }

@@ -39,6 +39,8 @@ private struct ChatContent: View {
     @State private var newTitle = ""
     @State private var clientId = UUID().uuidString
     @State private var calling = false
+    /// A sub-agent picked from the "Waiting on 3 agents" line: its transcript, open over the chat.
+    @State private var agentSheet: SubAgent?
     /// How many of the latest rows are laid out. They're laid out in full (not lazily), so the chat's height is
     /// exact and it opens on the real bottom instead of blank space; earlier rows are one tap away.
     @State private var window = 80
@@ -77,7 +79,9 @@ private struct ChatContent: View {
                         MessageRow(item: item, result: nil,
                                    photos: chat.sentImages[(item.text ?? "").trimmingCharacters(in: .whitespacesAndNewlines)] ?? [])
                     }
-                    if chat.working || chat.macWorking {
+                    if chat.compacting {
+                        CompactingStatusRow()
+                    } else if chat.working || chat.macWorking {
                         HStack(spacing: 8) {
                             if chat.runnerState == "needs_you" {
                                 Image(systemName: "exclamationmark.circle.fill").foregroundStyle(Color.needsYou)
@@ -91,7 +95,7 @@ private struct ChatContent: View {
                         }
                         .padding(.top, 2)
                     } else if let w = chat.waitingOn {
-                        BackgroundStatusRow(text: w)
+                        BackgroundStatusRow(text: w, agents: chat.runningAgents) { agentSheet = $0 }
                     }
                     ForEach(chat.waiting) { w in
                         WaitingRow(message: w, appTitle: chat.appTitle) {
@@ -102,28 +106,32 @@ private struct ChatContent: View {
                             Task { await chat.waitingAction("cancel", qid: w.qid) }
                         }
                     }
-                    Color.clear.frame(height: 1).id("bottom")
+                    // The very bottom, padding and all, so scrolling to it and to the bottom edge land on the same spot.
+                    Color.clear.frame(height: 11).id("bottom")
                 }
                 .padding(.horizontal, 14)
-                .padding(.vertical, 10)
+                .padding(.top, 10)
                 .readingColumn()
             }
             .scrollPosition($position)
             .scrollDismissesKeyboard(.interactively)
             .defaultScrollAnchor(.bottom, for: .initialOffset)
-            // Rows are measured lazily, so the content height keeps changing as a chat opens; stay pinned to the
-            // real bottom through that (only while following the latest), instead of landing in empty space.
+            // While following the latest, stay on the real bottom as the content grows (a chat opening, a reply
+            // coming in); otherwise the rows stay exactly where the reader left them.
             .defaultScrollAnchor(atBottom ? .bottom : nil, for: .sizeChanges)
-            // Follow new content only if the reader was at the bottom when they last scrolled.
-            // (Judging it on every geometry change would flip to "not at bottom" as soon as content grows.)
-            .onScrollGeometryChange(for: ScrollGeometry.self) { $0 } action: { _, g in geo.last = g }
+            // Follow new content only while the reader is at the bottom. That's judged from their own scrolling
+            // (as they drag, and where they stop), never from content growing under them.
+            .onScrollGeometryChange(for: ScrollGeometry.self) { $0 } action: { _, g in
+                geo.last = g
+                if geo.touching, g.isAtBottom != atBottom { atBottom = g.isAtBottom }
+            }
             .onScrollPhaseChange { old, new in
-                if new == .idle, old != .idle, let g = geo.last {
-                    atBottom = g.contentOffset.y + g.containerSize.height >= g.contentSize.height - 120
-                }
+                geo.phase = new
+                if new == .idle, old != .idle, let g = geo.last { atBottom = g.isAtBottom }
             }
             .onChange(of: chat.bump) { _, _ in
-                if atBottom { pinToBottom() }
+                // Never under the reader's finger, or while a flick is still moving the chat.
+                if atBottom, !geo.touching { pinToBottom() }
             }
             .overlay(alignment: .bottomTrailing) {
                 if !atBottom {
@@ -146,6 +154,10 @@ private struct ChatContent: View {
             }
             .onChange(of: chat.loading) { _, loading in
                 if !loading { pinToBottom() }
+            }
+            // Here rather than on the status line, so the transcript stays open when that agent finishes.
+            .sheet(item: $agentSheet) { a in
+                if let aid = a.agentId { SubagentSheet(chatId: chat.id, agentId: aid, initial: a) }
             }
             .safeAreaInset(edge: .bottom, spacing: 0) {
                 VStack(spacing: 8) {
@@ -198,29 +210,29 @@ private struct ChatContent: View {
                     Button { calling = true } label: { Image(systemName: "phone") }
                         .accessibilityLabel("Call Aster")
                 }
+                // The model and the permission shield are on the message box, not in here.
                 Menu {
-                    let modes = app.provider(chat.appId)?.modes ?? []
-                    if !modes.isEmpty {
-                        Picker("Permissions", selection: Binding(
-                            get: { chat.permissionMode ?? chat.summary?.permissionMode ?? app.provider(chat.appId)?.defaultMode ?? "default" },
-                            set: { m in Task { await chat.setMode(m) } })) {
-                            ForEach(modes) { Text($0.label).tag($0.id) }
-                        }
-                        .pickerStyle(.menu)
-                    }
-                    // Which model answers in this chat; applies from the next message.
-                    let models = switchableModels(app.provider(chat.appId))
-                    if !models.isEmpty {
-                        Picker("Model", systemImage: "cpu", selection: Binding(
-                            get: { chat.currentModel.flatMap { modelChoice($0, in: models)?.id } ?? chat.currentModel ?? "" },
-                            set: { chat.chooseModel($0) })) {
-                            ForEach(models) { Text($0.label).tag($0.id) }
-                        }
-                        .pickerStyle(.menu)
-                    }
                     Button("Rename", systemImage: "pencil") { newTitle = title; renaming = true }
                     Button("Copy chat ID", systemImage: "doc.on.doc") {
                         UIPasteboard.general.string = chat.id.replacingOccurrences(of: #"^(codex|forge|claude-[\w-]+):"#, with: "", options: .regularExpression)
+                    }
+                    // Terminal opens only from a chat: a shell on the Mac in this chat's folder, or one already open there.
+                    if app.terminalAllowed != nil {
+                        if let cwd = chat.summary?.cwd ?? app.session(chat.id)?.cwd, !cwd.isEmpty {
+                            Button("Open Terminal Here", systemImage: "apple.terminal") {
+                                Task { await app.openTerminal(in: cwd) }
+                            }
+                        }
+                        if !app.terminals.isEmpty {
+                            Menu("Open Terminals", systemImage: "apple.terminal.on.rectangle") {
+                                ForEach(app.terminals) { t in
+                                    Button { app.showTerminal(t.id) } label: {
+                                        Text(t.title)
+                                        Text(t.shortFolder)
+                                    }
+                                }
+                            }
+                        }
                     }
                     if chat.appId == "claude" {
                         Button("Show on Mac", systemImage: "desktopcomputer.and.arrow.down") {
@@ -276,15 +288,18 @@ private struct ChatContent: View {
         .environment(\.chatTypography, ChatTypography(app: chat.appId))
     }
 
-    /// Lazy rows are measured as they appear, so settle twice.
+    /// Shows the very bottom: the latest row and the status line under it. The marker at the end and the bottom
+    /// edge are the same spot, and it asks for one, then the other, so each call really scrolls (asking again for
+    /// the position it already has can do nothing). Rows can still settle a moment after they appear (pictures,
+    /// a long reply), so it looks again shortly after, unless the reader has scrolled since.
     private func pinToBottom() {
-        // Scroll to the marker under everything (the last row, the live reply and "thinking…"), which makes the
-        // last rows load; then settle on the true bottom. Aiming at the last row instead put it at the bottom
-        // edge, with "thinking…" below the screen, and the follow-up scrolls snapped back: the chat jumped a few
-        // lines every time something arrived while Claude worked.
-        position.scrollTo(id: "bottom", anchor: .bottom)
-        for delay in [0.1, 0.3, 0.7] {
-            DispatchQueue.main.asyncAfter(deadline: .now() + delay) { if atBottom { position.scrollTo(edge: .bottom) } }
+        func pin() {
+            position.scrollTo(id: "bottom", anchor: .bottom)
+            DispatchQueue.main.async { position.scrollTo(edge: .bottom) }
+        }
+        pin()
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) {
+            if atBottom, !geo.touching, let g = geo.last, !g.isAtBottom { pin() }
         }
     }
 
@@ -299,7 +314,7 @@ private struct ChatContent: View {
     private var subtitle: String {
         var bits: [String] = []
         if chat.appId != "claude" || AppCatalog.severalClaudes { bits.append(chat.appTitle) }
-        if let st = chat.runnerState { bits.append(st == "needs_you" ? "Needs you" : st == "idle" ? "Ready" : chat.waitingOn ?? "Working") }
+        if let st = chat.runnerState { bits.append(st == "needs_you" ? "Needs you" : st == "idle" ? "Ready" : chat.compacting ? "Compacting" : chat.waitingOn ?? "Working") }
         else if let live = chat.live {
             let o = ownerLabel(live.owner)
             bits.append(o.isEmpty ? statusLabel(live) : "\(statusLabel(live)) in \(o)")
@@ -354,7 +369,21 @@ private struct ChatContent: View {
     }
 }
 
-final class GeoBox { var last: ScrollGeometry? }
+/// The chat's scroll state that isn't drawn: kept out of SwiftUI's sight so reading it never redraws the chat.
+final class GeoBox {
+    var last: ScrollGeometry?
+    var phase: ScrollPhase = .idle
+    /// The reader's finger is on the chat, or it's still gliding from a flick.
+    var touching: Bool { phase == .tracking || phase == .interacting || phase == .decelerating }
+}
+
+extension ScrollGeometry {
+    /// How far the chat is scrolled up from its very bottom (0 there). The container is the part between the
+    /// bars, which sit over the content as insets.
+    var fromBottom: CGFloat { contentSize.height - containerSize.height - contentInsets.top - contentOffset.y }
+    /// At the bottom, or close enough that following new content doesn't move the reader noticeably.
+    var isAtBottom: Bool { fromBottom <= 20 }
+}
 
 /// Your message waiting on the Mac for the chat's turn there to end. Send now stops that turn and sends it.
 /// One that couldn't be sent is no longer waiting: it says why, with Retry and Dismiss, and keeps its text.
@@ -495,7 +524,8 @@ struct MessageRow: View {
         case "tool":
             ToolRow(item: item, result: result)
         case "system":
-            Text(item.text ?? "").font(.caption).foregroundStyle(.secondary).frame(maxWidth: .infinity)
+            if let c = item.compact { CompactDivider(info: c) }
+            else { Text(item.text ?? "").font(.caption).foregroundStyle(.secondary).frame(maxWidth: .infinity) }
         default:
             EmptyView()
         }

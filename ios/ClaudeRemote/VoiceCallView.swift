@@ -24,10 +24,16 @@ struct VoiceCallView: View {
 
     private var header: some View {
         VStack(spacing: 10) {
-            AppIcon(app: "forge", size: 72)
+            // Aster herself, as on Forge's call screen.
+            Image("Aster")
+                .resizable()
+                .interpolation(.high)
+                .scaledToFit()
+                .frame(width: 96, height: 96)
+                .accessibilityHidden(true)
             Text("Aster").font(.title3.weight(.semibold))
             Text(call.statusLine)
-                .font(.largeTitle.weight(.bold))
+                .font(.title2.weight(.semibold))
                 .contentTransition(.opacity)
                 .animation(.easeInOut(duration: 0.2), value: call.statusLine)
             if let detail = call.detailLine {
@@ -57,9 +63,13 @@ struct VoiceCallView: View {
     private var transcript: some View {
         ScrollViewReader { proxy in
             ScrollView {
+                // As Forge's call screen: what was said, and a run of steps kept together between.
                 LazyVStack(alignment: .leading, spacing: 14) {
-                    ForEach(call.lines) { line in
-                        CallLineRow(line: line).id(line.id)
+                    ForEach(CallTranscriptItem.items(call.lines)) { item in
+                        switch item {
+                        case .tools(let lines): AsterToolGroup(lines: lines).id(item.id)
+                        case .line(let line): CallLineRow(line: line).id(item.id)
+                        }
                     }
                 }
                 .padding(.horizontal, 24)
@@ -67,9 +77,9 @@ struct VoiceCallView: View {
                 .readingColumn()
             }
             .scrollIndicators(.hidden)
-            .onChange(of: call.lines.last?.text) { _, _ in
-                guard let last = call.lines.last?.id else { return }
-                withAnimation(.easeOut(duration: 0.2)) { proxy.scrollTo(last, anchor: .bottom) }
+            .onChange(of: call.lines) { _, lines in
+                guard let last = CallTranscriptItem.items(lines).last?.id else { return }
+                withAnimation(.snappy) { proxy.scrollTo(last, anchor: .bottom) }
             }
         }
         .frame(maxHeight: .infinity)
@@ -105,7 +115,8 @@ struct VoiceCallView: View {
     }
 }
 
-/// One line of the call: what you said, what Aster said, a note, or a tool it used.
+/// One line of the call, as Forge sets it: who's speaking over what they said, a problem on the line, or what a job
+/// found. Steps go in a run (AsterToolGroup).
 private struct CallLineRow: View {
     let line: VoiceCall.Line
 
@@ -114,41 +125,22 @@ private struct CallLineRow: View {
         case .you, .aster:
             VStack(alignment: .leading, spacing: 3) {
                 Text(line.speaker == .you ? "You" : "Aster")
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(.secondary)
+                    .font(.system(AsterType.smaller, weight: .semibold))
+                    .foregroundStyle(AsterColor.faint)
                 Text(line.text)
-                    .font(.body)
-                    .foregroundStyle(line.speaker == .you ? .secondary : .primary)
+                    .font(.system(AsterType.body))
+                    .foregroundStyle(line.speaker == .you ? Color.secondary : Color.primary)
                     .textSelection(.enabled)
             }
             .frame(maxWidth: .infinity, alignment: .leading)
-        case .note:
+        case .note, .job:
             Text(line.text)
-                .font(.footnote)
-                .foregroundStyle(.secondary)
-                .frame(maxWidth: .infinity, alignment: .center)
-                .multilineTextAlignment(.center)
+                .font(.system(AsterType.small))
+                .foregroundStyle(line.speaker == .note ? Color.orange : Color.secondary)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .textSelection(.enabled)
         case .tool:
-            HStack(alignment: .firstTextBaseline, spacing: 8) {
-                toolMark
-                    .frame(width: 16)
-                VStack(alignment: .leading, spacing: 1) {
-                    Text(line.text).font(.footnote)
-                    if let detail = line.tool?.detail, !detail.isEmpty {
-                        Text(detail).font(.caption).foregroundStyle(.secondary).lineLimit(2)
-                    }
-                }
-            }
-            .foregroundStyle(.secondary)
-        }
-    }
-
-    @ViewBuilder private var toolMark: some View {
-        switch line.tool?.state {
-        case .running?: ProgressView().controlSize(.mini)
-        case .failed?: Image(systemName: "xmark.circle").foregroundStyle(.red)
-        case .needsYes?: Image(systemName: "questionmark.circle").foregroundStyle(.orange)
-        default: Image(systemName: "checkmark.circle")
+            if let tool = line.tool { AsterToolRow(tool: tool) }
         }
     }
 }

@@ -92,7 +92,7 @@ struct VoiceProblem: Codable, Equatable {
 }
 
 /// One tool call, as the call screen lists it.
-struct VoiceToolUse: Codable, Equatable, Identifiable {
+struct VoiceToolUse: Codable, Hashable, Identifiable {
     enum State: String, Codable {
         case running, done, failed, needsYes
     }

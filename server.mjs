@@ -29,6 +29,8 @@ import { kindOf, claudeDecision, claudeForm, formResult, macPromptGate, MAC_AWAY
 import { ForgeVoice, ForgeVoiceLine, refuseUpgrade } from './providers/voice.mjs';
 import { claudeImages, imageRefs, readImage } from './providers/images.mjs';
 import { AgentTracker, AGENT_TOOLS, honestStatus } from './providers/subagents.mjs';
+import { sdkCompacting, compactInfo, cleanSummary, CompactTrail } from './providers/compact.mjs';
+import { Terminals } from './providers/terminal.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const HOME = os.homedir();
@@ -269,6 +271,10 @@ const suggestOn = () => config.suggestions === true;
 const suggestions = new Suggestions({ enabled: suggestOn() });
 const permHook = new PermissionHook({ port: config.port, rank: EDITION === 'connect' ? 1 : 2, settingsFiles: ACCOUNTS_ON ? CLAUDE_ACCOUNTS.map((a) => path.join(a.dir, 'settings.json')) : null });
 permHook.start();
+// Terminal: a shell on this Mac from a paired device (providers/terminal.mjs). config.json's `terminal` is the
+// "Allow Terminal from paired devices" switch in Omni Connect › Settings › Phone; it's off unless set to true.
+const terminalAllowed = () => config.terminal === true;
+const terminals = new Terminals({ allowed: terminalAllowed, idleMs: Number(process.env.OMNI_TERMINAL_IDLE_MS) || undefined });
 
 // Child processes must use this Mac's own Claude Code login, not the desktop app's private proxy.
 function childEnv() {
@@ -507,7 +513,9 @@ function normalize(messages, chatId) {
     const msg = m.message || {};
     if (m.type === 'system') {
       const t = msg.content || msg.subtype || '';
-      if (typeof t === 'string' && t && !/^\s*$/.test(t)) items.push({ kind: 'system', uuid: m.uuid, text: clip(cleanUserText(t), 600) });
+      // A compaction stays a "system" note for apps that don't know `compact`; newer ones draw it as a divider.
+      if (m.compact) items.push({ kind: 'system', uuid: m.uuid, text: 'Conversation compacted', compact: m.compact });
+      else if (typeof t === 'string' && t && !/^\s*$/.test(t)) items.push({ kind: 'system', uuid: m.uuid, text: clip(cleanUserText(t), 600) });
       continue;
     }
     if (m.parent_tool_use_id) continue; // subagent internals
@@ -550,7 +558,8 @@ function entryToMessage(d, sidechain = false) {
   if (d.type === 'user' && typeof d.message?.content === 'string') {
     const c = d.message.content.trim();
     if (c.startsWith('<command-name>') || c.startsWith('<local-command-caveat>')) return null;
-    const m = c.match(/^<local-command-stdout>([\s\S]*)<\/local-command-stdout>$/);
+    // A command's output, or its error (a /compact that failed says why), is a note too.
+    const m = c.match(/^<local-command-(?:stdout|stderr)>([\s\S]*)<\/local-command-(?:stdout|stderr)>$/);
     if (m) return m[1].trim() ? { type: 'system', uuid: d.uuid, message: { content: m[1].replace(/`/g, '').trim() }, parent_tool_use_id: null } : null;
   }
   if (d.type === 'user' || d.type === 'assistant') return { type: d.type, uuid: d.uuid, message: d.message, parent_tool_use_id: null };
@@ -562,20 +571,44 @@ function entryToMessage(d, sidechain = false) {
     if (!sidechain && typeof p === 'string' && p.trimStart().startsWith('<agent-message')) return null;   // a sub-agent's report, shown on its row
     return { type: 'user', uuid: d.uuid, message: { role: 'user', content: p }, parent_tool_use_id: null };
   }
-  if (d.type === 'system' && d.subtype === 'compact_boundary') return { type: 'system', uuid: d.uuid, message: { content: 'Conversation compacted' }, parent_tool_use_id: null };
+  if (d.type === 'system' && d.subtype === 'compact_boundary') return { type: 'system', uuid: d.uuid, message: { content: 'Conversation compacted' }, compact: compactInfo(d), parent_tool_use_id: null };
   return null;
+}
+/**
+ * A transcript line as a chat message, minding compaction (providers/compact.mjs): the summary after a
+ * boundary goes on its divider, and what compaction leaves behind ("No response requested.", /compact's own
+ * "Compacted" note) is left out. `c` is the transcript's cache entry (its trail and items); `msgs` this read's.
+ */
+function transcriptMessage(c, d, msgs, sidechain = false) {
+  const role = c.trail.add(d);
+  if (role === 'filler' || role === 'leftover') return null;
+  if (role === 'summary') { attachSummary(c, msgs, cleanSummary(d.message?.content)); return null; }
+  return entryToMessage(d, sidechain);
+}
+function attachSummary(c, msgs, summary) {
+  if (!summary) return;
+  for (let i = msgs.length - 1; i >= Math.max(0, msgs.length - 30); i--) {
+    if (msgs[i].compact) { msgs[i].compact.summary ||= summary; return; }
+  }
+  // The boundary came in an earlier read: change its divider and have the watcher send it again.
+  for (let i = c.items.length - 1; i >= Math.max(0, c.items.length - 30); i--) {
+    const it = c.items[i];
+    if (!it.compact) continue;
+    if (!it.compact.summary) { c.items[i] = { ...it, compact: { ...it.compact, summary } }; c.changedFrom = Math.min(c.changedFrom ?? i, i); }
+    return;
+  }
 }
 function readTranscriptSync(id) {
   let c = tcache.get(id);
   if (!c || !c.file) {
     const file = transcriptFile(id);
     if (!file) return [];
-    c = { file, offset: 0, rest: Buffer.alloc(0), items: [], pictures: new Map(), agents: new AgentTracker() };
+    c = { file, offset: 0, rest: Buffer.alloc(0), items: [], pictures: new Map(), agents: new AgentTracker(), trail: new CompactTrail() };
     tcache.set(id, c);
     if (tcache.size > 40) tcache.delete(tcache.keys().next().value);
   }
   let st; try { st = fs.statSync(c.file); } catch { return c.items; }
-  if (st.size < c.offset) { c.offset = 0; c.rest = Buffer.alloc(0); c.items = []; c.pictures = new Map(); c.agents = new AgentTracker(); }
+  if (st.size < c.offset) { c.offset = 0; c.rest = Buffer.alloc(0); c.items = []; c.pictures = new Map(); c.agents = new AgentTracker(); c.trail = new CompactTrail(); c.changedFrom = 0; }
   if (st.size > c.offset) {
     const buf = Buffer.alloc(st.size - c.offset);
     const fd = fs.openSync(c.file, 'r');
@@ -596,7 +629,7 @@ function readTranscriptSync(id) {
         try {
           const d = JSON.parse(line.toString('utf8'));
           c.agents.add(d);
-          const m = queued ? null : entryToMessage(d);
+          const m = queued ? (c.trail.add(d), null) : transcriptMessage(c, d, msgs);
           if (m) {
             msgs.push(m);
             if (m.uuid && line.includes(IMAGE_KEY)) c.pictures.set(m.uuid, [base + start, nl - start]);
@@ -651,9 +684,15 @@ function watchSession(id) {
     if (st.size === w.size) return;
     w.size = st.size;
     const items = readTranscriptSync(id);
-    if (w.len === -1) { w.len = items.length; emit('transcript', { id, from: items.length, items: [], total: items.length }, id); return; }
-    if (items.length !== w.len) {
-      const from = Math.min(w.len, items.length);
+    const c2 = tcache.get(id);
+    // A /compact started or finished in the Claude app: the chat's row says so.
+    if (c2 && c2.trail.compacting !== !!w.compacting) { w.compacting = c2.trail.compacting; indexCache.at = 0; scheduleSessionsEvent(); }
+    if (w.len === -1) { w.len = items.length; if (c2) c2.changedFrom = null; emit('transcript', { id, from: items.length, items: [], total: items.length }, id); return; }
+    // An earlier item changed (a divider got its summary): send from there.
+    const changed = c2?.changedFrom ?? null;
+    if (c2) c2.changedFrom = null;
+    if (items.length !== w.len || changed != null) {
+      const from = Math.min(w.len, items.length, changed ?? Infinity);
       emit('transcript', { id, from, items: items.slice(from), total: items.length }, id);
       w.len = items.length;
     }
@@ -750,6 +789,10 @@ function pulseAgents(id, w) {
   const first = w.agentsKey === undefined;
   w.agentsKey = key;
   emit('agents', { id, agents, activity }, id);
+  // The chat list shows only what still runs, so an agent's next step doesn't send every phone to fetch it again.
+  const listKey = JSON.stringify([agents.map((a) => a.state), activity]);
+  if (listKey === w.agentsListKey) return;
+  w.agentsListKey = listKey;
   if (!first) { indexCache.at = 0; scheduleSessionsEvent(); }
 }
 
@@ -762,16 +805,16 @@ function readAgentTranscriptSync(id, agentId) {
     const main = tcache.get(id)?.file || transcriptFile(id);
     const file = main && subagentFile(main, agentId);
     if (!file || !fs.existsSync(file)) return null;
-    c = { file, offset: 0, rest: Buffer.alloc(0), items: [], agents: new AgentTracker({ sidechain: true }) };
+    c = { file, offset: 0, rest: Buffer.alloc(0), items: [], agents: new AgentTracker({ sidechain: true }), trail: new CompactTrail({ sidechain: true }) };
     acache.set(key, c);
     if (acache.size > 20) acache.delete(acache.keys().next().value);
   }
   const lines = newLines(c);
-  if (c.reset) { c.reset = false; c.items = []; c.agents = new AgentTracker({ sidechain: true }); }
+  if (c.reset) { c.reset = false; c.items = []; c.agents = new AgentTracker({ sidechain: true }); c.trail = new CompactTrail({ sidechain: true }); }
   const msgs = [];
   for (const line of lines) {
     if (!line) continue;
-    try { const d = JSON.parse(line); c.agents.add(d); const m = entryToMessage(d, true); if (m) msgs.push(m); } catch {}
+    try { const d = JSON.parse(line); c.agents.add(d); const m = transcriptMessage(c, d, msgs, true); if (m) msgs.push(m); } catch {}
   }
   if (msgs.length) c.items.push(...normalize(msgs));
   return c;
@@ -841,7 +884,7 @@ function tailLines(file, bytes) {
 const macBgCache = new Map(); // chat id -> { key, act }
 function macActivity(id, lp, cwd) {
   const proc = { alive: true, since: lp.startedAt || 0 };
-  if (tcache.get(id)?.agents) { readTranscriptSync(id); return tcache.get(id).agents.activity(proc); }
+  if (tcache.get(id)?.agents) { readTranscriptSync(id); const c = tcache.get(id); return { ...c.agents.activity(proc), compacting: c.trail.compacting }; }
   const acct = accountOf(id);
   const guess = acct && cwd ? path.join(acct.projectsDir, cwd.replace(/[^a-zA-Z0-9]/g, '-'), rawId(id) + '.jsonl') : null;
   const file = guess && fs.existsSync(guess) ? guess : transcriptFile(id);
@@ -849,13 +892,14 @@ function macActivity(id, lp, cwd) {
   const key = `${st.size}:${st.mtimeMs}:${proc.since}`;
   const hit = macBgCache.get(id);
   if (hit?.key === key) return hit.act;
-  const t = new AgentTracker();
+  const t = new AgentTracker(), trail = new CompactTrail();
   for (const line of tailLines(file, 512 * 1024)) {
-    if (line.startsWith('{"type":"queue-operation"') || line.includes('"type":"user"') || line.includes('"type":"assistant"') || line.includes('"queued_command"')) {
-      try { t.add(JSON.parse(line)); } catch {}
+    if (line.startsWith('{"type":"queue-operation"') || line.includes('"type":"user"') || line.includes('"type":"assistant"') || line.includes('"queued_command"') || line.includes('"compact_boundary"')) {
+      try { const d = JSON.parse(line); t.add(d); trail.add(d); } catch {}
     }
   }
   const act = t.activity(proc);
+  act.compacting = trail.compacting;
   if (t.mainIdle) {
     // Agents started earlier than these lines: running until their meta file says finished (or a notification
     // here ended them), and only if this process ran them.
@@ -877,6 +921,8 @@ function macActivity(id, lp, cwd) {
 }
 function honestLive(live, id, lp, cwd) {
   const act = macActivity(id, lp, cwd);
+  // A /compact typed in the Claude app is still going: compacting, not thinking (nor waiting on agents).
+  if (act?.compacting && lp.status === 'busy') { live.compacting = true; return; }
   const st = honestStatus(live.status, act);
   if (st !== live.status) { live.status = st; live.background = { agents: act.agents, tasks: act.tasks }; }
 }
@@ -1041,12 +1087,28 @@ class Runner {
     indexCache.at = 0;
     emit('sessions', {});
   }
+  /// The reply being written, to the phones: only when it changed (the same text again is no news).
+  sendPartial() {
+    if (this.partial === (this.sentPartial ?? '')) return;
+    this.sentPartial = this.partial;
+    emit('partial', { id: this.id, text: this.partial }, this.id);
+  }
   bgCounts() {
     let agents = 0, tasks = 0;
     for (const t of this.bg.values()) { if (/agent/.test(t.task_type || '') || t.subagent_type) agents++; else tasks++; }
     return { agents, tasks };
   }
-  bgInfo() { return this.state === 'background' ? { background: this.bgCounts() } : {}; }
+  /// What the phone shows besides the state: the background work it waits on, and whether it's compacting.
+  bgInfo() { return { ...(this.state === 'background' ? { background: this.bgCounts() } : {}), ...(this.compacting ? { compacting: true } : {}) }; }
+  /// Claude Code compacting the conversation (automatically or for /compact): the phone shows that, not thinking.
+  setCompacting(on, m) {
+    if (!!this.compacting === on) return;
+    this.compacting = on;
+    if (!on && m?.compact_result === 'failed') emit('error', { id: this.id, message: `Couldn't compact the conversation${m.compact_error ? `: ${m.compact_error}` : '.'}` }, this.id);
+    emit('state', { id: this.id, state: this.state, permissionMode: this.permissionMode, ...this.bgInfo() }, this.id);
+    indexCache.at = 0;
+    scheduleSessionsEvent();
+  }
   noteMain(done) { if (this.mainDone !== done) { this.mainDone = done; this.setState(this.base || this.state); } }
   /// Background agents and commands, from the level message (CLIs that send it) or the start and end edges.
   noteTask(m) {
@@ -1065,6 +1127,8 @@ class Runner {
     try {
       for await (const m of this.q) {
         this.lastActive = Date.now();
+        const compacting = sdkCompacting(m);
+        if (compacting !== null) this.setCompacting(compacting, m);
         if (m.type === 'stream_event') {
           const ev = m.event;
           if (m.parent_tool_use_id) continue;
@@ -1072,7 +1136,7 @@ class Runner {
             this.partial += ev.delta.text;
             if (!this.partialTimer) this.partialTimer = setTimeout(() => {
               this.partialTimer = null;
-              emit('partial', { id: this.id, text: this.partial }, this.id);
+              this.sendPartial();
             }, 120);
           } else if (ev?.type === 'message_start') {
             this.partial = '';
@@ -1081,12 +1145,15 @@ class Runner {
             this.noteMain(!['tool_use', 'pause_turn'].includes(ev.delta.stop_reason));
           }
         } else if (m.type === 'assistant') {
-          this.partial = '';
+          // A sub-agent's steps come through here too (parent_tool_use_id set), one for each tool it calls. They
+          // leave the main reply alone: clearing it for each one sent the phone an empty partial on every agent
+          // step, and the phone followed each to the bottom, so a chat waiting on its agents kept jumping.
           if (!m.parent_tool_use_id) {
+            this.partial = '';
             const texts = (m.message?.content || []).filter((c) => c.type === 'text' && c.text?.trim());
             if (texts.length) this.lastText = texts[texts.length - 1].text;
+            this.sendPartial();
           }
-          emit('partial', { id: this.id, text: '' }, this.id);
           this.setState('running');
         } else if (m.type === 'prompt_suggestion') {
           // Claude Code's own guess at your next message; it comes just after the turn's result.
@@ -1096,6 +1163,7 @@ class Runner {
           }
         } else if (m.type === 'result') {
           this.partial = '';
+          this.setCompacting(false);
           this.lastResult = { isError: m.is_error, text: m.is_error ? (m.result || m.subtype) : null, cost: m.total_cost_usd };
           emit('result', { id: this.id, ...this.lastResult }, this.id);
           // A result while background agents still run isn't the end: Claude wakes again for their reports.
@@ -1176,6 +1244,7 @@ class Runner {
     try { this.q.close?.(); } catch {}
     this.wake?.();
     if (runners.get(this.id) === this) runners.delete(this.id);
+    this.compacting = false;
     this.state = 'closed';
     emit('state', { id: this.id, state: 'closed' }, this.id);
     indexCache.at = 0;
@@ -1557,8 +1626,10 @@ function authed(req, url) {
   return t ? tokenOk(t) : tokenOk(cookieToken(req));
 }
 const AUTH_COOKIE = () => `cr_token=${config.token}; Path=/; Max-Age=31536000; HttpOnly; SameSite=Lax`;
-const STATIC = { '/': 'index.html', '/index.html': 'index.html', '/app.js': 'app.js', '/style.css': 'style.css', '/manifest.json': 'manifest.json', '/icon.svg': 'icon.svg', '/icon-192.png': 'icon-192.png', '/icon-512.png': 'icon-512.png', '/sw.js': 'sw.js' };
-const TYPES = { html: 'text/html; charset=utf-8', js: 'text/javascript', css: 'text/css', json: 'application/json', svg: 'image/svg+xml', png: 'image/png' };
+const STATIC = { '/': 'index.html', '/index.html': 'index.html', '/app.js': 'app.js', '/style.css': 'style.css', '/manifest.json': 'manifest.json', '/icon.svg': 'icon.svg', '/icon-192.png': 'icon-192.png', '/icon-512.png': 'icon-512.png', '/sw.js': 'sw.js',
+  // xterm.js for the page's terminal (MIT, see public/vendor/xterm/LICENSE), loaded only when a terminal opens.
+  '/vendor/xterm/xterm.mjs': 'vendor/xterm/xterm.mjs', '/vendor/xterm/addon-fit.mjs': 'vendor/xterm/addon-fit.mjs', '/vendor/xterm/xterm.css': 'vendor/xterm/xterm.css' };
+const TYPES = { html: 'text/html; charset=utf-8', js: 'text/javascript', mjs: 'text/javascript', css: 'text/css', json: 'application/json', svg: 'image/svg+xml', png: 'image/png' };
 
 /// The request's address, or null when it can't be read (an absolute URL with a bad port, say).
 function requestURL(req) {
@@ -1658,7 +1729,7 @@ code{word-break:break-all;font-size:12px;color:#a29f94;display:block;max-width:3
       return send(res, 200, {
         name: macName(), edition: EDITION, port: config.port, tailscale: { ip, dns }, hasPassword: accounts.hasPassword, password: accounts.shownPassword,
         address: dns ? `${dns.split('.')[0]}` : ip, url: ip ? `http://${ip}:${config.port}` : null, dnsUrl: dns ? `http://${dns}:${config.port}` : null,
-        devices: accounts.list(), push: push.status(), claude, tools,
+        devices: accounts.list(), push: push.status(), claude, tools, terminal: { on: terminalAllowed(), open: terminals.count },
         providers: [...CLAUDE_ACCOUNTS.map((a) => a.id), ...PROVIDER_LIST.map((x) => x.id)], localModels: (await assistants.summary().catch(() => [])).filter?.(a => a.kind === 'chat') ?? [],
       });
     }
@@ -1666,6 +1737,17 @@ code{word-break:break-all;font-size:12px;color:#a29f94;display:block;max-width:3
     // Separate Claude accounts (Settings › AI tools in Omni Connect). Saved now, used from the next start.
     if (p === '/api/admin/claude-accounts' && req.method === 'GET') return send(res, 200, claudeAccountsSetting());
     if (p === '/api/admin/claude-accounts' && req.method === 'POST') { saveClaudeAccounts(await body(req, 64 * 1024)); return send(res, 200, claudeAccountsSetting()); }
+    // "Allow Terminal from paired devices" (Settings › Phone in Omni Connect). Off closes every open terminal.
+    if (p === '/api/admin/terminal' && req.method === 'GET') return send(res, 200, { on: terminalAllowed(), open: terminals.count });
+    if (p === '/api/admin/terminal' && req.method === 'POST') {
+      const b = await body(req, 4096);
+      if (typeof b.on !== 'boolean') return send(res, 400, { error: 'Say whether Terminal is on.' });
+      config.terminal = b.on;
+      saveJSON(CONFIG_FILE, config);
+      if (!b.on) terminals.closeAll('turned off');
+      console.log(`terminal: ${b.on ? 'allowed' : 'turned off'} from Omni Connect`);
+      return send(res, 200, { on: terminalAllowed(), open: terminals.count });
+    }
     if (p === '/api/admin/name' && req.method === 'POST') { config.displayName = String((await body(req)).name || '').slice(0, 60) || undefined; saveJSON(CONFIG_FILE, config); return send(res, 200, { name: macName() }); }
     if (p === '/api/admin/pair-code' && req.method === 'POST') {
       const { code, expiresAt } = accounts.newCode();
@@ -1896,6 +1978,9 @@ code{word-break:break-all;font-size:12px;color:#a29f94;display:block;max-width:3
     const claudes = CLAUDE_ACCOUNTS.map((a) => ({ ...CLAUDE_INFO, id: a.id, name: a.name, short: a.short || undefined, kind: 'claude' }));
     return send(res, 200, { providers: [...claudes, ...others] });
   }
+
+  // Terminal (its own key check is the one above; the switch is checked in there).
+  if (await terminals.handle(req, res, url, { send, body })) return;
 
   if (p === '/api/folders' && req.method === 'GET') {
     const list = await sessionIndex();
@@ -2157,7 +2242,7 @@ code{word-break:break-all;font-size:12px;color:#a29f94;display:block;max-width:3
   }
 
   if (p === '/api/forget' && req.method === 'POST') { res.setHeader('set-cookie', 'cr_token=; Path=/; Max-Age=0; HttpOnly; SameSite=Lax'); return send(res, 200, { ok: true }); }
-  if (p === '/api/info' && req.method === 'GET') return send(res, 200, { host: macName(), version: '2.0', edition: EDITION, owner: OWNER, providers: [...CLAUDE_ACCOUNTS.map((a) => a.id), ...PROVIDER_LIST.map((x) => x.id)] });
+  if (p === '/api/info' && req.method === 'GET') return send(res, 200, { host: macName(), version: '2.0', edition: EDITION, owner: OWNER, terminal: terminalAllowed(), providers: [...CLAUDE_ACCOUNTS.map((a) => a.id), ...PROVIDER_LIST.map((x) => x.id)] });
   return send(res, 404, { error: 'not found' });
 }
 
@@ -2172,7 +2257,7 @@ const server = http.createServer((req, res) => {
 server.requestTimeout = 0;
 server.headersTimeout = 30000;
 
-// WebSockets. Only one so far: a call to Forge's voice line, with the same key as every other route.
+// WebSockets: a terminal, or a call to Forge's voice line. Both take the same key as every other route.
 // It runs before any key check, outside the HTTP handler's catch, and nothing catches what it throws: so
 // nothing in it may throw. A request whose address can't be read (`GET http://a:99999/x`) gets a 400.
 function upgrade(req, socket, head) {
@@ -2182,6 +2267,10 @@ function upgrade(req, socket, head) {
     if (!url) return refuseUpgrade(socket, 400, 'bad request');
     // Every refusal is logged, so a call that never got through can be looked up here.
     const from = req.socket.remoteAddress || 'a phone';
+    if (url.pathname.startsWith('/api/terminals/')) {
+      if (!authed(req, url)) { console.log(`terminal: refused a connection from ${from}: its key wasn't accepted`); return refuseUpgrade(socket, 401, 'bad token'); }
+      return terminals.upgrade(req, socket, head, url);
+    }
     if (url.pathname !== '/api/voice/forge') { console.log(`voice: no WebSocket at ${url.pathname} for ${from}`); return refuseUpgrade(socket, 404, 'not found'); }
     if (!authed(req, url)) { console.log(`voice: refused a call from ${from}: its key wasn't accepted`); return refuseUpgrade(socket, 401, 'bad token'); }
     forgeVoice.relay(req, socket, head).catch(() => refuseUpgrade(socket, 502, "Couldn't reach Forge's voice line on this Mac."));
@@ -2281,6 +2370,8 @@ async function shutdown() {
   // Let running turns finish first (up to 10 min), so a restart never cuts Claude off mid-reply.
   if (shuttingDown) return; shuttingDown = true;
   try { loginProc?.kill(); } catch {}
+  // Terminals' shells don't outlive the server (nothing could reach them after it).
+  terminals.closeAll('restart');
   const end = Date.now() + 10 * 60 * 1000;
   const busy = () => [...runners.values()].some(r => r.state === 'running' || r.state === 'starting' || r.state === 'background' || r.pending.size) || PROVIDERS.codex?.busyCount() > 0;
   while (Date.now() < end && busy()) await new Promise(r => setTimeout(r, 1000));

@@ -67,6 +67,7 @@ The app bundles Node and the server, but **not** Claude Code: it uses the Claude
 - Approve or deny tool use, answer questions, approve plans and fill in what an MCP tool asks for, from the phone. Waiting chats show in the list's Needs you group.
 - With Settings › Notifications › Also prompts from the Mac's Claude app on, prompts from Claude chats in the Mac app or a terminal show in Omni too (Omni adds a hook to Claude Code's settings).
 - Stop a running turn. Chat with local models and web assistants.
+- Open a terminal on the Mac from a chat: your login shell, in the chat's folder (••• › Open Terminal Here). Interactive programs work (vim, top, claude). A shell keeps running about 30 minutes after you leave it, so you can come back to it, scrollback and all, from any chat's ••• › Open Terminals.
 
 ## Run the server without the Mac app
 For development you can run the server directly with your own Node:
@@ -83,6 +84,7 @@ Environment variables: `OMNI_DATA_DIR` (data folder), `OMNI_EDITION` (`connect` 
 - **Codex** (`providers/codex.mjs`) reads chats with `codex app-server` and runs a chat with an app-server of its own. Codex lets only one program write to a chat at a time: if the Codex app or a terminal has it open, close it there or use **Send as a copy**.
 - **OpenCode** (`providers/opencode.mjs`) talks to the OpenCode background service and starts it if needed. OpenCode chats are shared live between the OpenCode app and the phone.
 - To turn one off, set `"codex": false` or `"opencode": false` in the data folder's `config.json` and restart.
+- **Terminal** (`providers/terminal.mjs`): each terminal is the user's login shell in a real pseudo-terminal, made with macOS's own `script` (no native npm module). Phones attach over a WebSocket at `/api/terminals/<id>/socket` (`providers/websocket.mjs`), get the last 512 KB of output, then live output. The iPhone and Omni for Mac draw it with [SwiftTerm](https://github.com/migueldeicaza/SwiftTerm); the web page with xterm.js, vendored in `public/vendor/xterm`.
 - **Calls to Aster** (`providers/voice.mjs`): if the Mac runs Forge's voice line (`forge-voice`), Forge chats get a phone button. The phone opens `/api/voice/forge` with its Omni key, and the server passes the call through to the voice line with Forge's own token (`~/.forge/ws-token`). The button shows only while the voice line answers `GET /health`. It looks on the Mac's Tailscale address, then 127.0.0.1; set `"forgeVoiceHost"` in `config.json` to use another.
 - **Installing from the Apps page** (`providers/apps.mjs`): iOS installs only from HTTPS, so Tailscale Serve has to forward the app hub's `/apps` folder. Run once on the Mac: `tailscale serve --bg --set-path /clauderemote/apps http://127.0.0.1:8798/apps` (8798 is Omni Connect's port). Forward only `/apps`, not the whole server: Serve's requests come from 127.0.0.1, which the Mac-only pages trust. The server checks that an address really reaches it before it hands out install links; until one does, each app's page opens straight from the server and shows that command. Set `"publicURL"` in `config.json` to use another HTTPS address.
 
@@ -91,3 +93,4 @@ Environment variables: `OMNI_DATA_DIR` (data folder), `OMNI_EDITION` (`connect` 
 - Phones sign in with your Omni password or a one-time 6-digit code shown on the Mac. Each phone gets its own key; you can sign a phone out in Omni Connect.
 - Wrong passwords are rate-limited. Sign-ins are checked against a salted hash; a readable copy is kept in the Mac's own config file (readable only by your Mac user account, like the server's master key) so Omni on that Mac can show it in Settings. Only that Mac can ask for it.
 - The server never reads or stores your Claude login; Claude Code keeps it.
+- Terminal: only signed-in devices can open one, with their key, and it runs as your Mac user. It's off until you turn on **Allow Terminal from paired devices** in Omni Connect › Settings › Phone (`"terminal": true` in `config.json`); turning it off again closes any that are open. Nothing typed or shown in a terminal is logged.

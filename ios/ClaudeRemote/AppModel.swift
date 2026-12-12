@@ -33,6 +33,13 @@ final class AppModel {
     var usage: [String: AppUsage] = (try? JSONDecoder().decode([String: AppUsage].self, from: UserDefaults.standard.data(forKey: "usage") ?? Data())) ?? [:]
     private var usageAt = Date.distantPast
     var debugShowNew = false   // `-new` launch argument (testing): opens the New chat sheet
+    /// `-terminal [folder]` launch argument (testing): opens a terminal there ("" = the Mac's choice), and
+    /// `-terminalRun <command>` types a command into it.
+    var debugTerminal: String? = {
+        let a = ProcessInfo.processInfo.arguments
+        guard let i = a.firstIndex(of: "-terminal") else { return nil }
+        return i + 1 < a.count && !a[i + 1].hasPrefix("-") ? a[i + 1] : ""
+    }()
     /// Mac: bumped by New chat (⌘N); the new-chat view on the right takes the cursor.
     var newChatRequest = 0
     /// Which app's chats the list shows: "all", "claude", "codex" or "forge".
@@ -118,6 +125,15 @@ final class AppModel {
     }
     /// Chats whose sub-chats are shown in the list (they're folded away until you tap "3 sub-chats").
     var expandedChats: Set<String> = []
+
+    /// Terminal (TerminalSession.swift): whether the Mac allows it (nil: this Mac's Omni has no Terminal),
+    /// the terminals open there, and where a new one opens (the last folder used, else home).
+    var terminalAllowed: Bool?
+    var terminals: [TerminalInfo] = []
+    var terminalFolder: String?
+    /// Why a terminal couldn't be opened, for an alert.
+    var terminalError: String?
+    @ObservationIgnored var terminalSessions: [String: TerminalSession] = [:]
 
     /// Show each command, file read and search in chats. Off: only the conversation, plus one line saying what it's doing.
     var showTools: Bool = UserDefaults.standard.bool(forKey: "showTools") {
@@ -392,6 +408,7 @@ final class AppModel {
             }
             if first { settleSeen() }
             lastError = nil
+            await loadTerminals()
             if hostName == "Mac", let info: InfoResponse = try? await api.get("/api/info") {
                 hostName = info.host.replacingOccurrences(of: ".local", with: "")
                 macOwner = info.owner ?? true

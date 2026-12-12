@@ -10,6 +10,7 @@ struct ClaudeRemoteApp: App {
     var body: some Scene {
         WindowGroup {
             RootView()
+                .modifier(TerminalErrorAlert())
                 .environment(app)
                 .tint(Color.accentColor)
                 #if targetEnvironment(macCatalyst)
@@ -49,6 +50,8 @@ struct RootView: View {
             let aid = String(id.dropFirst("assistant:".count))
             if let a = app.assistant(aid), a.opensInside { WebAssistantView(a: a).id(id) }
             else { AssistantChatView(id: aid).id(id) }
+        } else if id.hasPrefix("terminal:") {
+            TerminalScreen(id: String(id.dropFirst("terminal:".count))).id(id)
         } else {
             ChatView(id: id).id(id)
         }
@@ -81,6 +84,16 @@ struct RootView: View {
         } else {
             PairView()
         }
+    }
+}
+
+/// Why a terminal couldn't be opened (Terminal turned off on the Mac, a folder that's gone…).
+struct TerminalErrorAlert: ViewModifier {
+    @Environment(AppModel.self) private var app
+    func body(content: Content) -> some View {
+        content.alert("Couldn't open a terminal", isPresented: Binding(get: { app.terminalError != nil }, set: { if !$0 { app.terminalError = nil } })) {
+            Button("OK") { app.terminalError = nil }
+        } message: { Text(app.terminalError ?? "") }
     }
 }
 

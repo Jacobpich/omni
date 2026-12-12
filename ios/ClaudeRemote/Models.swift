@@ -43,6 +43,7 @@ struct LiveState: Codable, Hashable {
     var detail: String?    // Claude: what it's waiting for ("dialog open", "input needed"…)
     var since: Double?     // when the status last changed (ms)
     var background: BackgroundWork?   // status "background": the main agent is done, these still run
+    var compacting: Bool?  // squeezing the earlier conversation into a summary (status stays "running")
 }
 
 struct ChatSummary: Codable, Identifiable, Hashable {
@@ -129,15 +130,26 @@ struct Item: Codable, Hashable, Identifiable {
     var isError: Bool?
     /// Pictures: what a tool step returned (on its result), what you attached, or what a model made (kind "image").
     var imageRefs: [ImageRef]?
+    /// Where the chat compacted (a "system" item): drawn as a divider, with the summary it kept.
+    var compact: CompactInfo?
     var pending = false       // our own message, still on its way to the Mac
     var echo = false          // our own message, shown until the Mac's copy of it arrives
 
     var id: UUID { localId }
 
     enum CodingKeys: String, CodingKey {
-        case kind, uuid, text, images, name, summary, toolUseId, isError, imageRefs
+        case kind, uuid, text, images, name, summary, toolUseId, isError, imageRefs, compact
         case toolId = "id"
     }
+}
+
+/// A compaction: when (ms), "auto" or "manual", how many tokens the conversation had, and its summary
+/// (Claude only; Codex and Forge keep none).
+struct CompactInfo: Codable, Hashable {
+    var at: Double?
+    var trigger: String?
+    var tokens: Int?
+    var summary: String?
 }
 
 struct RunnerInfo: Codable, Hashable {
@@ -147,6 +159,7 @@ struct RunnerInfo: Codable, Hashable {
     var model: String?
     var partial: String?
     var background: BackgroundWork?
+    var compacting: Bool?
 }
 
 struct TranscriptResponse: Codable {
@@ -185,6 +198,7 @@ struct StateEvent: Codable {
     var model: String?
     var permissionMode: String?
     var background: BackgroundWork?
+    var compacting: Bool?
 }
 
 struct PartialEvent: Codable { var id: String; var text: String }
@@ -362,7 +376,8 @@ func sourceTag(_ s: ChatSummary) -> String? {
 }
 
 func statusLabel(_ live: LiveState?) -> String {
-    switch live?.status {
+    if live?.compacting == true { return "Compacting" }
+    return switch live?.status {
     case "running": "Working"
     case "needs_you": "Needs you"
     case "starting": "Starting"
@@ -453,6 +468,13 @@ struct AssistantMessage: Codable, Hashable {
     var role: String
     var content: String
     var at: Double?
+    /// Aster's messages also say what they are, so they show as in Forge's own apps (AsterConversation.swift):
+    /// forge-voice's id, "text", "call" or "job", the call itself, and the steps she took for a text or job.
+    /// Older Macs leave them out, and `content` says it all.
+    var id: String?
+    var kind: String?
+    var call: AsterCall?
+    var tools: [VoiceToolUse]?
 }
 
 struct AssistantHistory: Codable { var messages: [AssistantMessage] }

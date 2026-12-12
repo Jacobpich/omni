@@ -63,6 +63,10 @@ final class ChatModel {
         return nil
     }
 
+    /// Compacting the conversation: in this phone's run (from its state), else on the Mac (from the list).
+    var runnerCompacting = false
+    var compacting: Bool { runnerState != nil ? runnerCompacting : live?.compacting == true }
+
     private var streamTask: Task<Void, Never>?
     private var reloadTask: Task<Void, Never>?
     private var suggestTask: Task<Void, Never>?
@@ -113,8 +117,10 @@ final class ChatModel {
                 model = run.model
                 partial = run.partial ?? ""
                 background = run.background
+                runnerCompacting = run.compacting == true
             } else {
                 runnerState = nil
+                runnerCompacting = false
             }
             loading = false
             bump += 1
@@ -256,7 +262,9 @@ final class ChatModel {
                 scheduleReload()
             }
         case "partial":
-            guard let d = try? dec.decode(PartialEvent.self, from: data), d.id == id else { return }
+            // The same text again isn't new output: older Macs send an empty one for every step a sub-agent takes,
+            // which made the chat jump while it waited on its agents.
+            guard let d = try? dec.decode(PartialEvent.self, from: data), d.id == id, d.text != partial else { return }
             partial = d.text
             bump += 1
         case "state":
@@ -269,6 +277,7 @@ final class ChatModel {
             if let m = d.model { model = m }
             if let p = d.permissionMode { permissionMode = p }
             background = d.background
+            runnerCompacting = d.compacting == true && d.state != "closed"
             if d.state == "closed" { Task { await app.refresh(); summary = app.session(id) } }
         case "result":
             guard let d = try? dec.decode(ResultEvent.self, from: data), d.id == id else { return }
