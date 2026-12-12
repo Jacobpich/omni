@@ -51,6 +51,13 @@ export class JsonlLines {
     return this.fragments.length ? Buffer.concat(this.fragments) : null;
   }
 
+  // Scan only the bytes present at stat time, leaving later appends for the next pass.
+  async readUntil(file, size, onLine) {
+    if (size <= this.offset) return;
+    const stream = fs.createReadStream(file, { start: this.offset, end: size - 1, highWaterMark: CHUNK_SIZE });
+    for await (const chunk of stream) this.consume(chunk, onLine);
+  }
+
   consume(chunk, onLine) {
     let start = 0;
     for (let end = chunk.indexOf(10); end !== -1; end = chunk.indexOf(10, start)) {

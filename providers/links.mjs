@@ -5,10 +5,9 @@ import fs from 'node:fs';
 import fsp from 'node:fs/promises';
 import path from 'node:path';
 import os from 'node:os';
-import { execFile } from 'node:child_process';
-import { promisify } from 'node:util';
+import { JsonlLines } from './jsonl.mjs';
 
-const run = promisify(execFile);
+const LINK_MARKER = Buffer.from('ts.net');
 const HOME = os.homedir();
 // Where each Claude account keeps its transcripts, and the prefix its chat ids carry in Omni (server.mjs sets these).
 let claudeProjectDirs = [{ prefix: '', dir: path.join(HOME, '.claude/projects') }];
@@ -37,7 +36,6 @@ export class LinkFinder {
   }
 
   async scan() {
-    const before = JSON.stringify([this.files, Object.keys(this.hits).length]);
     // Claude: one transcript per chat; the file name is the chat id.
     for (const { prefix, dir: root } of claudeProjectDirs) {
       for (const dir of await ls(root)) {
@@ -64,7 +62,7 @@ export class LinkFinder {
         });
       }
     }
-    if (JSON.stringify([this.files, Object.keys(this.hits).length]) !== before || this.dirty) {
+    if (this.dirty) {
       this.dirty = false;
       writeJSON(this.file, { files: this.files, hits: this.hits });
     }
@@ -81,30 +79,22 @@ export class LinkFinder {
 
   /// Reads the lines added to a transcript since last time; only lines that mention ts.net are parsed.
   async readNew(file, onLine) {
-    let st; try { st = await fsp.stat(file); } catch { return; }
-    let from = this.files[file] || 0;
-    if (st.size < from) from = 0;            // rewritten: start over
-    if (st.size === from) return;
-    const fh = await fsp.open(file, 'r');
-    try {
-      const chunk = 4 << 20;
-      let pos = from, carry = '';
-      while (pos < st.size) {
-        const buf = Buffer.alloc(Math.min(chunk, st.size - pos));
-        const { bytesRead } = await fh.read(buf, 0, buf.length, pos);
-        if (!bytesRead) break;
-        pos += bytesRead;
-        const text = carry + buf.subarray(0, bytesRead).toString('utf8');
-        const lines = text.split('\n');
-        carry = lines.pop();
-        for (const l of lines) {
-          if (!l.includes('ts.net')) continue;
-          try { onLine(JSON.parse(l)); } catch {}
-        }
-      }
-      // Keep an unfinished last line for next time.
-      this.files[file] = st.size - Buffer.byteLength(carry, 'utf8');
-    } finally { await fh.close(); }
+    let stat;
+    try { stat = await fsp.stat(file); } catch { return; }
+    const previous = this.files[file] || 0;
+    if (!stat.isFile() || stat.size === previous) return;
+    const lines = new JsonlLines(stat.size < previous ? 0 : previous);
+    const visit = line => {
+      if (!line.includes(LINK_MARKER)) return;
+      try { onLine(JSON.parse(line.toString('utf8'))); } catch {}
+    };
+    try { await lines.readUntil(file, stat.size, visit); }
+    catch { return; } // A chat may move to the archive while it is being read.
+    // Persist only complete records. An unfinished UTF-8 sequence has no reliable character length.
+    if (lines.lineStart !== previous) {
+      this.files[file] = lines.lineStart;
+      this.dirty = true;
+    }
   }
 }
 

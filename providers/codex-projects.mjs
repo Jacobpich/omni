@@ -1,6 +1,5 @@
 // Codex and Forge store project roots in config.toml but sidebar names in the
 // results of list_projects calls. Keep just the names and a cursor per log.
-import fs from 'node:fs';
 import fsp from 'node:fs/promises';
 import path from 'node:path';
 import { JsonlLines } from './jsonl.mjs';
@@ -43,10 +42,8 @@ async function scan(file, previous) {
   };
   if (!size) return record;
 
-  const stream = fs.createReadStream(file, { start: record.offset, end: size - 1, highWaterMark: 1024 * 1024 });
   const lines = new JsonlLines(record.offset);
-  const onLine = line => collect(record, line);
-  for await (const chunk of stream) lines.consume(chunk, onLine);
+  await lines.readUntil(file, size, line => collect(record, line));
   // Include a final record without a newline, but revisit it if a later write completes it.
   const partial = lines.partial;
   if (partial) collect(record, partial);
