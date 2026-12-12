@@ -317,7 +317,21 @@ final class AppModel {
         guard let api else { return }
         #if targetEnvironment(macCatalyst)
         FreezeWatch.shared.start { text in
-            Task.detached { let _: [String: Bool]? = try? await api.post("/api/client-log", ["text": text]) }
+            Task.detached {
+                do { let _: [String: Bool] = try await api.post("/api/client-log", ["text": text]) } catch {
+                    // A Mac still on an older Omni Connect: its log for web assistants takes it, in short pieces.
+                    struct Known: Decodable { struct A: Decodable { let id: String }; let assistants: [A] }
+                    guard let k: Known = try? await api.get("/api/assistants"), let id = k.assistants.first?.id else { return }
+                    var piece = ""
+                    for line in text.components(separatedBy: "\n") + [""] {
+                        if !piece.isEmpty, line.isEmpty || piece.count + line.count > 470 {
+                            let _: [String: Bool]? = try? await api.post("/api/assistants/\(id)/weblog", ["line": piece])
+                            piece = ""
+                        }
+                        piece += (piece.isEmpty ? "" : " | ") + line
+                    }
+                }
+            }
         }
         #endif
         Task { await refresh(); await checkAuth(); await loadProviders(); await setupNotifications() }
