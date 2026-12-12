@@ -155,16 +155,36 @@ struct MacSidebarHeader: View {
                 .accessibilityValue(week.map { "\(Int($0.rounded()))% of this week's limit used" } ?? "")
                 .accessibilityAddTraits(on ? .isSelected : [])
             }
-            if let s = app.usage["claude"]?.session?.used {
-                Text("Usage is for this week. Claude, last 5 hours: \(Int(s.rounded()))%")
-                    .font(.caption).foregroundStyle(.secondary).padding(.leading, 10).padding(.top, 4)
+            usageNote
+        }
+    }
+
+    /// Under the bars, which are this week's: each app's 5-hour limit (often the one that runs out first), and any
+    /// numbers the Mac hasn't been able to read for a while.
+    @ViewBuilder private var usageNote: some View {
+        let now = app.appIds.compactMap { id in app.usage[id]?.session?.used.map { (appName(id), $0) } }
+        let old = app.appIds.compactMap { id in app.usage[id]?.staleMinutes.map { "\(appName(id))'s numbers are \($0 < 120 ? "\($0) min" : "\($0 / 60) h") old" } }
+        if !now.isEmpty || !old.isEmpty {
+            VStack(alignment: .leading, spacing: 2) {
+                if !now.isEmpty {
+                    now.enumerated().reduce(Text("5-hour limit: ")) { line, x in
+                        let (name, used) = x.element
+                        return line + Text(x.offset == 0 ? "" : " · ") + Text("\(name) ")
+                            + Text("\(Int(used.rounded()))%").foregroundStyle(used >= 90 ? Color.red : used >= 75 ? Color.orange : Color.secondary)
+                    }
+                    .accessibilityLabel("5-hour limit used: " + now.map { "\($0.0) \(Int($0.1.rounded()))%" }.joined(separator: ", "))
+                }
+                ForEach(old, id: \.self) { Text($0) }
             }
+            .font(.caption).monospacedDigit().foregroundStyle(.secondary)
+            .padding(.leading, 10).padding(.top, 4)
+            .help("The bars above are this week's limit.")
         }
     }
 
     private func usageHelp(_ u: AppUsage) -> String {
-        var parts = ["This week: \(Int((u.week?.used ?? 0).rounded()))%"]
-        if let s = u.session?.used { parts.append("last 5 hours: \(Int(s.rounded()))%") }
+        var parts = u.week?.used.map { ["This week: \(Int($0.rounded()))%"] } ?? []
+        if let s = u.session?.used { parts.append("5-hour limit: \(Int(s.rounded()))%") }
         return parts.joined(separator: ", ")
     }
 }

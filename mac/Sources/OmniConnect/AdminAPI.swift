@@ -25,7 +25,7 @@ struct AdminStatus: Decodable {
     let terminal: TerminalSetting?
 }
 
-/// "Allow Terminal from paired devices", and how many terminals are open right now.
+/// "Allow Terminal, Files and Browser from paired devices", and how many terminals are open right now.
 struct TerminalSetting: Decodable { let on: Bool; let open: Int? }
 
 /// An AI tool as the server sees it (found where the server will actually run it from).

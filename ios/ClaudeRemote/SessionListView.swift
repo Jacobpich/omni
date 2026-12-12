@@ -283,12 +283,23 @@ struct SessionListView: View {
         }
     }
 
-    /// Testing: `-terminal [folder]` opens a terminal once the Mac answers.
+    private static var openedDebugTabs = false
+    /// Testing: `-terminal [folder]` opens a terminal once the Mac answers; `-panel terminal,files,browser=3000` any tabs.
     private func openDebugTerminal() async {
-        guard let folder = app.debugTerminal else { return }
+        let args = ProcessInfo.processInfo.arguments
+        let tabs = args.firstIndex(of: "-panel").flatMap { $0 + 1 < args.count ? args[$0 + 1] : nil }
+        guard app.debugTerminal != nil || tabs != nil, !Self.openedDebugTabs else { return }
+        Self.openedDebugTabs = true
+        let folder = app.debugTerminal ?? ""
         app.debugTerminal = nil
         for _ in 0..<20 where app.terminalAllowed == nil { try? await Task.sleep(for: .milliseconds(500)); await app.loadTerminals() }
-        await app.openTerminal(in: folder.isEmpty ? nil : folder)
+        guard let tabs else { app.panel.show(.terminal, folder: folder); return }
+        for t in tabs.split(separator: ",") {
+            let p = t.split(separator: "=", maxSplits: 1).map(String.init)
+            guard let k = PanelKind(rawValue: p[0]) else { continue }
+            let tab = app.panel.show(k, another: true)
+            if p.count > 1 { if k == .browser { tab?.browser?.go(p[1]) } else if k == .files { tab?.files?.openFile(p[1]) } else if k == .sideChat { tab?.chatId = p[1] } }
+        }
     }
 
     /// A faint dotted line between chats, indented to the row's text.

@@ -396,7 +396,7 @@ struct AssistantChatView: View {
         }
         .onChange(of: text) { _, t in app.setDraft(draftKey, t) }
         .task {
-            if text.isEmpty, let d = app.drafts[draftKey] { text = d }
+            if text.isEmpty, let d = app.draft(draftKey) { text = d }
             if app.assistants.isEmpty { await app.loadAssistants() }
             // Testing: `-assistant aster -call` calls her as soon as the page opens.
             if ProcessInfo.processInfo.arguments.contains("-call"), a?.isAster == true { calling = true }

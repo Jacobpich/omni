@@ -32,6 +32,8 @@ import { claudeImages, imageRefs, readImage } from './providers/images.mjs';
 import { AgentTracker, AGENT_TOOLS, honestStatus } from './providers/subagents.mjs';
 import { sdkCompacting, compactInfo, cleanSummary, CompactTrail } from './providers/compact.mjs';
 import { Terminals } from './providers/terminal.mjs';
+import { Workspace } from './providers/workspace.mjs';
+import { Simulators } from './providers/simulator.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const HOME = os.homedir();
@@ -289,9 +291,12 @@ const suggestions = new Suggestions({ enabled: suggestOn() });
 const permHook = new PermissionHook({ port: config.port, rank: EDITION === 'connect' ? 1 : 2, settingsFiles: ACCOUNTS_ON ? CLAUDE_ACCOUNTS.map((a) => path.join(a.dir, 'settings.json')) : null });
 permHook.start();
 // Terminal: a shell on this Mac from a paired device (providers/terminal.mjs). config.json's `terminal` is the
-// "Allow Terminal from paired devices" switch in Omni Connect › Settings › Phone; it's off unless set to true.
+// "Allow Terminal, Files and Browser from paired devices" switch in Omni Connect › Settings › Phone; it's off unless set to true.
 const terminalAllowed = () => config.terminal === true;
 const terminals = new Terminals({ allowed: terminalAllowed, idleMs: Number(process.env.OMNI_TERMINAL_IDLE_MS) || undefined });
+// The rest of the side panel (Files, Changes, Browser, iOS Simulator), behind the same switch.
+const simulators = new Simulators({ allowed: terminalAllowed, dir: path.join(DATA_DIR, 'cache') });
+const workspace = new Workspace({ allowed: terminalAllowed, simulators, ports: () => [config.port, 8787, 8790] });
 
 // Child processes must use this Mac's own Claude Code login, not the desktop app's private proxy.
 function childEnv() {
@@ -307,6 +312,8 @@ function childEnv() {
 // ---------- event bus (SSE) ----------
 const clients = new Set(); // {res, session}
 function emit(event, data, sessionId = null) {
+  // A turn ended, whichever app ran it: plan usage has moved.
+  if (event === 'result' || (event === 'state' && (data?.state === 'idle' || data?.state === 'closed'))) usage.touch();
   const line = `event: ${event}\ndata: ${JSON.stringify(data)}\n\n`;
   for (const c of clients) {
     if (sessionId === null || c.session === sessionId || c.stream === sessionId || event === 'approval') c.res.write(line);
@@ -1773,14 +1780,14 @@ code{word-break:break-all;font-size:12px;color:#a29f94;display:block;max-width:3
     // Separate Claude accounts (Settings › AI tools in Omni Connect). Saved now, used from the next start.
     if (p === '/api/admin/claude-accounts' && req.method === 'GET') return send(res, 200, claudeAccountsSetting());
     if (p === '/api/admin/claude-accounts' && req.method === 'POST') { saveClaudeAccounts(await body(req, 64 * 1024)); return send(res, 200, claudeAccountsSetting()); }
-    // "Allow Terminal from paired devices" (Settings › Phone in Omni Connect). Off closes every open terminal.
+    // "Allow Terminal, Files and Browser from paired devices" (Settings › Phone in Omni Connect). Off closes every open terminal.
     if (p === '/api/admin/terminal' && req.method === 'GET') return send(res, 200, { on: terminalAllowed(), open: terminals.count });
     if (p === '/api/admin/terminal' && req.method === 'POST') {
       const b = await body(req, 4096);
       if (typeof b.on !== 'boolean') return send(res, 400, { error: 'Say whether Terminal is on.' });
       config.terminal = b.on;
       saveJSON(CONFIG_FILE, config);
-      if (!b.on) terminals.closeAll('turned off');
+      if (!b.on) { terminals.closeAll('turned off'); simulators.closeAll(); }
       console.log(`terminal: ${b.on ? 'allowed' : 'turned off'} from Omni Connect`);
       return send(res, 200, { on: terminalAllowed(), open: terminals.count });
     }
@@ -2021,6 +2028,18 @@ code{word-break:break-all;font-size:12px;color:#a29f94;display:block;max-width:3
 
   // Terminal (its own key check is the one above; the switch is checked in there).
   if (await terminals.handle(req, res, url, { send, body })) return;
+  if (await simulators.handle(req, res, url, { send })) return;
+  if (await workspace.handle(req, res, url, { send })) return;
+
+  // Where Omni for Mac was stuck when it froze (function names only), kept so a beach ball can be explained.
+  if (p === '/api/client-log' && req.method === 'POST') {
+    const file = path.join(DATA_DIR, 'client-log.txt');
+    const text = String((await body(req, 128 * 1024)).text || '').slice(0, 60_000);
+    try { if (fs.statSync(file).size > 2_000_000) fs.renameSync(file, file + '.old'); } catch {}
+    try { fs.appendFileSync(file, text.endsWith('\n') ? text : text + '\n', { mode: 0o600 }); } catch {}
+    if (text.startsWith('FREEZE')) console.log(`omni app: ${text.split('\n')[0].slice(0, 200)}`);
+    return send(res, 200, { ok: true });
+  }
 
   if (p === '/api/folders' && req.method === 'GET') {
     const list = await sessionIndex();
@@ -2332,6 +2351,11 @@ function upgrade(req, socket, head) {
       if (!authed(req, url)) { console.log(`terminal: refused a connection from ${from}: its key wasn't accepted`); return refuseUpgrade(socket, 401, 'bad token'); }
       return terminals.upgrade(req, socket, head, url);
     }
+    if (url.pathname.startsWith('/api/simulators/') || url.pathname.startsWith('/api/local/')) {
+      if (!authed(req, url)) return refuseUpgrade(socket, 401, 'bad token');
+      if (url.pathname.startsWith('/api/local/')) return workspace.upgrade(req, socket, head, url);
+      return simulators.upgrade(req, socket, head, url).catch(() => refuseUpgrade(socket, 500, "Couldn't show that simulator."));
+    }
     if (url.pathname !== '/api/voice/forge') { console.log(`voice: no WebSocket at ${url.pathname} for ${from}`); return refuseUpgrade(socket, 404, 'not found'); }
     if (!authed(req, url)) { console.log(`voice: refused a call from ${from}: its key wasn't accepted`); return refuseUpgrade(socket, 401, 'bad token'); }
     forgeVoice.relay(req, socket, head).catch(() => refuseUpgrade(socket, 502, "Couldn't reach Forge's voice line on this Mac."));
@@ -2432,7 +2456,7 @@ async function shutdown() {
   if (shuttingDown) return; shuttingDown = true;
   try { loginProc?.kill(); } catch {}
   // Terminals' shells don't outlive the server (nothing could reach them after it).
-  terminals.closeAll('restart');
+  terminals.closeAll('restart'); simulators.closeAll();
   const end = Date.now() + 10 * 60 * 1000;
   const busy = () => [...runners.values()].some(r => r.state === 'running' || r.state === 'starting' || r.state === 'background' || r.pending.size) || PROVIDERS.codex?.busyCount() > 0;
   while (Date.now() < end && busy()) await new Promise(r => setTimeout(r, 1000));

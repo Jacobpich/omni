@@ -5,6 +5,7 @@ import UniformTypeIdentifiers
 struct ChatView: View {
     let id: String
     @Environment(AppModel.self) private var app
+    @Environment(\.sideChatOpened) private var sideChatOpened
     @State private var chat: ChatModel?
 
     var body: some View {
@@ -16,10 +17,11 @@ struct ChatView: View {
                 let c = ChatModel(id: id, app: app)
                 chat = c
                 c.start()
+                if sideChatOpened == nil { app.panel.chatModel = c }
             }
         }
-        .onAppear { app.markSeen(id); app.openChat = id }
-        .onDisappear { app.markSeen(id); chat?.stop(); if app.openChat == id { app.openChat = nil } }
+        .onAppear { app.markSeen(id); if sideChatOpened == nil { app.openChat = id; app.panel.chatModel = chat } }
+        .onDisappear { app.markSeen(id); chat?.stop(); if sideChatOpened == nil, app.openChat == id { app.openChat = nil } }
         .onChange(of: app.connected) { _, up in if up { chat?.connect(); Task { await chat?.load() } } }
     }
 }
@@ -27,7 +29,10 @@ struct ChatView: View {
 private struct ChatContent: View {
     @Bindable var chat: ChatModel
     @Environment(AppModel.self) private var app
-    @State private var text = ""
+    /// Set when this is the side chat in the panel.
+    @Environment(\.sideChatOpened) private var sideChatOpened
+    /// What's typed. The chat itself never reads it, only its box does: typing redraws the box, not the conversation.
+    @State private var draft = TypedText()
     @State private var attachments = PendingAttachments()
     @State private var showLibrary = false
     @State private var showCamera = false
@@ -108,7 +113,9 @@ private struct ChatContent: View {
                                  hint: isClaudeApp(chat.appId) && app.approveFromMac == false
                                     ? "To answer Claude's prompts from here, switch on Settings › Notifications › Also prompts from the Mac's Claude app." : nil)
             }
-            composer
+            ChatComposer(chat: chat, draft: draft, attachments: attachments, showLibrary: $showLibrary, showCamera: $showCamera) {
+                await send(fork: false)
+            }
         }
         .onChange(of: chat.bump) { _, _ in scroller.contentChanged() }
         .onChange(of: chat.loading) { _, loading in
@@ -146,24 +153,16 @@ private struct ChatContent: View {
                     Button("Copy chat ID", systemImage: "doc.on.doc") {
                         UIPasteboard.general.string = chat.id.replacingOccurrences(of: #"^(codex|forge|claude-[\w-]+):"#, with: "", options: .regularExpression)
                     }
-                    // Terminal opens only from a chat: a shell on the Mac in this chat's folder, or one already open there.
+                    #if !targetEnvironment(macCatalyst)
+                    // The panel's tabs, in this chat's folder (on a Mac they're beside the chat).
                     if app.terminalAllowed != nil {
-                        if let cwd = chat.summary?.cwd ?? app.session(chat.id)?.cwd, !cwd.isEmpty {
-                            Button("Open Terminal Here", systemImage: "apple.terminal") {
-                                Task { await app.openTerminal(in: cwd) }
-                            }
-                        }
-                        if !app.terminals.isEmpty {
-                            Menu("Open Terminals", systemImage: "apple.terminal.on.rectangle") {
-                                ForEach(app.terminals) { t in
-                                    Button { app.showTerminal(t.id) } label: {
-                                        Text(t.title)
-                                        Text(t.shortFolder)
-                                    }
-                                }
+                        Section {
+                            ForEach([PanelKind.terminal, .browser, .files, .changes, .simulator, .tasks], id: \.self) { k in
+                                Button(k.title, systemImage: k.icon) { app.panel.show(k) }
                             }
                         }
                     }
+                    #endif
                     if chat.appId == "claude" {
                         Button("Show on Mac", systemImage: "desktopcomputer.and.arrow.down") {
                             Task { macMessage = await app.syncMac() }
@@ -175,8 +174,17 @@ private struct ChatContent: View {
                         }
                     }
                 } label: { Image(systemName: "ellipsis.circle") }
+                #if targetEnvironment(macCatalyst)
+                if app.terminalAllowed != nil, sideChatOpened == nil { PanelButton() }
+                #endif
             }
         }
+        #if !targetEnvironment(macCatalyst)
+        .fullScreenCover(isPresented: Binding(get: { sideChatOpened == nil && app.panel.key == chat.id && app.panel.isOpen },
+                                              set: { if !$0 { app.panel.hide() } })) {
+            SidePanelView().environment(app)
+        }
+        #endif
         .alert("Claude app on the Mac", isPresented: Binding(get: { macMessage != nil }, set: { if !$0 { macMessage = nil } })) {
             Button("OK") { macMessage = nil }
         } message: { Text(macMessage ?? "") }
@@ -185,11 +193,10 @@ private struct ChatContent: View {
             Button("Cancel", role: .cancel) {}
             Button("Save") { Task { await chat.rename(newTitle) } }
         }
-        .onChange(of: text) { _, t in app.setDraft(chat.id, t) }
         .task {
             attachments.onError = { [chat] message in chat.notice = message; chat.noticeCanFork = false }
             // Whatever was left in the box last time comes back.
-            if text.isEmpty, let d = app.drafts[chat.id] { text = d }
+            if draft.text.isEmpty, let d = app.draft(chat.id) { draft.text = d }
             // Testing: `-demoImage` puts a sample photo and text in the box, to check the layout.
             if ProcessInfo.processInfo.arguments.contains("-demoImage"), attachments.items.isEmpty {
                 let r = UIGraphicsImageRenderer(size: CGSize(width: 600, height: 1200)).image { c in
@@ -197,7 +204,7 @@ private struct ChatContent: View {
                     UIColor.white.setFill(); c.fill(CGRect(x: 60, y: 200, width: 480, height: 80))
                 }
                 attachments.add([r, r])
-                text = "Here's the screenshot, what's wrong with this?"
+                draft.text = "Here's the screenshot, what's wrong with this?"
             }
             // Testing: `-demoVideo <file>` adds that video, as if picked from the library.
             let args = ProcessInfo.processInfo.arguments
@@ -239,16 +246,50 @@ private struct ChatContent: View {
         return bits.filter { !$0.isEmpty }.joined(separator: " · ")
     }
 
+    /// Clears the box and shows the message at once; if the Mac turns it down, what was typed comes back.
+    private func send(fork: Bool) async {
+        let t = draft.text.trimmingCharacters(in: .whitespacesAndNewlines)
+        let imgs = attachments.items
+        guard !t.isEmpty || !imgs.isEmpty, !chat.sending else { return }
+        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+        draft.text = ""; attachments.items = []
+        scroller.follow()
+        let cid = fork ? UUID().uuidString : clientId
+        if let newId = await chat.send(t, images: imgs, fork: fork, clientId: cid) {
+            clientId = UUID().uuidString
+            if newId != chat.id {
+                await app.refresh()
+                if let sideChatOpened { sideChatOpened(newId) } else { app.path = [newId] }
+            }
+        } else {
+            if draft.text.isEmpty { draft.text = t }
+            if attachments.items.isEmpty { attachments.items = imgs }
+        }
+    }
+}
+
+/// What's typed in a chat's message box.
+@Observable @MainActor final class TypedText { var text = "" }
+
+/// One box, as in the Claude, ChatGPT and Codex apps (and the new-chat screen): photos on top, then the text,
+/// then +, the model, the permission shield and Send.
+private struct ChatComposer: View {
+    let chat: ChatModel
+    @Bindable var draft: TypedText
+    let attachments: PendingAttachments
+    @Binding var showLibrary: Bool
+    @Binding var showCamera: Bool
+    let send: () async -> Void
+    @Environment(AppModel.self) private var app
+
     private var canSend: Bool {
-        attachments.preparing == 0 && !(text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && attachments.items.isEmpty)
+        attachments.preparing == 0 && !(draft.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && attachments.items.isEmpty)
     }
 
-    /// One box, as in the Claude, ChatGPT and Codex apps (and the new-chat screen): photos on top, then the text,
-    /// then +, the model, the permission shield and Send.
-    private var composer: some View {
-        MessageBox(text: $text, placeholder: "Message \(chat.appTitle)", attachments: attachments,
+    var body: some View {
+        MessageBox(text: $draft.text, placeholder: "Message \(chat.appTitle)", attachments: attachments,
                    suggestion: chat.working || !attachments.items.isEmpty ? nil : chat.suggestion,
-                   onSubmit: { if canSend { Task { await send(fork: false) } } }) {
+                   onSubmit: { if canSend { Task { await send() } } }) {
             AddMenu(attachments: attachments, library: $showLibrary, camera: $showCamera)
             ModelMenu(chat: chat)
             Spacer(minLength: 4)
@@ -256,30 +297,10 @@ private struct ChatContent: View {
                            current: chat.permissionMode ?? chat.summary?.permissionMode ?? app.provider(chat.appId)?.defaultMode ?? "default",
                            app: chat.appId) { m in Task { await chat.setMode(m) } }
             SendButton(canSend: canSend, stop: chat.working ? { Task { await chat.interrupt() } } : nil) {
-                Task { await send(fork: false) }
+                Task { await send() }
             }
         }
-    }
-
-    /// Clears the box and shows the message at once; if the Mac turns it down, what was typed comes back.
-    private func send(fork: Bool) async {
-        let t = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        let imgs = attachments.items
-        guard !t.isEmpty || !imgs.isEmpty, !chat.sending else { return }
-        UIImpactFeedbackGenerator(style: .light).impactOccurred()
-        text = ""; attachments.items = []
-        scroller.follow()
-        let cid = fork ? UUID().uuidString : clientId
-        if let newId = await chat.send(t, images: imgs, fork: fork, clientId: cid) {
-            clientId = UUID().uuidString
-            if newId != chat.id {
-                await app.refresh()
-                app.path = [newId]
-            }
-        } else {
-            if text.isEmpty { text = t }
-            if attachments.items.isEmpty { attachments.items = imgs }
-        }
+        .onChange(of: draft.text) { _, t in app.setDraft(chat.id, t) }
     }
 }
 

@@ -10,7 +10,6 @@ struct ClaudeRemoteApp: App {
     var body: some Scene {
         WindowGroup {
             RootView()
-                .modifier(TerminalErrorAlert())
                 .environment(app)
                 .tint(Color.accentColor)
                 #if targetEnvironment(macCatalyst)
@@ -33,6 +32,8 @@ struct ClaudeRemoteApp: App {
                 }
         }
         .onChange(of: phase) { _, p in
+            if p != .active { app.saveDrafts() }
+            if p != .inactive { app.panel.active(p == .active) }
             switch p {
             case .active: if app.isPaired { app.restart() }
             case .background: app.stop(); WidgetCenter.shared.reloadAllTimelines()
@@ -50,8 +51,6 @@ struct RootView: View {
             let aid = String(id.dropFirst("assistant:".count))
             if let a = app.assistant(aid), a.opensInside { WebAssistantView(a: a).id(id) }
             else { AssistantChatView(id: aid).id(id) }
-        } else if id.hasPrefix("terminal:") {
-            TerminalScreen(id: String(id.dropFirst("terminal:".count))).id(id)
         } else {
             ChatView(id: id).id(id)
         }
@@ -63,16 +62,19 @@ struct RootView: View {
             WidgetPreviewScreen()
         } else if app.isPaired {
             #if targetEnvironment(macCatalyst)
-            // Mac: the list on the left, the open chat or assistant on the right.
-            NavigationSplitView {
-                NavigationStack { SessionListView() }
-                    .navigationSplitViewColumnWidth(min: 380, ideal: 420, max: 600)
-            } detail: {
-                NavigationStack(path: $app.path) {
-                    // With no chat open, the right side is a new chat, ready to type into.
-                    NewChatView(embedded: true)
-                        // Only one chat is ever open on the right, so there's nothing to go back to.
-                        .navigationDestination(for: String.self) { id in destination(id).navigationBarBackButtonHidden(true) }
+            // Mac: the list on the left, the open chat or assistant on the right, and that chat's panel beside it.
+            PanelSplit {
+                NavigationSplitView {
+                    NavigationStack { SessionListView() }
+                        .navigationSplitViewColumnWidth(min: 380, ideal: 420, max: 600)
+                        .onGeometryChange(for: CGFloat.self) { $0.frame(in: .global).maxX } action: { app.panel.sidebar = $0 }
+                } detail: {
+                    NavigationStack(path: $app.path) {
+                        // With no chat open, the right side is a new chat, ready to type into.
+                        NewChatView(embedded: true)
+                            // Only one chat is ever open on the right, so there's nothing to go back to.
+                            .navigationDestination(for: String.self) { id in destination(id).navigationBarBackButtonHidden(true) }
+                    }
                 }
             }
             #else
@@ -86,17 +88,6 @@ struct RootView: View {
         }
     }
 }
-
-/// Why a terminal couldn't be opened (Terminal turned off on the Mac, a folder that's gone…).
-struct TerminalErrorAlert: ViewModifier {
-    @Environment(AppModel.self) private var app
-    func body(content: Content) -> some View {
-        content.alert("Couldn't open a terminal", isPresented: Binding(get: { app.terminalError != nil }, set: { if !$0 { app.terminalError = nil } })) {
-            Button("OK") { app.terminalError = nil }
-        } message: { Text(app.terminalError ?? "") }
-    }
-}
-
 
 /// Testing: `-widgetPreview` shows the home-screen widget's face at its real sizes, with live data.
 private struct WidgetPreviewScreen: View {

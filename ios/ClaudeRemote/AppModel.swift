@@ -131,8 +131,8 @@ final class AppModel {
     var terminalAllowed: Bool?
     var terminals: [TerminalInfo] = []
     var terminalFolder: String?
-    /// Why a terminal couldn't be opened, for an alert.
-    var terminalError: String?
+    /// The panel beside a chat (SidePanel.swift).
+    let panel = SidePanel()
     @ObservationIgnored var terminalSessions: [String: TerminalSession] = [:]
 
     /// Show each command, file read and search in chats. Off: only the conversation, plus one line saying what it's doing.
@@ -144,6 +144,8 @@ final class AppModel {
     var seen: [String: Double] = (UserDefaults.standard.dictionary(forKey: "seen") as? [String: Double]) ?? [:]
     /// Text left in a chat's message box, kept until it's sent or cleared.
     var drafts: [String: String] = (UserDefaults.standard.dictionary(forKey: "drafts") as? [String: String]) ?? [:]
+    @ObservationIgnored private var newDrafts: [String: String?] = [:]
+    @ObservationIgnored private var draftSave: Task<Void, Never>?
     /// Chats marked unread by hand.
     var markedUnread: Set<String> = Set(UserDefaults.standard.stringArray(forKey: "markedUnread") ?? [])
 
@@ -154,6 +156,7 @@ final class AppModel {
     var isPaired: Bool { api != nil }
 
     init() {
+        panel.attach(self)
         // Testing: `-pair <link>` launch argument pairs without the "Open in…" prompt.
         let args = ProcessInfo.processInfo.arguments
         // The last app list shows instantly; a fresh one replaces it once the Mac answers.
@@ -313,6 +316,25 @@ final class AppModel {
     func restart() {
         stop()
         guard let api else { return }
+        #if targetEnvironment(macCatalyst)
+        FreezeWatch.shared.start { text in
+            Task.detached {
+                do { let _: [String: Bool] = try await api.post("/api/client-log", ["text": text]) } catch {
+                    // A Mac still on an older Omni Connect: its log for web assistants takes it, in short pieces.
+                    struct Known: Decodable { struct A: Decodable { let id: String }; let assistants: [A] }
+                    guard let k: Known = try? await api.get("/api/assistants"), let id = k.assistants.first?.id else { return }
+                    var piece = ""
+                    for line in text.components(separatedBy: "\n") + [""] {
+                        if !piece.isEmpty, line.isEmpty || piece.count + line.count > 470 {
+                            let _: [String: Bool]? = try? await api.post("/api/assistants/\(id)/weblog", ["line": piece])
+                            piece = ""
+                        }
+                        piece += (piece.isEmpty ? "" : " | ") + line
+                    }
+                }
+            }
+        }
+        #endif
         Task { await refresh(); await checkAuth(); await loadProviders(); await setupNotifications() }
         Task { await loadApps(); await loadApps(phone: true) }   // cached list first, then what the phone has now
         streamTask = Task { [weak self] in
@@ -388,7 +410,9 @@ final class AppModel {
             let first = sessions.isEmpty
             let wasWaiting = Set(sessions.filter(\.isWaiting).map(\.id))
             let wasWorking = Set(sessions.filter(\.isWorking).map(\.id))
-            sessions = r.sessions
+            // A chat just finished: what it used shows on the next look, not a minute from now.
+            if !wasWorking.subtracting(r.sessions.filter(\.isWorking).map(\.id)).isEmpty { usageAt = .distantPast }
+            if r.sessions != sessions { sessions = r.sessions }   // the same list again redraws nothing
             // Until the Mac can send real push notifications, Omni notifies by itself while it's open.
             if !first, notify, push?.ready != true {
                 for c in sessions where c.id != openChat {
@@ -418,7 +442,7 @@ final class AppModel {
             lastError = error.localizedDescription
         }
         // Own task: a refresh started by a view can be cancelled when that view changes.
-        if Date().timeIntervalSince(usageAt) > 120 { usageAt = Date(); Task { await loadUsage() } }
+        if Date().timeIntervalSince(usageAt) > 60 { usageAt = Date(); Task { await loadUsage() } }
     }
 
     func loadMacSync() async {
@@ -451,7 +475,7 @@ final class AppModel {
     func loadUsage(fresh: Bool = false) async {
         guard let api else { return }
         guard let r: [String: AppUsage] = try? await api.get(fresh ? "/api/usage?fresh=1" : "/api/usage") else {
-            usageAt = Date().addingTimeInterval(-100)   // try again on a refresh ~20 s from now
+            usageAt = Date().addingTimeInterval(-40)   // try again on a refresh ~20 s from now
             return
         }
         usageAt = Date()
@@ -747,11 +771,33 @@ final class AppModel {
         return URL(string: p, relativeTo: URL(string: baseURL))
     }
 
+    /// Called on every key. The sidebar shows drafts and they're written to disk, so both wait for a pause in typing;
+    /// emptying the box (sending) counts at once.
     func setDraft(_ id: String, _ text: String) {
         let keep = text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : text
-        guard drafts[id] != keep else { return }
-        drafts[id] = keep
-        UserDefaults.standard.set(drafts, forKey: "drafts")
+        newDrafts[id] = .some(keep)
+        draftSave?.cancel()
+        guard keep != nil else { return saveDrafts() }
+        draftSave = Task { [weak self] in
+            try? await Task.sleep(for: .milliseconds(700))
+            if !Task.isCancelled { self?.saveDrafts() }
+        }
+    }
+
+    /// What was left in a box, including what hasn't been saved yet.
+    func draft(_ id: String) -> String? {
+        if let d = newDrafts[id] { return d }
+        return drafts[id]
+    }
+
+    func saveDrafts() {
+        draftSave?.cancel(); draftSave = nil
+        var all = drafts
+        for (id, t) in newDrafts { all[id] = t }
+        newDrafts = [:]
+        guard all != drafts else { return }
+        drafts = all
+        UserDefaults.standard.set(all, forKey: "drafts")
     }
 
     func markSeen(_ id: String) {
