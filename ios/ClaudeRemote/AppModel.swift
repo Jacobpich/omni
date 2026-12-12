@@ -75,10 +75,38 @@ final class AppModel {
         tabForward = (tabOrder.firstIndex(of: t) ?? 0) > (tabOrder.firstIndex(of: mainTab) ?? 0)
         withAnimation(.snappy(duration: 0.3)) { mainTab = t }
     }
+    /// A tap on one of the top icons. The assistant icon goes straight to the default assistant, when there is one.
+    /// The tab underneath stays as it was, so Back returns to the chats and never to the assistants list.
+    func tapTab(_ t: String) {
+        guard t == "assistants", let a = defaultAssistant else { selectTab(t); return }
+        if mainTab == "assistants" { mainTab = "chats" }
+        if a.isChat || a.opensInside { path = ["assistant:" + a.id] }
+        else if let u = a.url.flatMap(URL.init(string:)) { path = []; UIApplication.shared.open(u) }
+    }
+    /// "Select assistant" in an assistant's menu: it becomes the default and opens in place of the current one.
+    func selectAssistant(_ a: AssistantInfo) {
+        defaultAssistant = a
+        tapTab("assistants")
+    }
+    /// The full list, to add, remove or reorder them.
+    func showAllAssistants() {
+        mainTab = "assistants"
+        path = []
+    }
+    /// The assistant the top icon shows and opens; nil for the plain icon and the list. Kept whole, so the icon
+    /// is right at launch, before the Mac has answered.
+    var defaultAssistant: AssistantInfo? = UserDefaults.standard.data(forKey: "defaultAssistant").flatMap { try? JSONDecoder().decode(AssistantInfo.self, from: $0) } {
+        didSet {
+            if let d = defaultAssistant { UserDefaults.standard.set(try? JSONEncoder().encode(d), forKey: "defaultAssistant") }
+            else { UserDefaults.standard.removeObject(forKey: "defaultAssistant") }
+        }
+    }
+    /// Makes an assistant the default, or stops it being the default.
+    func toggleDefault(_ a: AssistantInfo) { defaultAssistant = defaultAssistant?.id == a.id ? nil : a }
     /// Swipe from a screen edge: the tab to the left (-1) or right (+1).
     @discardableResult func stepTab(_ d: Int) -> Bool {
         guard let i = tabOrder.firstIndex(of: mainTab), tabOrder.indices.contains(i + d) else { return false }
-        selectTab(tabOrder[i + d]); return true
+        tapTab(tabOrder[i + d]); return true
     }
     /// The app hub: your own apps built on the Mac, newest build of each.
     var hubApps: [HubApp] = []
@@ -138,6 +166,8 @@ final class AppModel {
             UserDefaults.standard.set(build, forKey: "lastLaunchedBuild")
             mainTab = "chats"
         }
+        // With a default assistant, the list is only for managing them: don't start there.
+        if mainTab == "assistants", defaultAssistant != nil { mainTab = "chats" }
         if let t = args.firstIndex(of: "-tab"), t + 1 < args.count { mainTab = args[t + 1] }
         // Testing: `-open <chat id>` opens that chat right away.
         if let t = args.firstIndex(of: "-open"), t + 1 < args.count { mainTab = "chats"; path = [args[t + 1]] }
@@ -657,6 +687,10 @@ final class AppModel {
             let r: AssistantList = try await api.get("/api/assistants")
             assistants = r.assistants
             assistantsError = nil
+            // Renamed, or removed on another device.
+            if let d = defaultAssistant, d != assistants.first(where: { $0.id == d.id }) {
+                defaultAssistant = assistants.first { $0.id == d.id }
+            }
         } catch let e as APIError where e.status == 404 {
             assistantsError = "The Mac's Omni server needs a restart to turn on Assistants."
         } catch {
@@ -677,12 +711,15 @@ final class AppModel {
 
     func deleteAssistant(_ a: AssistantInfo) async {
         assistants.removeAll { $0.id == a.id }
+        if defaultAssistant?.id == a.id { defaultAssistant = nil }
         guard let api else { return }
         let _: [String: Bool]? = try? await api.post("/api/assistants/\(a.id)/delete")
         await loadAssistants()
     }
 
-    func assistant(_ id: String) -> AssistantInfo? { assistants.first { $0.id == id } }
+    func assistant(_ id: String) -> AssistantInfo? {
+        assistants.first { $0.id == id } ?? (defaultAssistant?.id == id ? defaultAssistant : nil)
+    }
 
     /// Press-and-hold reordering in the Assistants list; the order is saved on the Mac.
     func moveAssistants(from: IndexSet, to: Int) {

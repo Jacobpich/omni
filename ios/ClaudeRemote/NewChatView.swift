@@ -17,6 +17,7 @@ struct NewChatView: View {
     @State private var home = ""
     @State private var model = ""
     @State private var effort = ""
+    @State private var ultracode = false
     @State private var mode = "default"
     @State private var text = ""
     @State private var attachments = PendingAttachments()
@@ -60,8 +61,7 @@ struct NewChatView: View {
                            focus: embedded ? app.newChatRequest : 0,
                            onSubmit: { Task { await start() } }) {
                     AddMenu(attachments: attachments, library: $library, camera: $camera)
-                    ModelPicker(models: provider?.models ?? [], selection: model, name: modelName, choose: { model = $0 },
-                                efforts: provider?.efforts ?? [], effort: effort, chooseEffort: { effort = $0 })
+                    modelPicker
                     Spacer(minLength: 4)
                     PermissionMenu(modes: provider?.modes ?? [], current: mode, app: appId) { mode = $0 }
                     SendButton(canSend: canSend, busy: busy) { Task { await start() } }
@@ -71,6 +71,7 @@ struct NewChatView: View {
             .padding(.bottom, embedded ? 14 : 8)
             .readingColumn()
         }
+        .floatingCards()
         .background(Color(.systemBackground))
         .modifier(AttachmentDrop(attachments: attachments))
         .modifier(AttachmentSources(attachments: attachments, library: $library, camera: $camera))
@@ -79,6 +80,7 @@ struct NewChatView: View {
                 folder = picked
                 if !recent.contains(picked) { recent.insert(picked, at: 0) }
             }
+            .environment(app)
         }
         .animation(.snappy(duration: 0.2), value: note?.text)
         #if targetEnvironment(macCatalyst)
@@ -240,6 +242,23 @@ struct NewChatView: View {
 
     // MARK: Model
 
+    /// The models and efforts of the app picked above. "Default" is only listed while the Mac doesn't say which
+    /// model that is.
+    private var modelPicker: some View {
+        let p = provider
+        let standardModel = p?.defaultModel.flatMap { modelChoice($0, in: switchableModels(p)) }
+        let picked = model.isEmpty ? standardModel : p?.models.first { $0.id == model }
+        let levels = effortLevels(p, model: picked, started: false)
+        let standard = picked?.defaultEffort ?? p?.defaultEffort
+        return ModelPicker(models: (p?.models ?? []).filter { !$0.id.isEmpty || standardModel == nil },
+                           selection: picked?.id ?? model, name: modelName, choose: { model = $0 },
+                           effort: EffortOptions(levels: levels,
+                                                 current: fitEffort(effort.isEmpty ? p?.effort ?? standard : effort, in: levels),
+                                                 standard: standard, standardTag: isClaudeApp(appId) ? "Recommended" : "Default",
+                                                 ultracode: levels.isEmpty || p?.ultracode != true ? nil : ultracode,
+                                                 choose: { effort = $0 }, setUltracode: { ultracode = $0 }))
+    }
+
     /// The model's name for the box: the app's default by name when the Mac says which it is.
     private var modelName: String {
         let models = provider?.models ?? []
@@ -260,6 +279,7 @@ struct NewChatView: View {
         let p = app.provider(id)
         model = p?.models.first?.id ?? ""
         effort = ""
+        ultracode = false
         mode = p?.defaultMode ?? p?.modes.first?.id ?? "default"
         error = nil
     }
@@ -278,6 +298,7 @@ struct NewChatView: View {
             if !payload.images.isEmpty { body["images"] = payload.images }
             if !model.isEmpty { body["model"] = model }
             if !effort.isEmpty { body["effort"] = effort }
+            if ultracode { body["ultracode"] = true }
             let r: NewChatResponse = try await api.post("/api/sessions/new", body)
             // The model picked here stays the chat's model (the model under its message box shows it).
             if !model.isEmpty, !model.hasPrefix("profile:") { ChatModel.keepChosenModel(model, for: r.id) }

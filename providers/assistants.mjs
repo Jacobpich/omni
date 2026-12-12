@@ -35,6 +35,7 @@ export class Assistants {
     if (!this.list.some(a => a.kind === 'aster') && !this.dropped.includes('aster') && this.voice.token()) this.list.unshift({ ...ASTER });
     if (!saved || !saved.list?.some(a => a.kind === 'aster')) this.save();
     this.health = new Map();   // id -> { ok, at, error }
+    this.answers = new Map();  // id -> the reply being written: { ctl, reply, drop }
   }
 
   save() { writeJSON(this.file, { list: this.list, ...(this.dropped.length ? { dropped: this.dropped } : {}) }); }
@@ -121,6 +122,8 @@ export class Assistants {
   }
 
   remove(id) {
+    const now = this.answers.get(id);
+    if (now) { now.drop = true; now.ctl.abort(); }
     if (this.get(id)?.kind === 'aster' && !this.dropped.includes('aster')) this.dropped.push('aster');
     this.list = this.list.filter(a => a.id !== id);
     this.save();
@@ -134,7 +137,21 @@ export class Assistants {
   }
   /// Aster keeps one conversation (texts, calls and jobs) on the Mac; Omni shows it as it is, so the phone,
   /// the Mac's Forge app and Forge's iPhone app all agree. "New conversation" doesn't apply to her.
-  reset(id) { if (this.get(id)?.kind !== 'aster') writeJSON(this.histPath(id), { messages: [] }); }
+  reset(id) {
+    if (this.get(id)?.kind === 'aster') return;
+    const now = this.answers.get(id);
+    if (now) { now.drop = true; now.ctl.abort(); }
+    writeJSON(this.histPath(id), { messages: [] });
+  }
+  /// What a chat assistant has written so far of the reply it's on ('' before its first word), or null.
+  answering(id) { return this.answers.get(id)?.reply ?? null; }
+  /// Stops the reply being written; what's there so far is kept.
+  stop(id) {
+    if (this.get(id)?.kind === 'aster') return this.asterStop();
+    const now = this.answers.get(id);
+    now?.ctl.abort();
+    return !!now;
+  }
 
   /// Aster's voice line, or an error saying why she can't be reached.
   async aster() {
@@ -207,18 +224,21 @@ export class Assistants {
     const a = this.get(id);
     if (a?.kind === 'aster') return this.asterChat(text, res);
     if (!a || a.kind !== 'chat') throw new Error('Not a chat assistant');
+    if (this.answers.has(id)) throw new Error(`${a.name} is still answering your last message`);
     const messages = await this.history(id);
     messages.push({ role: 'user', content: String(text), at: Date.now() });
     writeJSON(this.histPath(id), { messages });
     res.writeHead(200, { 'content-type': 'application/x-ndjson', 'cache-control': 'no-store', 'x-accel-buffering': 'no' });
-    const send = (o) => res.write(JSON.stringify(o) + '\n');
+    const send = (o) => { if (!res.destroyed && !res.writableEnded) res.write(JSON.stringify(o) + '\n'); };
     const convo = [
       ...(a.system ? [{ role: 'system', content: a.system }] : []),
       ...messages.slice(-40).map(m => ({ role: m.role, content: m.content })),
     ];
-    let reply = '';
+    // Leaving the page doesn't cut the reply off, as in a chat: it finishes here and is there when you come back.
     const ctl = new AbortController();
-    res.on('close', () => ctl.abort());
+    const now = { ctl, reply: '', drop: false };
+    this.answers.set(id, now);
+    res.on('error', () => {});
     try {
       const r = await fetch(trim(a.base) + '/chat/completions', {
         method: 'POST', signal: ctl.signal,
@@ -238,15 +258,16 @@ export class Assistants {
           if (data === '[DONE]') continue;
           try {
             const d = JSON.parse(data).choices?.[0]?.delta?.content;
-            if (d) { reply += d; send({ d }); }
+            if (d) { now.reply += d; send({ d }); }
           } catch {}
         }
       }
     } catch (e) {
-      if (!reply) send({ error: e.name === 'AbortError' ? 'Stopped' : (e.message || "Couldn't reach the assistant") });
+      if (!now.reply && !now.drop) send({ error: e.name === 'AbortError' ? 'Stopped' : (e.message || "Couldn't reach the assistant") });
     }
-    if (reply) {
-      messages.push({ role: 'assistant', content: reply, at: Date.now() });
+    this.answers.delete(id);
+    if (now.reply && !now.drop) {
+      messages.push({ role: 'assistant', content: now.reply, at: Date.now() });
       writeJSON(this.histPath(id), { messages });
     }
     send({ done: true });

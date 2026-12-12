@@ -55,6 +55,9 @@ struct ChatSummary: Codable, Identifiable, Hashable {
     var source: String?
     var model: String?
     var chosenModel: String?  // the model picked for this chat under the message box (kept on the Mac)
+    var effort: String?       // the effort it runs at, if the Mac knows
+    var chosenEffort: String? // and the one picked beside the model
+    var ultracode: Bool?
     var permissionMode: String?
     var live: LiveState?
     var provider: String?
@@ -157,6 +160,7 @@ struct RunnerInfo: Codable, Hashable {
     var shared: Bool?      // the chat runs in a shared service (none of the current apps do)
     var permissionMode: String?
     var model: String?
+    var effort: String?
     var partial: String?
     var background: BackgroundWork?
     var compacting: Bool?
@@ -196,6 +200,7 @@ struct StateEvent: Codable {
     var id: String
     var state: String
     var model: String?
+    var effort: String?
     var permissionMode: String?
     var background: BackgroundWork?
     var compacting: Bool?
@@ -243,7 +248,15 @@ struct FoldersResponse: Codable { var folders: [String]; var home: String? }
 struct BrowseResponse: Codable { var dir: String; var parent: String; var dirs: [String] }
 struct InfoResponse: Codable { var host: String; var version: String?; var edition: String?; var owner: Bool? }
 
-struct Choice: Codable, Hashable, Identifiable { var id: String; var label: String; var group: String?; var description: String? }
+struct Choice: Codable, Hashable, Identifiable {
+    var id: String
+    var label: String
+    var group: String?
+    var description: String?
+    /// A Codex model's own effort levels, and the one it uses when none is picked.
+    var efforts: [Choice]?
+    var defaultEffort: String?
+}
 struct ProviderInfo: Codable, Identifiable, Hashable {
     var id: String
     var name: String
@@ -260,8 +273,14 @@ struct ProviderInfo: Codable, Identifiable, Hashable {
     var short: String?
     /// Forge only: the Mac's Forge voice line answers, so Forge chats can call Aster.
     var voice: Bool?
-    /// Effort levels a new chat can pick (Claude), beside the model. Nil or empty: the app has none to pick.
+    /// Effort levels beside the model, the same for every model (Claude). Codex lists them with each model.
     var efforts: [Choice]?
+    /// The level Claude uses when none is picked. Only a Mac that can switch effort inside a chat says it.
+    var defaultEffort: String?
+    /// The effort in the person's own settings on the Mac, which a chat without a pick runs at.
+    var effort: String?
+    /// Claude Code's Ultracode can be switched on.
+    var ultracode: Bool?
 }
 struct ProjectInfo: Codable, Hashable { var label: String; var path: String? }
 struct ProvidersResponse: Codable { var providers: [ProviderInfo] }
@@ -477,7 +496,11 @@ struct AssistantMessage: Codable, Hashable {
     var tools: [VoiceToolUse]?
 }
 
-struct AssistantHistory: Codable { var messages: [AssistantMessage] }
+struct AssistantHistory: Codable {
+    var messages: [AssistantMessage]
+    /// A reply still being written on the Mac (you left and came back), as far as it's got. Nil when there's none.
+    var answering: String?
+}
 
 /// Plan usage for one app ("claude", "codex"): this week's and this 5-hour session's share used, 0–100.
 struct UsageWindow: Codable, Equatable { var used: Double?; var resetsAt: String? }

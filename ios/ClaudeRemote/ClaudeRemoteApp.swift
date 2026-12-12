@@ -176,11 +176,11 @@ enum MacWindow {
 extension View {
     /// The strip across the top of the chat side: plain, in the chat's own grey, standing in for the Mac title bar
     /// (double-click it to zoom the window).
-    func macTitleBar() -> some View {
+    func macTitleBar(_ color: Color = Color(.systemBackground)) -> some View {
         self.navigationTitle("")
             // Something in it, or there's no bar at all and the new-chat side has nothing to double-click.
             .toolbar { ToolbarItem(placement: .principal) { Color.clear.frame(width: 1, height: 1) } }
-            .toolbarBackground(Color(.systemBackground), for: .navigationBar)
+            .toolbarBackground(color, for: .navigationBar)
             .toolbarBackground(.visible, for: .navigationBar)
     }
 }
@@ -221,14 +221,22 @@ final class TitleBarDoubleClick: UITapGestureRecognizer, UIGestureRecognizerDele
 
     @objc private func fire() { Self.act() }
 
+    private static var lastAct = Date.distantPast
+
     /// What a double-click on the title bar does.
     static func act() {
+        // Two places can notice the same double-click; acting twice would zoom and straight back.
+        guard Date().timeIntervalSince(lastAct) > 0.5 else { return }
+        lastAct = Date()
         let pref = UserDefaults.standard.persistentDomain(forName: UserDefaults.globalDomain)?["AppleActionOnDoubleClick"] as? String
         if pref == "None" { return }
         // Catalyst has no API for this; the window's AppKit side has, through the shared NSApplication.
         guard let appClass = NSClassFromString("NSApplication") as? NSObject.Type,
-              let nsApp = appClass.value(forKey: "sharedApplication") as? NSObject,
-              let window = nsApp.value(forKey: "keyWindow") as? NSObject else { return }
+              let nsApp = appClass.value(forKey: "sharedApplication") as? NSObject else { return }
+        // The window in front; a click can arrive before it has become the key one.
+        let visible = (nsApp.value(forKey: "windows") as? [NSObject])?.first { $0.value(forKey: "visible") as? Bool == true }
+        guard let window = nsApp.value(forKey: "keyWindow") as? NSObject
+                ?? nsApp.value(forKey: "mainWindow") as? NSObject ?? visible else { return }
         let action = pref == "Minimize" ? Selector(("performMiniaturize:")) : Selector(("performZoom:"))
         if window.responds(to: action) { _ = window.perform(action, with: nil) }
     }

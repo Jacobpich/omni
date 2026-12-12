@@ -83,7 +83,7 @@ struct AssistantCatalog: View {
             .navigationTitle("Assistants")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Done") { dismiss() } } }
-            .sheet(isPresented: $custom) { AssistantEditor(existing: nil) }
+            .sheet(isPresented: $custom) { AssistantEditor(existing: nil).environment(app) }
             .alert("Couldn't add it", isPresented: Binding(get: { error != nil }, set: { if !$0 { error = nil } })) {
                 Button("OK") { error = nil }
             } message: { Text(error ?? "") }
@@ -171,6 +171,11 @@ struct SiteIcon: View {
     let name: String
     var size: CGFloat = 46
     @State private var img: UIImage?
+
+    init(domain: String, name: String, size: CGFloat = 46) {
+        self.domain = domain; self.name = name; self.size = size
+        _img = State(initialValue: IconCache.shared.memory("site-" + domain))   // no flash of its first letter
+    }
 
     var body: some View {
         let r = RoundedRectangle(cornerRadius: size * 0.24, style: .continuous)

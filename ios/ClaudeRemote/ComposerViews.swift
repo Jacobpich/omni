@@ -481,7 +481,10 @@ struct AttachmentStrip: View {
 struct MessageBox<Controls: View>: View {
     @Binding var text: String
     let placeholder: String
-    let attachments: PendingAttachments
+    /// Nil where only text can be sent (assistants).
+    let attachments: PendingAttachments?
+    /// What to do with a picture pasted into a box that only takes text.
+    var onPicture: () -> Void = {}
     var suggestion: String? = nil
     var focus: Int? = nil
     let onSubmit: () -> Void
@@ -489,20 +492,20 @@ struct MessageBox<Controls: View>: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 2) {
-            if !attachments.isEmpty { AttachmentStrip(attachments: attachments) }
+            if let attachments, !attachments.isEmpty { AttachmentStrip(attachments: attachments) }
             ComposerField(text: $text, placeholder: placeholder,
-                          onImages: { imgs in attachments.add(imgs) },
-                          onVideo: { url in Task { await attachments.addVideo(url) } },
+                          onImages: { imgs in if let attachments { attachments.add(imgs) } else { onPicture() } },
+                          onVideo: { url in if let attachments { Task { await attachments.addVideo(url) } } else { onPicture() } },
                           onSubmit: onSubmit, suggestion: suggestion, focus: focus)
                 .padding(.horizontal, 14)
-                .padding(.top, attachments.isEmpty ? 4 : 0)
+                .padding(.top, attachments?.isEmpty ?? true ? 4 : 0)
             HStack(spacing: 6) { controls }
                 .padding(.leading, 6).padding(.trailing, 8).padding(.bottom, 8)
         }
         .background(Color(.secondarySystemBackground), in: RoundedRectangle(cornerRadius: 24, style: .continuous))
         .overlay(RoundedRectangle(cornerRadius: 24, style: .continuous).stroke(Color(.separator).opacity(0.4), lineWidth: 0.5))
-        .animation(.snappy(duration: 0.25), value: attachments.items.count)
-        .animation(.snappy(duration: 0.25), value: attachments.preparing)
+        .animation(.snappy(duration: 0.25), value: attachments?.items.count)
+        .animation(.snappy(duration: 0.25), value: attachments?.preparing)
     }
 }
 
@@ -529,34 +532,6 @@ struct AddMenu: View {
                 .contentShape(Rectangle())
         }
         .accessibilityLabel("Add photos")
-    }
-}
-
-/// How much the chat may do without asking: a shield whose color shows the mode (see `modeLook`). Tap to change.
-struct PermissionMenu: View {
-    let modes: [Choice]
-    let current: String
-    let app: String
-    let pick: (String) -> Void
-    @ScaledMetric(relativeTo: .title3) private var side: CGFloat = 34
-
-    var body: some View {
-        if !modes.isEmpty {
-            let look = modeLook(current, app: app)
-            Menu {
-                Picker("Permissions", selection: Binding(get: { current }, set: pick)) {
-                    ForEach(modes) { m in Label(m.label, systemImage: modeLook(m.id, app: app).icon).tag(m.id) }
-                }
-            } label: {
-                Image(systemName: look.icon)
-                    .font(.title3)
-                    .foregroundStyle(look.color)
-                    .frame(width: side, height: side)
-                    .contentShape(Rectangle())
-            }
-            .accessibilityLabel("Permissions")
-            .accessibilityValue(modes.first { $0.id == current }?.label ?? current)
-        }
     }
 }
 
@@ -617,74 +592,6 @@ func modelChoice(_ id: String, in models: [Choice]) -> Choice? {
 /// A model's name for tight spots: its label in the app's list ("Sonnet 5.5"), else the id without "claude-".
 func modelShortName(_ id: String, in models: [Choice]) -> String {
     modelChoice(id, in: models)?.label ?? id.replacingOccurrences(of: "claude-", with: "")
-}
-
-/// The model under the message box as plain text, like the Codex app: the model's name, then the effort in gray
-/// when the app has efforts. Tap to pick. Codex profiles (only when a chat starts) get their own section.
-struct ModelPicker: View {
-    let models: [Choice]
-    /// The picked id, matched against `models`.
-    let selection: String
-    let name: String
-    let choose: (String) -> Void
-    var efforts: [Choice] = []
-    var effort = ""
-    var chooseEffort: (String) -> Void = { _ in }
-
-    var body: some View {
-        if !models.isEmpty {
-            let plain = models.filter { $0.group != "profile" }
-            let profiles = models.filter { $0.group == "profile" }
-            let effortName = efforts.first { $0.id == effort }?.label
-            Menu {
-                Picker("Model", selection: Binding(get: { selection }, set: choose)) {
-                    Section("Model") { ForEach(plain) { Text($0.label).tag($0.id) } }
-                    if !profiles.isEmpty {
-                        Section("Profiles") { ForEach(profiles) { Text($0.label).tag($0.id) } }
-                    }
-                }
-                if !efforts.isEmpty {
-                    Picker("Effort", selection: Binding(get: { effort }, set: chooseEffort)) {
-                        Section("Effort") {
-                            Text("Default").tag("")
-                            ForEach(efforts) { Text($0.label).tag($0.id) }
-                        }
-                    }
-                }
-            } label: {
-                HStack(spacing: 5) {
-                    Text(name).fontWeight(.semibold).foregroundStyle(.primary)
-                    if let effortName { Text(effortName).foregroundStyle(.secondary) }
-                }
-                .font(.callout)
-                .lineLimit(1)
-                .truncationMode(.tail)
-                .padding(.horizontal, 4)
-                .frame(minHeight: 34)
-                .contentShape(Rectangle())
-            }
-            .layoutPriority(-1)
-            .accessibilityLabel("Model")
-            .accessibilityValue([name, effortName].compactMap { $0 }.joined(separator: ", "))
-        }
-    }
-}
-
-/// Which model answers in this chat. Tap to switch: it applies from the next message and sticks for the chat. On a
-/// narrow phone the name shortens before anything else does.
-struct ModelMenu: View {
-    let chat: ChatModel
-    @Environment(AppModel.self) private var app
-
-    var body: some View {
-        let p = app.provider(chat.appId)
-        let models = switchableModels(p)
-        let current = chat.currentModel ?? p?.defaultModel
-        ModelPicker(models: models,
-                    selection: current.flatMap { modelChoice($0, in: models)?.id } ?? current ?? "",
-                    name: current.map { modelShortName($0, in: models) } ?? "Default",
-                    choose: { chat.chooseModel($0) })
-    }
 }
 
 // MARK: - Camera

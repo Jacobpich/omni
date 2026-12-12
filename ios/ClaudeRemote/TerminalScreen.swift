@@ -28,7 +28,7 @@ struct TerminalScreen: View {
         }
         .navigationBarTitleDisplayMode(.inline)
         #if targetEnvironment(macCatalyst)
-        .toolbarBackground(SwiftUI.Color(uiColor: UIColor { $0.userInterfaceStyle == .dark ? UIColor(white: 0.09, alpha: 1) : UIColor(white: 0.95, alpha: 1) }), for: .navigationBar)
+        .toolbarBackground(SwiftUI.Color(uiColor: TerminalTheme.background(scheme)), for: .navigationBar)
         .toolbarBackground(.visible, for: .navigationBar)
         #endif
         .toolbar {

@@ -11,6 +11,7 @@ import { spawn, execFile } from 'node:child_process';
 import { Feed, clip, oneLine, genericToolSummary, saveUpload, HttpError, HOME, sleep, projectOf, isScratchFolder, readHead } from './common.mjs';
 import { codexRequest, shellText } from './decisions.mjs';
 import { codexAgents } from './subagents.mjs';
+import { effortChoice, fitEffort } from './effort.mjs';
 import { codexImages, imageRefs } from './images.mjs';
 
 const CODEX_HOME = process.env.CODEX_HOME || path.join(HOME, '.codex');
@@ -134,10 +135,15 @@ function profiles(home = CODEX_HOME) {
  */
 export function modelChoices(base, listed = [], profs = []) {
   const models = [{ id: '', label: `Default${base.model ? ` (${base.model})` : ''}` }];
-  for (const m of listed) models.push({ id: m.id, label: m.displayName || m.id, group: 'config' });
+  // Each model has its own effort levels, and the one it uses when none is picked.
+  const efforts = (m) => (m.supportedReasoningEfforts?.length
+    ? { efforts: m.supportedReasoningEfforts.map((e) => effortChoice(e.reasoningEffort, e.description)), defaultEffort: m.defaultReasoningEffort || undefined } : {});
+  for (const m of listed) models.push({ id: m.id, label: m.displayName || m.id, group: 'config', ...efforts(m) });
   if (base.model && !listed.some((m) => m.id === base.model)) models.push({ id: base.model, label: base.model, group: 'config' });
   for (const p of profs) models.push({ id: `profile:${p.name}`, label: `${p.name} profile${p.model ? ` — ${p.model}` : ''}${p.provider ? ` (${p.provider})` : ''}`, group: 'profile' });
-  return { models, defaultModel: base.model || listed.find((m) => m.isDefault)?.id || null };
+  return { models, defaultModel: base.model || listed.find((m) => m.isDefault)?.id || null,
+    // The effort in the person's own config, which every chat without a pick runs at.
+    ...(base.model_reasoning_effort ? { effort: base.model_reasoning_effort } : {}) };
 }
 
 // ---------- projects (the Codex app's sidebar) ----------
@@ -362,7 +368,7 @@ export class CodexProvider {
     return {
       id: this.prefix + t.id, provider: this.id, title: t.name || oneLine(t.preview, 120) || 'New chat', cwd: t.cwd,
       lastActivity: (t.updatedAt || t.createdAt || 0) * 1000, createdAt: (t.createdAt || 0) * 1000,
-      archived: this.archived.has(t.id), source, model: t.model || null, modelProvider: t.modelProvider,
+      archived: this.archived.has(t.id), source, model: t.model || null, effort: r?.effort || t.reasoningEffort || undefined, modelProvider: t.modelProvider,
       // `project` as it has always been (the sidebar project's name); `repo` and `projectPath` for By project.
       permissionMode: r?.mode || 'default', live, project: sidebarProject(t.cwd, this.home)?.label || null, repo: proj?.name || null, projectPath: proj?.path || null,
       parentId: this.parentOf(t),
@@ -545,7 +551,7 @@ export class CodexProvider {
     const r = this.runners.get(tid);
     return {
       session: this.summary(t, await this.lockMap()), items: offset ? all.slice(offset) : all, total: all.length, offset,
-      runner: r && !r.closed ? { state: r.pending.size ? 'needs_you' : r.state, model: r.model, permissionMode: r.mode, partial: r.partial, ...(r.compacting ? { compacting: true } : {}) } : null,
+      runner: r && !r.closed ? { state: r.pending.size ? 'needs_you' : r.state, model: r.model, effort: r.effort || undefined, permissionMode: r.mode, partial: r.partial, ...(r.compacting ? { compacting: true } : {}) } : null,
       agents: c.agents || [], activity: null,
     };
   }
@@ -588,7 +594,7 @@ export class CodexProvider {
     const locks = await this.lockMap();
     if (locks.has(tid)) throw this.lockedError(locks.get(tid));
     const choice = b.model && !b.model.startsWith('profile:') ? b.model : null;
-    r = new CodexRunner(this, { threadId: tid, cwd: t.cwd, profile: this.profileFor(b.model, t), model: choice, mode: b.permissionMode || 'default' });
+    r = new CodexRunner(this, { threadId: tid, cwd: t.cwd, profile: this.profileFor(b.model, t), model: choice, effort: b.effort, mode: b.permissionMode || 'default' });
     this.runners.set(tid, r);
     const p = r.start();
     this.starting.set(tid, p);
@@ -614,7 +620,7 @@ export class CodexProvider {
     if (b.fork) {
       const t = await this.thread(tid);
       if (!t) throw new HttpError(404, { error: 'Unknown chat' });
-      const r = new CodexRunner(this, { forkOf: tid, cwd: t.cwd, profile: this.profileFor(b.model, t), mode: b.permissionMode || 'default' });
+      const r = new CodexRunner(this, { forkOf: tid, cwd: t.cwd, profile: this.profileFor(b.model, t), effort: b.effort, mode: b.permissionMode || 'default' });
       await r.start().catch((e) => { r.close(); throw new HttpError(500, { error: `${this.name} couldn't copy the chat: ${e.message}` }); });
       this.runners.set(r.threadId, r);
       if (t.name) r.rpc.call('thread/name/set', { threadId: r.threadId, name: `${t.name} (copy)`.slice(0, 120) }).catch(() => {});
@@ -626,6 +632,7 @@ export class CodexProvider {
     if (b.permissionMode && b.permissionMode !== r.mode) r.mode = b.permissionMode;
     // The model picked for this chat; turn/start carries it (profiles can only be chosen when a chat starts).
     if (b.model && !b.model.startsWith('profile:')) r.model = b.model;
+    if (b.effort) r.picked = b.effort;
     await r.send(b.text || '', images, b.clientId);
     return { id: this.prefix + tid };
   }
@@ -633,7 +640,7 @@ export class CodexProvider {
   async create(b) {
     const cwd = b.cwd || HOME;
     const choice = b.model && !b.model.startsWith('profile:') ? b.model : null;
-    const r = new CodexRunner(this, { cwd, profile: this.profileFor(b.model, null), model: choice, mode: b.permissionMode || 'default' });
+    const r = new CodexRunner(this, { cwd, profile: this.profileFor(b.model, null), model: choice, effort: b.effort, mode: b.permissionMode || 'default' });
     await r.start().catch((e) => { r.close(); throw new HttpError(500, { error: `${this.name} didn't start: ${e.message}` }); });
     this.runners.set(r.threadId, r);
     const title = oneLine(b.text, 70);
@@ -657,6 +664,13 @@ export class CodexProvider {
     r.model = model;
     this.ctx.emit('state', { id: this.prefix + tid, state: r.pending.size ? 'needs_you' : r.state, model, permissionMode: r.mode }, this.prefix + tid);
   }
+  /// The effort picked for an open chat goes with its next turn, as the model does.
+  async setEffort(tid, effort) {
+    const r = this.runners.get(tid);
+    if (r && !r.closed) r.picked = effort;
+  }
+  /// The effort levels a model has, if the model list says.
+  levelsOf(model) { return this.infoCache?.value.models.find((m) => m.id === model)?.efforts?.map((e) => e.id); }
   async release(tid) { this.runners.get(tid)?.close(); }
   async rename(tid, title) {
     const rpc = this.rpcFor(tid) || await this.readerRpc();
@@ -683,7 +697,7 @@ export class CodexProvider {
 
 // ---------- one chat being driven from Claude Remote ----------
 class CodexRunner {
-  constructor(provider, { threadId = null, forkOf = null, cwd, profile, model, mode }) {
+  constructor(provider, { threadId = null, forkOf = null, cwd, profile, model, effort, mode }) {
     this.pv = provider;
     this.ctx = provider.ctx;
     this.threadId = threadId;
@@ -691,6 +705,8 @@ class CodexRunner {
     this.cwd = cwd;
     this.profile = profile;
     this.model = model || null;
+    this.picked = effort || null;   // the effort picked for the chat; `effort` is what it runs at
+    this.effort = null;
     this.mode = mode || 'default';
     this.state = 'starting';
     this.closed = false;
@@ -738,6 +754,7 @@ class CodexRunner {
     this.thread = res.thread;
     this.threadId = res.thread.id;
     this.model = res.model || res.thread.model || this.model;
+    this.effort = res.reasoningEffort || null;
     this.ready = true;
     this.setState('idle');
     this.idleTimer = setInterval(() => {
@@ -751,7 +768,7 @@ class CodexRunner {
     this.emitState();
   }
   emitState() {
-    this.ctx.emit('state', { id: this.key, state: this.pending.size ? 'needs_you' : this.state, model: this.model, permissionMode: this.mode, ...(this.compacting ? { compacting: true } : {}) }, this.key);
+    this.ctx.emit('state', { id: this.key, state: this.pending.size ? 'needs_you' : this.state, model: this.model, effort: this.effort || undefined, permissionMode: this.mode, ...(this.compacting ? { compacting: true } : {}) }, this.key);
     this.pv.listAt = 0;
     this.ctx.invalidate();
   }
@@ -779,11 +796,16 @@ class CodexRunner {
       try { await this.rpc.call('turn/steer', { threadId: this.threadId, input, expectedTurnId: this.turnId }); return; } catch {}
     }
     const pol = modePolicy(this.mode);
+    // Without a pick the chat keeps its own effort, unless the model it was switched to doesn't have that one.
+    if (this.picked && !this.pv.infoCache) await this.pv.info().catch(() => {});
+    const effort = fitEffort(this.picked || this.effort, this.pv.levelsOf(this.model));
     const res = await this.rpc.call('turn/start', {
       threadId: this.threadId, input, ...(clientId ? { clientUserMessageId: clientId } : {}),
       ...(pol ? { approvalPolicy: pol.approvalPolicy, sandboxPolicy: pol.sandboxPolicy } : {}),
       ...(this.model ? { model: this.model } : {}),
+      ...(effort && (this.picked || effort !== this.effort) ? { effort } : {}),
     });
+    this.effort = effort || this.effort;
     this.turnId = res?.turn?.id || this.turnId;
     this.setState('running');
     this.pv.scheduleRefresh(this.threadId, 100);

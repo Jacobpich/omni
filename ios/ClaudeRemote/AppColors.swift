@@ -111,13 +111,6 @@ struct AppTabBar: View {
                     .frame(width: Self.ringSide, height: Self.ringSide)
                     .background { if let used { UsageRing(used: used, color: .app(id), on: on) } }
                     .overlay(alignment: .topTrailing) { count(id) }
-                // This week's share used. Apps without one keep an empty line, so the icons stay level.
-                Text(percent(id) ?? "0%")
-                    .font(.caption2.weight(.semibold)).monospacedDigit()
-                    .foregroundStyle((used ?? 0) >= 90 ? Color.red : on ? Color.primary : Color.secondary)
-                    .lineLimit(1)
-                    .minimumScaleFactor(0.8)
-                    .opacity(used == nil ? 0 : 1)
             }
             .padding(.top, 4).padding(.bottom, 3)
             .frame(maxWidth: .infinity)

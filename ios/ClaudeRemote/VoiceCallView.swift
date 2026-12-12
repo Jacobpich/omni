@@ -4,7 +4,8 @@ import SwiftUI
 /// Big status at the top, what was heard and said below it, and mute, speaker and hang up at the bottom.
 struct VoiceCallView: View {
     @Environment(AppModel.self) private var app
-    @Environment(\.dismiss) private var dismiss
+    /// Puts the call screen away (on a Mac the system's own dismiss may not reach a full-screen cover).
+    let close: () -> Void
     @State private var call = VoiceCall()
 
     var body: some View {
@@ -18,6 +19,7 @@ struct VoiceCallView: View {
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(Color(.systemBackground))
+        .environment(\.chatTypography, .claude)
         .onAppear { call.start(api: app.api) }
         .onDisappear { call.hangUp() }
     }
@@ -98,12 +100,12 @@ struct VoiceCallView: View {
                 #endif
                 CallButton(title: "End", systemImage: "phone.down.fill", tint: .red) {
                     call.hangUp()
-                    dismiss()
+                    close()
                 }
             }
         } else {
             HStack(spacing: 36) {
-                CallButton(title: "Close", systemImage: "xmark") { dismiss() }
+                CallButton(title: "Close", systemImage: "xmark") { close() }
                 CallButton(title: "Call Again", systemImage: "phone.fill", tint: .green) { call.start(api: app.api) }
             }
         }
@@ -115,7 +117,7 @@ struct VoiceCallView: View {
     }
 }
 
-/// One line of the call, as Forge sets it: who's speaking over what they said, a problem on the line, or what a job
+/// One line of the call, as a chat shows it: yours in a bubble, hers as text, a problem on the line, or what a job
 /// found. Steps go in a run (AsterToolGroup).
 private struct CallLineRow: View {
     let line: VoiceCall.Line
@@ -123,24 +125,15 @@ private struct CallLineRow: View {
     var body: some View {
         switch line.speaker {
         case .you, .aster:
-            VStack(alignment: .leading, spacing: 3) {
-                Text(line.speaker == .you ? "You" : "Aster")
-                    .font(.system(AsterType.smaller, weight: .semibold))
-                    .foregroundStyle(AsterColor.faint)
-                Text(line.text)
-                    .font(.system(AsterType.body))
-                    .foregroundStyle(line.speaker == .you ? Color.secondary : Color.primary)
-                    .textSelection(.enabled)
-            }
-            .frame(maxWidth: .infinity, alignment: .leading)
+            SpokenLine(text: line.text, isYou: line.speaker == .you)
         case .note, .job:
             Text(line.text)
-                .font(.system(AsterType.small))
+                .font(.footnote)
                 .foregroundStyle(line.speaker == .note ? Color.orange : Color.secondary)
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .textSelection(.enabled)
         case .tool:
-            if let tool = line.tool { AsterToolRow(tool: tool) }
+            if let tool = line.tool { AssistantStepRow(tool: tool) }
         }
     }
 }
