@@ -25,6 +25,9 @@ struct MarkdownView: View {
                     }
                     .font(type.body)
                     .padding(.leading, CGFloat(indent) * 14)
+                    // Its dot, the gap and the text are each rounded up to whole pixels, which can make the row a
+                    // third of a point wider than offered; held to the offer, it can't widen the chat.
+                    .exactWidth()
                 case .quote(let t):
                     Text(inline(t)).font(type.body).lineSpacing(type.leading * textScale).foregroundStyle(.secondary)
                         .padding(.leading, 10)
@@ -114,7 +117,7 @@ struct CodeBox: View {
             .help("Copy")
             .accessibilityLabel(copied ? "Copied" : "Copy")
         }
-        .frame(maxWidth: .infinity, alignment: .leading)
+        .exactWidth()
         .background(Color(.secondarySystemBackground), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
         .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(Color.primary.opacity(0.08)))
     }
